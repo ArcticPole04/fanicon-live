@@ -1,0 +1,39 @@
+# secrets & local data — never commit
+config.yaml
+session.json
+cookies.txt
+cookies.json
+sqlite.db
+sqlite.db-shm
+sqlite.db-wal
+media/
+logs/
+gui_prefs.json
+.gui_icons/
+
+# python / build
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.env
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+
+# pyinstaller
+build/
+dist/
+*.spec.bak
+build_exe_log.txt
+
+# OS / editor
+.DS_Store
+Thumbs.db
+desktop.ini
+.idea/
+.vscode/
+*.log
+*.part
+*.part.mp4
