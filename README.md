@@ -1,5 +1,7 @@
 # Fanicon Archive
 
+# 都是g老师和g老师的功劳
+
 [中文文档 (Chinese)](./README_zh.md)
 
 Archive **images / videos / group-chat media / live replays** from Fanicon communities **you have joined** to your local disk.
