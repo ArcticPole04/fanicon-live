@@ -1,0 +1,50 @@
+# 复制本文件为 config.yaml 后填写。不要把 config.yaml 发给别人 / 上传网盘公开处。
+
+# 方式 A：密码登录（Web 版 Fanicon ID / 邮箱 + 密码）
+fanicon_id: ""
+password: ""
+
+# 方式 B：浏览器导出 cookie（推荐，避免明文密码）
+# Netscape cookies.txt 或 JSON；文件存在时优先用 cookie
+cookies_path: "./cookies.txt"
+
+# 代理分流：大流量媒体默认直连，省梯子流量
+proxy:
+  enabled: false
+  url: "http://127.0.0.1:7890"
+  for_api: true      # fanicon.net 接口是否走代理
+  for_media: false   # 图片 CDN（流量大）
+  for_live: false    # 直播回放 CloudFront（流量最大）
+
+media_dir: "./media"
+db_path: "./sqlite.db"
+session_path: "./session.json"
+
+sync:
+  timeline: true      # 时间线总开关
+  timeline_image: true
+  timeline_video: true
+  timeline_live: true   # 直播回放（同步时 ffmpeg 直接收 mp4）
+  timeline_voice: true
+  timeline_other: true
+  group_chat: true    # 群聊图片
+  talk: true          # talk 图片/视频
+  profiles: true      # 头像/封面
+  topics: false       # 话题板（可选）
+
+# 只同步这些 fanclubId（空 = 全部已加入社区）
+fanclub_ids: []
+
+download:
+  skip_existing: true
+  timeout_sec: 60
+  max_retries: 3
+  try_locked_thumbnails: true
+  workers: 8          # 图片并发
+  live_workers: 2     # 直播 ffmpeg 并发（建议 1~3）
+
+# 直播 HLS -> mp4 需要 ffmpeg
+# 可填绝对路径；留空则 install.bat / 程序会自动查找
+ffmpeg_path: ""
+
+rate_limit_sec: 0.35

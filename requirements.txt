@@ -1,0 +1,3 @@
+requests>=2.31.0
+# GUI：Essentials 已含 QtCore/Gui/Widgets，体积小于完整 PySide6
+PySide6-Essentials>=6.6.0

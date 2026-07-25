@@ -1,0 +1,159 @@
+from __future__ import annotations
+
+import hashlib
+import re
+import time
+from pathlib import Path
+from typing import Any
+from urllib.parse import unquote, urlparse
+
+
+_WIN_INVALID = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+_MULTI_SPACE = re.compile(r"\s+")
+
+
+def safe_name(name: str, max_len: int = 80) -> str:
+    s = (name or "").strip() or "unknown"
+    s = _WIN_INVALID.sub("_", s)
+    s = _MULTI_SPACE.sub(" ", s).strip(" .")
+    if not s:
+        s = "unknown"
+    return s[:max_len]
+
+
+def ext_from_url(url: str, default: str = ".bin") -> str:
+    if not url:
+        return default
+    path = unquote(urlparse(url).path)
+    suffix = Path(path).suffix.lower()
+    if suffix in {".jpg", ".jpeg", ".png", ".gif", ".webp", ".mp4", ".m4a", ".mp3", ".mov", ".m3u8", ".ts"}:
+        return ".jpg" if suffix == ".jpeg" else suffix
+    # GCS sometimes ends without useful suffix; sniff common patterns
+    low = url.lower()
+    for key, ext in (
+        (".jpeg", ".jpg"),
+        (".jpg", ".jpg"),
+        (".png", ".png"),
+        (".webp", ".webp"),
+        (".gif", ".gif"),
+        (".mp4", ".mp4"),
+        (".m3u8", ".m3u8"),
+        (".m4a", ".m4a"),
+        (".mp3", ".mp3"),
+    ):
+        if key in low:
+            return ext
+    return default
+
+
+def url_fingerprint(url: str) -> str:
+    """Stable short id from URL path (ignore query/sign)."""
+    if not url:
+        return "empty"
+    p = urlparse(url)
+    base = f"{p.netloc}{p.path}"
+    return hashlib.sha1(base.encode("utf-8")).hexdigest()[:12]
+
+
+def filename_from_url(url: str) -> str:
+    path = unquote(urlparse(url).path)
+    name = Path(path).name
+    if not name or name in {"/", "."}:
+        return url_fingerprint(url) + ext_from_url(url)
+    return safe_name(name, 120)
+
+
+def dig(obj: Any, *keys: str, default=None):
+    cur = obj
+    for k in keys:
+        if cur is None:
+            return default
+        if isinstance(cur, dict):
+            cur = cur.get(k, default if k == keys[-1] else None)
+        else:
+            return default
+    return cur if cur is not None else default
+
+
+def sleep_rate(sec: float) -> None:
+    if sec and sec > 0:
+        time.sleep(sec)
+
+
+def ym_from_ts(ts: Any) -> tuple[str, str]:
+    """Return (yyyy, mm) from unix sec/ms or ISO-ish string."""
+    import datetime as dt
+
+    now = dt.datetime.now()
+    if ts is None:
+        return f"{now.year:04d}", f"{now.month:02d}"
+    try:
+        if isinstance(ts, (int, float)):
+            val = float(ts)
+            if val > 1e12:  # ms
+                val /= 1000.0
+            d = dt.datetime.fromtimestamp(val)
+            return f"{d.year:04d}", f"{d.month:02d}"
+        s = str(ts)
+        # 2026-07-21T... or 2026/07/21
+        m = re.search(r"(20\d{2})[-/](\d{1,2})", s)
+        if m:
+            return m.group(1), f"{int(m.group(2)):02d}"
+    except Exception:
+        pass
+    return f"{now.year:04d}", f"{now.month:02d}"
+
+
+def ensure_dir(path: Path) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def to_rel_under_root(path: Path | str, root: Path) -> str:
+    """Store path relative to tool root so moving the folder across drives keeps working."""
+    root = Path(root).resolve()
+    p = Path(path)
+    try:
+        p = p.resolve()
+    except OSError:
+        p = Path(path)
+    try:
+        rel = p.relative_to(root)
+        return str(rel)
+    except ValueError:
+        # Old absolute path from another drive: keep tail from media\ or media/
+        s = str(p).replace("/", "\\")
+        low = s.lower()
+        marker = "\\media\\"
+        idx = low.find(marker)
+        if idx >= 0:
+            return s[idx + 1 :]  # media\...
+        # session/sqlite at root level
+        name = p.name
+        if name:
+            return name
+        return str(p)
+
+
+def resolve_under_root(stored: str | Path | None, root: Path) -> Path | None:
+    """Resolve DB/config stored path against tool root. Accepts old absolute paths."""
+    if stored is None or stored == "":
+        return None
+    root = Path(root).resolve()
+    p = Path(str(stored))
+    if not p.is_absolute():
+        return (root / p).resolve()
+    # absolute: prefer as-is if exists
+    try:
+        if p.exists():
+            return p.resolve()
+    except OSError:
+        pass
+    # remap foreign-drive absolute -> root-relative tail
+    rel = to_rel_under_root(p, root)
+    # if still absolute-looking, try media tail only
+    cand = root / rel
+    if cand.exists():
+        return cand.resolve()
+    # last resort: same relative attempt
+    return cand
