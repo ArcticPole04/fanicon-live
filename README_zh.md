@@ -1,5 +1,7 @@
 # Fanicon Archive
 
+# 都是g老师和g老师的功劳
+
 [English](./README.md)
 
 把 **你已加入的 Fanicon 社区** 中的图片 / 视频 / 群聊图 / 直播回放，归档到本地。
