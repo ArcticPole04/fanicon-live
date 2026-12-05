@@ -529,18 +529,21 @@ class TestFeatures67(unittest.TestCase):
 
         # 1. Explicit ffmpeg_path overrides bundled root
         got_explicit = find_ffmpeg({"_root": str(self._tmp), "ffmpeg_path": str(explicit)})
-        self.assertEqual(Path(got_explicit), explicit)  # type: ignore[arg-type]
+        self.assertIsNotNone(got_explicit)
+        self.assertEqual(Path(got_explicit).resolve(), explicit.resolve())  # type: ignore[arg-type]
 
         # 2. Bundled root beats shutil.which("ffmpeg")
         with mock.patch("fanicon_archive.media.shutil.which", return_value=r"C:\system\ffmpeg.exe"):
             got_root = find_ffmpeg({"_root": str(self._tmp), "ffmpeg_path": ""})
-            self.assertEqual(Path(got_root), bundled_root)  # type: ignore[arg-type]
+            self.assertIsNotNone(got_root)
+            self.assertEqual(Path(got_root).resolve(), bundled_root.resolve())  # type: ignore[arg-type]
 
             # 3. Directory named ffmpeg is ignored; falls through to bin/ffmpeg.exe
             bundled_root.unlink()
             (self._tmp / "ffmpeg").mkdir(exist_ok=True)
             got_bin = find_ffmpeg({"_root": str(self._tmp), "ffmpeg_path": ""})
-            self.assertEqual(Path(got_bin), bundled_bin)  # type: ignore[arg-type]
+            self.assertIsNotNone(got_bin)
+            self.assertEqual(Path(got_bin).resolve(), bundled_bin.resolve())  # type: ignore[arg-type]
 
         # 4. Frozen exe mode checks <exe_dir>/bin/ffmpeg.exe ahead of PATH
         frozen_dir = self._tmp / "frozen_dist"
@@ -553,7 +556,8 @@ class TestFeatures67(unittest.TestCase):
             mock.patch("fanicon_archive.media.shutil.which", return_value=None),
         ):
             got_frozen = find_ffmpeg({"ffmpeg_path": ""})
-            self.assertEqual(Path(got_frozen), frozen_ff)  # type: ignore[arg-type]
+            self.assertIsNotNone(got_frozen)
+            self.assertEqual(Path(got_frozen).resolve(), frozen_ff.resolve())  # type: ignore[arg-type]
 
 
 if __name__ == "__main__":
