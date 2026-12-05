@@ -12,7 +12,7 @@ from urllib.parse import urlencode
 
 import requests
 
-from .util import sleep_rate
+from .util import sleep_rate, redact_url
 
 log = logging.getLogger("fanicon.client")
 
@@ -49,7 +49,7 @@ class FaniconClient:
         if px.get("enabled") and px.get("url") and px.get("for_api", True):
             p = px["url"]
             self.session.proxies.update({"http": p, "https": p})
-            log.info("API via proxy: %s", p)
+            log.info("API via proxy: %s", redact_url(str(p)))
         else:
             log.info(
                 "API direct (no proxy)%s",

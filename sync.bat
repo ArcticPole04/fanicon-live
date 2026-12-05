@@ -1,12 +1,23 @@
 @echo off
+setlocal
 chcp 65001 >nul
 cd /d "%~dp0"
 echo [sync] Incremental by default. Full rescan: sync.bat --full
-py -3 main.py sync %*
-if errorlevel 1 python main.py sync %*
+set "PY="
+where py >nul 2>&1
+if not errorlevel 1 set "PY=py -3"
+if not defined PY (
+  where python >nul 2>&1
+  if not errorlevel 1 set "PY=python"
+)
+if not defined PY (
+  echo [FAIL] Python not found. Install Python 3.10+ and enable PATH.
+  if not defined FANICON_NO_PAUSE pause
+  exit /b 1
+)
+%PY% main.py sync %*
+set "RC=%ERRORLEVEL%"
 echo.
-echo done. Check: py main.py status
-pause
-
-
-
+if "%RC%"=="0" echo done. Check: py -3 main.py status
+if not defined FANICON_NO_PAUSE pause
+exit /b %RC%

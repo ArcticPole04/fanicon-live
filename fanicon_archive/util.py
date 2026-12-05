@@ -161,3 +161,20 @@ def resolve_under_root(stored: str | Path | None, root: Path) -> Path | None:
         return cand.resolve()
     # last resort: same relative attempt
     return cand
+
+
+_RE_URL_USERINFO = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)([^\s/@]+@)")
+_RE_BOT_TOKEN = re.compile(r"(/bot)[^/\s]+(/)", re.IGNORECASE)
+_RE_SENSITIVE_QS = re.compile(
+    r"([?&](?:token|key|sig|auth|password|secret|access_token)=)[^&\s]+",
+    re.IGNORECASE,
+)
+
+
+def redact_url(text: str) -> str:
+    """Mask URL userinfo, Telegram bot tokens, and sensitive query params for logging."""
+    s = str(text or "")
+    s = _RE_URL_USERINFO.sub(r"\1***@", s)
+    s = _RE_BOT_TOKEN.sub(r"\1***\2", s)
+    s = _RE_SENSITIVE_QS.sub(r"\1***", s)
+    return s

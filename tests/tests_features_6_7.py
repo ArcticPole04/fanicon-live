@@ -559,6 +559,145 @@ class TestFeatures67(unittest.TestCase):
             self.assertIsNotNone(got_frozen)
             self.assertEqual(Path(got_frozen).resolve(), frozen_ff.resolve())  # type: ignore[arg-type]
 
+    def test_win_toast_uses_env_not_command_interpolation(self) -> None:
+        from unittest import mock
+        from fanicon_archive.live import _win_toast
+
+        evil_title = "Live\u2019;Start-Process calc;'"
+        evil_msg = "$(whoami) \u2018test\u2019"
+        with mock.patch("fanicon_archive.live.subprocess.Popen") as popen_mock:
+            ok = _win_toast(evil_title, evil_msg)
+        self.assertTrue(ok)
+        popen_mock.assert_called_once()
+        args, kwargs = popen_mock.call_args
+        cmd = args[0]
+        ps_script = cmd[-1]
+        self.assertIn("$env:FANICON_TOAST_TITLE", ps_script)
+        self.assertIn("$env:FANICON_TOAST_MSG", ps_script)
+        self.assertNotIn("calc", ps_script)
+        self.assertNotIn("whoami", ps_script)
+        self.assertEqual(kwargs["env"]["FANICON_TOAST_TITLE"], evil_title)
+        self.assertEqual(kwargs["env"]["FANICON_TOAST_MSG"], evil_msg)
+
+    def test_log_redaction_for_webhook_and_proxy(self) -> None:
+        import logging
+        from unittest import mock
+        import requests
+        from fanicon_archive.client import FaniconClient
+        from fanicon_archive.live import _webhook_notify
+        from fanicon_archive.util import redact_url
+
+        self.assertEqual(
+            redact_url("http://alice:s3cr3t@127.0.0.1:7890"),
+            "http://***@127.0.0.1:7890",
+        )
+        self.assertEqual(
+            redact_url("https://api.telegram.org/bot123456:ABCDEF_SECRET/sendMessage?token=xyz"),
+            "https://api.telegram.org/bot***/sendMessage?token=***",
+        )
+
+        with self.assertLogs("fanicon.client", level="INFO") as cm:
+            FaniconClient(
+                {
+                    "proxy": {
+                        "enabled": True,
+                        "url": "http://u1:superpass@127.0.0.1:7890",
+                        "for_api": True,
+                    }
+                }
+            )
+        joined = "\n".join(cm.output)
+        self.assertNotIn("superpass", joined)
+        self.assertIn("***@127.0.0.1:7890", joined)
+
+        err = requests.RequestException(
+            "400 Client Error for url: https://api.telegram.org/bot999:MY_BOT_SECRET/sendMessage"
+        )
+        with (
+            mock.patch("fanicon_archive.live.requests.post", side_effect=err),
+            self.assertLogs("fanicon.live", level="WARNING") as wcm,
+        ):
+            ok = _webhook_notify(
+                {
+                    "notify": {
+                        "webhook_url": "https://api.telegram.org/bot{token}/sendMessage",
+                        "webhook_token": "999:MY_BOT_SECRET",
+                        "webhook_chat_id": "1",
+                    }
+                },
+                "t",
+                "m",
+            )
+        self.assertFalse(ok)
+        wjoined = "\n".join(wcm.output)
+        self.assertNotIn("MY_BOT_SECRET", wjoined)
+
+    def test_archive_tab_and_lightbox_reveal_no_file_exists_error(self) -> None:
+        from unittest import mock
+        from PySide6.QtWidgets import QPushButton
+        from fanicon_archive.search import SearchHit, SearchMedia
+        from gui.archive_tab import ArchiveTab
+
+        img_path = self._tmp / "shot.png"
+        _write_png(img_path)
+
+        dlg = ImageLightboxDialog(
+            [{"path": img_path, "filename": "shot.png", "size": img_path.stat().st_size}],
+            start_index=0,
+        )
+        try:
+            with mock.patch("gui.widgets.subprocess.Popen"), mock.patch("gui.widgets.os.startfile", create=True):
+                dlg._reveal_current()
+                dlg._open_current_os()
+        finally:
+            dlg.close()
+            dlg.deleteLater()
+
+        class _DummyOwner(QWidget):
+            root = self._tmp
+            cfg = {"db_path": self._tmp / "sqlite.db"}
+
+        owner = _DummyOwner()
+        at = ArchiveTab(owner)
+        try:
+            at._hits = [
+                SearchHit(
+                    source="timeline",
+                    fanclub_id=1,
+                    fanclub_name="FC",
+                    ref_id="1",
+                    created_ts=0.0,
+                    created_at_str="2026-12-05",
+                    author="Artist",
+                    is_icon=True,
+                    is_manager=False,
+                    title="T",
+                    body="B",
+                    snippet="B",
+                    media=[
+                        SearchMedia(
+                            id=1,
+                            filename="shot.png",
+                            media_kind="image",
+                            local_path="shot.png",
+                            abs_path=img_path,
+                            exists=True,
+                        )
+                    ],
+                )
+            ]
+            at.tbl_results.setRowCount(1)
+            at.tbl_results.selectRow(0)
+            self._app.processEvents()
+            with mock.patch("gui.widgets.subprocess.Popen"), mock.patch("gui.widgets.os.startfile", create=True):
+                btns = [b for b in at._media_box.findChildren(QPushButton) if b.text() == "目录"]
+                self.assertEqual(len(btns), 1)
+                btns[0].click()
+        finally:
+            at.shutdown()
+            at.deleteLater()
+            owner.deleteLater()
+
 
 if __name__ == "__main__":
     unittest.main()

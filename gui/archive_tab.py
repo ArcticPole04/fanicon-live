@@ -3,9 +3,6 @@
 from __future__ import annotations
 
 import logging
-import os
-import subprocess
-import sys
 from pathlib import Path
 from typing import Any
 
@@ -37,7 +34,13 @@ from fanicon_archive.db import Database
 from fanicon_archive.search import SearchHit, SearchQuery
 
 from .doctor_panel import DoctorPanel
-from .widgets import make_card, make_hint, make_section_title, open_path as _open_path
+from .widgets import (
+    make_card,
+    make_hint,
+    make_section_title,
+    open_file as _open_file_in_os,
+    reveal_in_explorer as _reveal_in_explorer,
+)
 from .workers import ArchiveSearchWorker
 
 log = logging.getLogger("fanicon.gui")
@@ -48,18 +51,6 @@ _SOURCE_ZH = {
     "talk": "Talk",
     "topic": "话题板",
 }
-
-
-def _open_file_in_os(path: Path) -> None:
-    path = Path(path)
-    if not path.exists():
-        return
-    if sys.platform.startswith("win"):
-        os.startfile(str(path))  # type: ignore[attr-defined]
-    elif sys.platform == "darwin":
-        subprocess.Popen(["open", str(path)])
-    else:
-        subprocess.Popen(["xdg-open", str(path)])
 
 
 class ArchiveTab(QWidget):
@@ -532,7 +523,7 @@ class ArchiveTab(QWidget):
             btn_dir.setEnabled(sm.exists and sm.abs_path is not None)
             if sm.abs_path is not None:
                 p = sm.abs_path
-                btn_dir.clicked.connect(lambda _=False, path=p: _open_path(path))
+                btn_dir.clicked.connect(lambda _=False, path=p: _reveal_in_explorer(path))
             rl.addWidget(btn_dir)
             self._media_lay.addWidget(row_w)
 

@@ -2,9 +2,6 @@
 
 from __future__ import annotations
 
-import os
-import subprocess
-import sys
 from pathlib import Path
 from typing import Any
 
@@ -21,19 +18,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .widgets import open_path as _open_dir_select
-
-
-def _open_file_os(path: Path) -> None:
-    path = Path(path)
-    if not path.exists():
-        return
-    if sys.platform.startswith("win"):
-        os.startfile(str(path))  # type: ignore[attr-defined]
-    elif sys.platform == "darwin":
-        subprocess.Popen(["open", str(path)])
-    else:
-        subprocess.Popen(["xdg-open", str(path)])
+from .widgets import open_file as _open_file_os, reveal_in_explorer as _open_dir_select
 
 
 def _fmt_size(n: int) -> str:

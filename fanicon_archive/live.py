@@ -30,7 +30,7 @@ from .cancel import CancelToken
 from .client import ApiError, FaniconClient, is_auth_error
 from .db import Database
 from .media import find_ffmpeg
-from .util import ensure_dir, resolve_under_root, safe_name, to_rel_under_root, url_fingerprint
+from .util import ensure_dir, redact_url, resolve_under_root, safe_name, to_rel_under_root, url_fingerprint
 
 log = logging.getLogger("fanicon.live")
 
@@ -59,7 +59,8 @@ def _win_toast(title: str, message: str) -> bool:
     Fired without waiting: the script has to stay alive while the balloon is
     on screen (``Start-Sleep``), and blocking the poll loop for 8 seconds per
     notification stalled the watcher whenever two communities went live
-    together.
+    together. Text is passed strictly via environment variables so untrusted
+    remote titles cannot break out of PowerShell string delimiters.
     """
     ps = (
         "Add-Type -AssemblyName System.Windows.Forms;"
@@ -67,15 +68,19 @@ def _win_toast(title: str, message: str) -> bool:
         "$n = New-Object System.Windows.Forms.NotifyIcon;"
         "$n.Icon = [System.Drawing.SystemIcons]::Information;"
         "$n.Visible = $true;"
-        "$n.ShowBalloonTip(8000,'{t}','{m}',[System.Windows.Forms.ToolTipIcon]::Info);"
+        "$n.ShowBalloonTip(8000,$env:FANICON_TOAST_TITLE,$env:FANICON_TOAST_MSG,[System.Windows.Forms.ToolTipIcon]::Info);"
         "Start-Sleep -Milliseconds 8200;"
         "$n.Dispose()"
-    ).format(t=title.replace("'", "''"), m=message.replace("'", "''"))
+    )
+    env = os.environ.copy()
+    env["FANICON_TOAST_TITLE"] = str(title or "")
+    env["FANICON_TOAST_MSG"] = str(message or "")
     try:
         subprocess.Popen(
             ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            env=env,
             **_hidden_kwargs(),
         )
         return True
@@ -112,7 +117,10 @@ def _webhook_notify(cfg: dict, title: str, message: str) -> bool:
         r.raise_for_status()
         return True
     except requests.RequestException as e:
-        log.warning("webhook failed: %s", e)
+        msg = redact_url(str(e))
+        if token:
+            msg = msg.replace(str(token), "***")
+        log.warning("webhook failed: %s", msg)
         return False
 
 
