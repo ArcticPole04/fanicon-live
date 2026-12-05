@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 from pathlib import Path
@@ -737,7 +738,14 @@ class Syncer:
             for topic in self.client.iter_topics(fid):
                 self._check()
                 n += 1
-                tid = topic.get("id") or topic.get("topicId") or n
+                raw_tid = topic.get("id") or topic.get("topicId")
+                if raw_tid is None or str(raw_tid).strip() == "":
+                    digest = hashlib.sha1(
+                        json.dumps(topic, sort_keys=True, ensure_ascii=False).encode("utf-8")
+                    ).hexdigest()[:16]
+                    tid = f"topic_{digest}"
+                else:
+                    tid = str(raw_tid)
                 self.db.upsert_message(str(tid), "topic", fid, "", topic.get("type"), topic, commit=False)
                 # best-effort extract urls
                 urls = list(self._extract_urls(topic))

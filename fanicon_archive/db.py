@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import datetime as dt
 import json
 import logging
 import sqlite3
@@ -11,6 +12,8 @@ from typing import Any
 from .util import MIN_MP4_BYTES, to_rel_under_root
 
 log = logging.getLogger("fanicon.db")
+
+CURRENT_SCHEMA_VERSION = 1
 
 
 SCHEMA = """
@@ -37,14 +40,15 @@ CREATE TABLE IF NOT EXISTS cards (
 );
 
 CREATE TABLE IF NOT EXISTS messages (
-    id TEXT PRIMARY KEY,
+    id TEXT NOT NULL,
     source TEXT NOT NULL,
     fanclub_id INTEGER NOT NULL,
     thread_id TEXT NOT NULL DEFAULT '',
     msg_type INTEGER,
     created_at TEXT,
     raw_json TEXT NOT NULL DEFAULT '',
-    synced_at INTEGER NOT NULL DEFAULT 0
+    synced_at INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (source, fanclub_id, id)
 );
 
 CREATE TABLE IF NOT EXISTS media_files (
@@ -74,7 +78,11 @@ CREATE TABLE IF NOT EXISTS live_recordings (
     error TEXT NOT NULL DEFAULT '',
     bytes INTEGER NOT NULL DEFAULT 0,
     started_at INTEGER NOT NULL DEFAULT 0,
-    finished_at INTEGER NOT NULL DEFAULT 0
+    finished_at INTEGER NOT NULL DEFAULT 0,
+    owner_pid INTEGER NOT NULL DEFAULT 0,
+    owner_token TEXT NOT NULL DEFAULT '',
+    stop_reason TEXT NOT NULL DEFAULT '',
+    attempt_seq INTEGER NOT NULL DEFAULT 1
 );
 
 CREATE INDEX IF NOT EXISTS idx_cards_fc ON cards(fanclub_id);
@@ -97,6 +105,7 @@ class Database:
         self.conn.execute("PRAGMA synchronous=NORMAL")
         self.conn.executescript(SCHEMA)
         self.conn.commit()
+        self._run_schema_migrations()
         # The path migration is a full-table scan; running it on every open was
         # multiplied by each component that opens the DB (LiveTab, StatusWorker,
         # SyncWorker), so record completion in meta and skip it afterwards.
@@ -118,8 +127,96 @@ class Database:
         with self._lock:
             self.conn.commit()
 
+    def _backup_before_migration(self, tag: str) -> Path | None:
+        """Create a WAL-consistent single-file SQLite backup prior to schema changes."""
+        if str(self.path) == ":memory:":
+            return None
+        backup_dir = self.path.parent / "backups"
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        stamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+        dst_path = backup_dir / f"{self.path.stem}_{tag}_{stamp}.db"
+        dst_conn = sqlite3.connect(dst_path)
+        try:
+            with self._lock:
+                self.conn.backup(dst_conn)
+        finally:
+            dst_conn.close()
+        log.info("created WAL-consistent DB backup: %s", dst_path)
+        return dst_path
+
+    def _run_schema_migrations(self) -> None:
+        with self._lock:
+            ver = int(self.conn.execute("PRAGMA user_version").fetchone()[0])
+            if ver >= CURRENT_SCHEMA_VERSION:
+                return
+
+            msg_cols = self.conn.execute("PRAGMA table_info(messages)").fetchall()
+            msg_pk_cols = [c for c in msg_cols if int(c["pk"] or 0) > 0]
+            need_msg_pk = len(msg_pk_cols) == 1
+
+            live_cols = {c["name"] for c in self.conn.execute("PRAGMA table_info(live_recordings)").fetchall()}
+            missing_live_cols = [
+                (col, ddl)
+                for col, ddl in (
+                    ("owner_pid", "INTEGER NOT NULL DEFAULT 0"),
+                    ("owner_token", "TEXT NOT NULL DEFAULT ''"),
+                    ("stop_reason", "TEXT NOT NULL DEFAULT ''"),
+                    ("attempt_seq", "INTEGER NOT NULL DEFAULT 1"),
+                )
+                if col not in live_cols
+            ]
+
+            has_rows = False
+            if need_msg_pk or missing_live_cols:
+                cnt_m = int(self.conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0])
+                cnt_l = int(self.conn.execute("SELECT COUNT(*) FROM live_recordings").fetchone()[0])
+                has_rows = (cnt_m + cnt_l) > 0
+
+            if has_rows:
+                self._backup_before_migration("pre_v1")
+
+            try:
+                self.conn.execute("BEGIN")
+                if need_msg_pk:
+                    self.conn.execute(
+                        """
+                        CREATE TABLE messages_v1 (
+                            id TEXT NOT NULL,
+                            source TEXT NOT NULL,
+                            fanclub_id INTEGER NOT NULL,
+                            thread_id TEXT NOT NULL DEFAULT '',
+                            msg_type INTEGER,
+                            created_at TEXT,
+                            raw_json TEXT NOT NULL DEFAULT '',
+                            synced_at INTEGER NOT NULL DEFAULT 0,
+                            PRIMARY KEY (source, fanclub_id, id)
+                        )
+                        """
+                    )
+                    self.conn.execute(
+                        """
+                        INSERT OR REPLACE INTO messages_v1(id, source, fanclub_id, thread_id, msg_type, created_at, raw_json, synced_at)
+                        SELECT id, source, fanclub_id, thread_id, msg_type, created_at, raw_json, synced_at FROM messages
+                        """
+                    )
+                    self.conn.execute("DROP TABLE messages")
+                    self.conn.execute("ALTER TABLE messages_v1 RENAME TO messages")
+                    self.conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_fc ON messages(fanclub_id, source)")
+
+                for col, ddl in missing_live_cols:
+                    self.conn.execute(f"ALTER TABLE live_recordings ADD COLUMN {col} {ddl}")
+
+                self.conn.execute(
+                    "UPDATE live_recordings SET stop_reason='legacy' WHERE status='completed' AND (stop_reason IS NULL OR stop_reason='')"
+                )
+                self.conn.execute(f"PRAGMA user_version = {CURRENT_SCHEMA_VERSION}")
+                self.conn.commit()
+            except Exception:
+                self.conn.rollback()
+                raise
+
     def migrate_local_paths_to_relative(self) -> int:
-        """Rewrite absolute local_path rows to paths relative to tool_root (portable across drives)."""
+        """Rewrite absolute local_path rows under tool_root to relative paths, preserving external paths."""
         root = self.tool_root
         updated = 0
         with self._lock:
@@ -129,20 +226,11 @@ class Database:
             for row in rows:
                 stored = row["local_path"] or ""
                 p = Path(stored)
-                # already relative?
                 if not p.is_absolute() and ":" not in stored[:3]:
                     continue
                 rel = to_rel_under_root(stored, root)
-                # normalize: avoid leaving drive letters
                 if Path(rel).is_absolute() or (len(rel) >= 2 and rel[1] == ":"):
-                    # force media tail
-                    s = str(stored).replace("/", "\\")
-                    low = s.lower()
-                    idx = low.find("\\media\\")
-                    if idx >= 0:
-                        rel = s[idx + 1 :]
-                    else:
-                        continue
+                    continue
                 if rel != stored:
                     self.conn.execute(
                         "UPDATE media_files SET local_path=? WHERE id=?",
@@ -243,7 +331,7 @@ class Database:
                 """
                 INSERT INTO messages(id, source, fanclub_id, thread_id, msg_type, created_at, raw_json, synced_at)
                 VALUES(?,?,?,?,?,?,?,?)
-                ON CONFLICT(id) DO UPDATE SET
+                ON CONFLICT(source, fanclub_id, id) DO UPDATE SET
                   msg_type=excluded.msg_type,
                   created_at=excluded.created_at,
                   raw_json=excluded.raw_json,

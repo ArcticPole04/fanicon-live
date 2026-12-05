@@ -698,6 +698,111 @@ class TestFeatures67(unittest.TestCase):
             at.deleteLater()
             owner.deleteLater()
 
+    def test_schema_v0_to_v1_migration_and_messages_composite_pk(self) -> None:
+        import sqlite3
+
+        db_path = self._tmp / "legacy_v0.db"
+        conn = sqlite3.connect(db_path)
+        conn.executescript(
+            """
+            CREATE TABLE messages (
+                id TEXT PRIMARY KEY,
+                source TEXT NOT NULL,
+                fanclub_id INTEGER NOT NULL,
+                thread_id TEXT NOT NULL DEFAULT '',
+                msg_type INTEGER,
+                created_at TEXT,
+                raw_json TEXT NOT NULL DEFAULT '',
+                synced_at INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE live_recordings (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                fanclub_id INTEGER NOT NULL,
+                card_id TEXT NOT NULL DEFAULT '',
+                title TEXT NOT NULL DEFAULT '',
+                url TEXT NOT NULL DEFAULT '',
+                url_fp TEXT NOT NULL DEFAULT '',
+                local_path TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'recording',
+                error TEXT NOT NULL DEFAULT '',
+                bytes INTEGER NOT NULL DEFAULT 0,
+                started_at INTEGER NOT NULL DEFAULT 0,
+                finished_at INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT INTO messages(id, source, fanclub_id, thread_id, msg_type, created_at, raw_json, synced_at)
+            VALUES('100', 'group_chat', 1, '', 0, '2026-12-01', '{"body":"gc"}', 10);
+            INSERT INTO live_recordings(fanclub_id, card_id, title, status, bytes)
+            VALUES(1, '555', 'LegacyLive', 'completed', 4096);
+            PRAGMA user_version = 0;
+            """
+        )
+        conn.commit()
+        conn.close()
+
+        db = Database(db_path, tool_root=self._tmp)
+        try:
+            ver = int(db.fetchone("PRAGMA user_version")[0])
+            self.assertEqual(ver, 1)
+
+            backups = list((self._tmp / "backups").glob("legacy_v0_pre_v1_*.db"))
+            self.assertEqual(len(backups), 1)
+
+            rec_row = db.fetchone("SELECT stop_reason, attempt_seq FROM live_recordings WHERE card_id='555'")
+            self.assertEqual(rec_row["stop_reason"], "legacy")
+            self.assertEqual(rec_row["attempt_seq"], 1)
+
+            # Same message ID across different sources & fanclubs must NOT overwrite each other
+            db.upsert_message("100", "talk", 1, "t1", 0, {"body": "talk1"})
+            db.upsert_message("100", "topic", 1, "", 0, {"body": "topic1"})
+            db.upsert_message("100", "topic", 2, "", 0, {"body": "topic2"})
+            total = int(db.fetchone("SELECT COUNT(*) FROM messages WHERE id='100'")[0])
+            self.assertEqual(total, 4)
+        finally:
+            db.close()
+
+    def test_external_media_dir_and_path_traversal_guard(self) -> None:
+        from fanicon_archive.live import _unique_live_out_path
+        from fanicon_archive.util import resolve_under_root, to_rel_under_root
+
+        tool_root = self._tmp / "app"
+        ext_media = self._tmp / "external_backup" / "FC1" / "timeline" / "2026" / "12" / "photo.jpg"
+        tool_root.mkdir(parents=True, exist_ok=True)
+        ext_media.parent.mkdir(parents=True, exist_ok=True)
+        ext_media.write_bytes(b"JPEGDATA")
+
+        stored = to_rel_under_root(ext_media, tool_root)
+        self.assertTrue(Path(stored).is_absolute())
+        self.assertEqual(Path(stored).resolve(), ext_media.resolve())
+
+        db = Database(tool_root / "sqlite.db", tool_root=tool_root)
+        try:
+            u = "http://example.invalid/photo.jpg"
+            fp = url_fingerprint(u)
+            db.upsert_media(
+                source="timeline",
+                fanclub_id=1,
+                ref_id="10",
+                url=u,
+                url_fp=fp,
+                media_kind="image",
+                local_path=stored,
+                status="ok",
+            )
+            self.assertTrue(db.media_done(fp, "timeline", "10"))
+            resolved = resolve_under_root(stored, tool_root)
+            self.assertEqual(resolved, ext_media.resolve())
+        finally:
+            db.close()
+
+        # Relative traversal must be rejected
+        self.assertIsNone(resolve_under_root("../../evil.txt", tool_root))
+
+        # card_id with traversal chars must stay sanitized inside live_root
+        live_root = self._tmp / "live_root"
+        live_root.mkdir(parents=True, exist_ok=True)
+        out = _unique_live_out_path(live_root, "Show", "../../bad:id")
+        self.assertTrue(out.resolve().is_relative_to(live_root.resolve()))
+
 
 if __name__ == "__main__":
     unittest.main()

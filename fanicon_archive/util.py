@@ -114,53 +114,43 @@ def ensure_dir(path: Path) -> Path:
 
 
 def to_rel_under_root(path: Path | str, root: Path) -> str:
-    """Store path relative to tool root so moving the folder across drives keeps working."""
+    """Store path relative to tool root when inside it; preserve external absolute paths."""
     root = Path(root).resolve()
     p = Path(path)
     try:
         p = p.resolve()
     except OSError:
         p = Path(path)
-    try:
-        rel = p.relative_to(root)
-        return str(rel)
-    except ValueError:
-        # Old absolute path from another drive: keep tail from media\ or media/
-        s = str(p).replace("/", "\\")
-        low = s.lower()
-        marker = "\\media\\"
-        idx = low.find(marker)
-        if idx >= 0:
-            return s[idx + 1 :]  # media\...
-        # session/sqlite at root level
-        name = p.name
-        if name:
-            return name
-        return str(p)
+    if p.is_relative_to(root):
+        return str(p.relative_to(root))
+    return str(p)
 
 
 def resolve_under_root(stored: str | Path | None, root: Path) -> Path | None:
-    """Resolve DB/config stored path against tool root. Accepts old absolute paths."""
+    """Resolve DB/config stored path against tool root while blocking relative traversal."""
     if stored is None or stored == "":
         return None
     root = Path(root).resolve()
     p = Path(str(stored))
     if not p.is_absolute():
-        return (root / p).resolve()
-    # absolute: prefer as-is if exists
+        cand = (root / p).resolve()
+        if not cand.is_relative_to(root):
+            return None
+        return cand
     try:
         if p.exists():
             return p.resolve()
     except OSError:
         pass
-    # remap foreign-drive absolute -> root-relative tail
-    rel = to_rel_under_root(p, root)
-    # if still absolute-looking, try media tail only
-    cand = root / rel
-    if cand.exists():
-        return cand.resolve()
-    # last resort: same relative attempt
-    return cand
+    # Legacy cross-drive relocation fallback: only remap \media\... tail under root.
+    s = str(p).replace("/", "\\")
+    idx = s.lower().find("\\media\\")
+    if idx >= 0:
+        tail = s[idx + 1 :]
+        cand = (root / tail).resolve()
+        if cand.is_relative_to(root) and cand.exists():
+            return cand
+    return p
 
 
 _RE_URL_USERINFO = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)([^\s/@]+@)")

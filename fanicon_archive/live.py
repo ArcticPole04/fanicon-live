@@ -251,7 +251,7 @@ class LiveRecorder:
         stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime())
         # The timestamp keeps two broadcasts with the same title apart; card_id
         # alone is reused across restarts and would overwrite the earlier file.
-        self.parts_dir = self.live_root / f"{safe_name(str(fanclub_id))}-{self.card_id}-{stamp}"
+        self.parts_dir = self.live_root / f"{safe_name(str(fanclub_id))}-{safe_name(str(self.card_id))}-{stamp}"
         self.rec: Recording | None = None
         self._status: str = ""
 
@@ -562,7 +562,7 @@ def _unique_live_out_path(live_root: Path, title: str, card_id: str) -> Path:
     so dots inside titles (e.g. ``Vol.2`` or ``2026.12.05``) never truncate the
     trailing ``-{card_id}`` suffix.
     """
-    stem = f"{safe_name(title)}-{card_id}"
+    stem = f"{safe_name(title)}-{safe_name(str(card_id))}"
     candidate = live_root / f"{stem}.mp4"
     n = 2
     while candidate.exists():
@@ -737,7 +737,7 @@ def find_parts_dir_for_recording(
     if not live_root.is_dir():
         return None
     fid = safe_name(str(rec_row.get("fanclub_id") or ""))
-    cid = str(rec_row.get("card_id") or "")
+    cid = safe_name(str(rec_row.get("card_id") or ""))
     if not cid:
         return None
 
