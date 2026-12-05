@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QFont, QFontMetrics
 from PySide6.QtWidgets import (
     QAbstractSpinBox,
     QFrame,
@@ -108,8 +109,14 @@ def make_stepper(spin: QSpinBox) -> QWidget:
     spin.setButtonSymbols(QAbstractSpinBox.UpDownArrows)
     spin.setAlignment(Qt.AlignCenter)
     spin.setMinimumHeight(40)
-    spin.setMinimumWidth(80)
-    spin.setMaximumWidth(100)
+    f = QFont(spin.font())
+    f.setPixelSize(16)
+    f.setWeight(QFont.DemiBold)
+    sample = f"{spin.prefix()}{spin.maximum()}{spin.suffix()}"
+    needed = QFontMetrics(f).horizontalAdvance(sample) + 36
+    has_affix = bool(spin.prefix() or spin.suffix())
+    spin.setMinimumWidth(max(80, needed) if has_affix else 80)
+    spin.setMaximumWidth(max(100, needed))
     spin.setStyleSheet(
         "QSpinBox {"
         "  font-size: 16px;"

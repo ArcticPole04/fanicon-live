@@ -291,13 +291,19 @@ def build_settings_tab(win) -> QWidget:
     win.sp_auto_sync_min.setRange(15, 1440)
     win.sp_auto_sync_min.setSuffix(" 分钟")
     as_row.addWidget(make_stepper(win.sp_auto_sync_min))
+    as_row.addStretch(1)
+    cas.addLayout(as_row)
+
+    as_presets = QHBoxLayout()
+    as_presets.setSpacing(8)
+    as_presets.addWidget(QLabel("快捷预设"))
     for label, mins in (("30分", 30), ("1小时", 60), ("2小时", 120), ("6小时", 360), ("12小时", 720)):
         b = QPushButton(label)
         b.setObjectName("PillBtn")
         b.clicked.connect(lambda _=False, m=mins: win.sp_auto_sync_min.setValue(m))
-        as_row.addWidget(b)
-    as_row.addStretch(1)
-    cas.addLayout(as_row)
+        as_presets.addWidget(b)
+    as_presets.addStretch(1)
+    cas.addLayout(as_presets)
 
     as_opts = QHBoxLayout()
     as_opts.setSpacing(18)

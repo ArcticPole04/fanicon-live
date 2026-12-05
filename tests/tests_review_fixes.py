@@ -45,10 +45,14 @@ def check(name: str, cond: bool, detail: str = "") -> None:
 
 
 def _cfg(tmp: Path, **proxy) -> dict:
+    fake_ff = tmp / "ffmpeg.exe"
+    fake_ff.parent.mkdir(parents=True, exist_ok=True)
+    fake_ff.write_bytes(b"")
     return {
         "_root": str(tmp),
         "media_dir": str(tmp / "media"),
         "db_path": str(tmp / "db.sqlite"),
+        "ffmpeg_path": str(fake_ff),
         "live": {"segment_seconds": 10, "poll_seconds": 30},
         "proxy": proxy,
     }

@@ -56,6 +56,22 @@ def check(name: str, cond: bool, detail: str = "") -> None:
         FAILS.append(name)
 
 
+def _make_cfg(td: str) -> dict:
+    """Load an isolated config in *td* without relying on repo-root config.yaml."""
+    root = Path(td)
+    root.mkdir(parents=True, exist_ok=True)
+    example = Path(__file__).resolve().parent.parent / "config.example.yaml"
+    cfg_path = root / "config.yaml"
+    if example.exists():
+        cfg_path.write_text(example.read_text(encoding="utf-8"), encoding="utf-8")
+    else:
+        cfg_path.write_text("media_dir: ./media\ndb_path: ./t.db\n", encoding="utf-8")
+    cfg = load_config(cfg_path)
+    cfg["media_dir"] = str(root / "media")
+    cfg["db_path"] = str(root / "t.db")
+    return cfg
+
+
 # ---------------------------------------------------------------- guard 1
 
 
@@ -63,8 +79,7 @@ def test_enqueue_deduplicates_same_url() -> None:
     """One card must never enqueue the same file twice (the actual root cause)."""
     print(":: Syncer._enqueue dedupes (url, source, ref_id)")
     td = tempfile.mkdtemp()
-    cfg = load_config(None)
-    cfg["media_dir"] = str(Path(td) / "media")
+    cfg = _make_cfg(td)
     db = Database(str(Path(td) / "t.db"))
     try:
         st = MediaStore(cfg, db, requests.Session())
@@ -99,8 +114,7 @@ def test_same_dest_never_has_two_writers() -> None:
     """Workers resolving to one destination must serialise, not interleave."""
     print(":: MediaStore serialises writers per destination")
     td = tempfile.mkdtemp()
-    cfg = load_config(None)
-    cfg["media_dir"] = str(Path(td) / "media")
+    cfg = _make_cfg(td)
     db = Database(str(Path(td) / "t.db"))
     try:
         st = MediaStore(cfg, db, requests.Session())
@@ -151,8 +165,7 @@ def test_decodes_cleanly_rejects_interleaved() -> None:
     """A large file with a bogus box structure must be reported as bad."""
     print(":: decodes_cleanly rejects an interleaved product")
     td = tempfile.mkdtemp()
-    cfg = load_config(None)
-    cfg["media_dir"] = str(Path(td) / "media")
+    cfg = _make_cfg(td)
     db = Database(str(Path(td) / "t.db"))
     try:
         st = MediaStore(cfg, db, requests.Session())
@@ -188,8 +201,7 @@ def test_decodes_cleanly_accepts_genuine() -> None:
     """The probe must not reject a real file (no false positives)."""
     print(":: decodes_cleanly accepts a genuine product")
     td = _tmpdir()
-    cfg = load_config(None)
-    cfg["media_dir"] = str(Path(td) / "media")
+    cfg = _make_cfg(td)
     db = Database(str(Path(td) / "t.db"))
     try:
         st = MediaStore(cfg, db, requests.Session())

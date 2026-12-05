@@ -140,19 +140,26 @@ def test_stepper_digits_visible() -> None:
 
     for spin in spins:
         edit = spin.findChild(QLineEdit)
-        text = spin.text()
-        width = edit.width() if edit is not None else -1
-        needed = spin.fontMetrics().horizontalAdvance(text)
-        check(
-            f"value {text!r} fits in its edit box",
-            width >= needed + 4,
-            f"le={width} needed={needed}",
-        )
-        check(
-            f"value {text!r} is non-empty",
-            bool(text.strip()),
-            f"text={text!r}",
-        )
+        orig_val = spin.value()
+        for val in (orig_val, spin.maximum()):
+            if val != spin.value():
+                spin.setValue(val)
+                app.processEvents()
+            text = spin.text()
+            width = edit.width() if edit is not None else -1
+            needed = spin.fontMetrics().horizontalAdvance(text)
+            check(
+                f"value {text!r} fits in its edit box",
+                width >= needed + 4,
+                f"le={width} needed={needed}",
+            )
+            check(
+                f"value {text!r} is non-empty",
+                bool(text.strip()),
+                f"text={text!r}",
+            )
+        if spin.value() != orig_val:
+            spin.setValue(orig_val)
 
     # the external - / + buttons must still exist and be wired
     minus = [b for b in win.findChildren(type(win.live_tab.btn_start)) if b.text() in ("-", "+")]
