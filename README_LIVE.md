@@ -176,19 +176,22 @@ media/_live/
 ## 测试
 
 ```bat
-python tests_live_smoke.py       :: 录制+合并+死链优雅失败
-python tests_watcher.py          :: 开播检测+去重+取消
-python tests_crash_recovery.py   :: 硬杀 ffmpeg 后的数据存活
-python tests_gui_close.py        :: 关窗口杀 ffmpeg、无孤儿进程
-python tests_review_fixes.py     :: 代码审查 13 项缺陷的回归钉
-python tests_review_2026_11_21.py :: 2026-11-21 复审报告的回归钉（32 断言）
-python tests_timeline_v2.py      :: v2 时间线迁移的回归钉（13 断言）
-python tests_archive_integrity.py :: 归档 mp4 不被写坏的回归钉（7 断言）
-python tests_gui_display.py      :: 设置页 stepper 数字与复选框对勾的回归钉
-python tests_single_instance.py  :: 单实例锁：第二实例被拒、硬杀不卡死（16 断言）
-python tests_log_retention.py    :: 日志碎片清理/轮转/配置往返（22 断言）
-python tests_last_sync_label.py  :: 「上次同步」刷新时机与中文模式名（13 断言）
-python tests_http_resume.py      :: Range 断点续传/连接池/-rw_timeout（25 断言）
+py -3 run_tests.py                    :: 运行全部离线回归测试（11 组，CI 默认入口）
+py -3 run_tests.py --all              :: 包含需 ffmpeg / 合成流的端到端测试
+
+python tests/tests_live_smoke.py       :: 录制+合并+死链优雅失败
+python tests/tests_watcher.py          :: 开播检测+去重+取消
+python tests/tests_crash_recovery.py   :: 硬杀 ffmpeg 后的数据存活
+python tests/tests_gui_close.py        :: 关窗口杀 ffmpeg、无孤儿进程
+python tests/tests_review_fixes.py     :: 代码审查 13 项缺陷的回归钉
+python tests/tests_review_2026_11_21.py :: 2026-11-21 复审报告的回归钉（32 断言）
+python tests/tests_timeline_v2.py      :: v2 时间线迁移的回归钉（13 断言）
+python tests/tests_archive_integrity.py :: 归档 mp4 不被写坏的回归钉（7 断言）
+python tests/tests_gui_display.py      :: 设置页 stepper 数字与复选框对勾的回归钉
+python tests/tests_single_instance.py  :: 单实例锁：第二实例被拒、硬杀不卡死（16 断言）
+python tests/tests_log_retention.py    :: 日志碎片清理/轮转/配置往返（22 断言）
+python tests/tests_last_sync_label.py  :: 「上次同步」刷新时机与中文模式名（13 断言）
+python tests/tests_http_resume.py      :: Range 断点续传/连接池/-rw_timeout（25 断言）
 ```
 
 `tests_review_fixes.py`、`tests_review_2026_11_21.py`、`tests_timeline_v2.py` 与 `tests_archive_integrity.py` 都不联网，几秒跑完，适合每次改完 `fanicon_archive/` 先跑它们。后者覆盖：配置里的 `#` 不再截断、过期 cookie 回退、代理双向回退、`-t` 在输出侧、`max_record_seconds` 墙上时钟、死代码清除、`live_workers` 默认一致、缺 ffmpeg 报可读错误、通知非阻塞、社区列表刷新、`live_via_proxy` 往返。`tests_timeline_v2.py` 用打桩的 HTTP 层钉住 v2 路由形态（`/v2/timeline/...` 不带 `/api`、`maxId` 分页、占位卡过滤、`stop_at_id` 增量、详情必带 `fanclubId`、水位线排除哨兵 id）。`tests_archive_integrity.py` 钉住归档损坏的三道防线：`_enqueue` 按 `(url, source, ref_id)` 去重、每目的地单写者锁（4 线程打桩后并发峰值必须为 1）、`decodes_cleanly` 对垃圾 mp4 判坏且对 ffmpeg 合成的真样本判好（它只用 ffmpeg 生成一个 2 秒样本，不联网）。

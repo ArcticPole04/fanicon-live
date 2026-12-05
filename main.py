@@ -360,8 +360,8 @@ def build_parser() -> argparse.ArgumentParser:
         dest="fanclub_id",
         help="只同步指定 fanclubId，可重复",
     )
-    s.add_argument("--workers", type=int, default=None, help="图片并发线程数（默认 config 8）")
-    s.add_argument("--live-workers", type=int, default=None, help="直播 ffmpeg 并发（默认 config 3）")
+    s.add_argument("--workers", type=int, default=None, help="图片并发线程数（默认 config 4）")
+    s.add_argument("--live-workers", type=int, default=None, help="直播 ffmpeg 并发（默认 config 2）")
     s.add_argument(
         "--full",
         action="store_true",
