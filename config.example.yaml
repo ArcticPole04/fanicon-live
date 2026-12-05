@@ -1,36 +1,35 @@
-# 复制本文件为 config.yaml 后填写。不要把 config.yaml 发给别人 / 上传网盘公开处。
+# 复制本文件为 config.yaml 后填写。不要外传 config.yaml。
 
 # 方式 A：密码登录（Web 版 Fanicon ID / 邮箱 + 密码）
 fanicon_id: ""
 password: ""
 
 # 方式 B：浏览器导出 cookie（推荐，避免明文密码）
-# Netscape cookies.txt 或 JSON；文件存在时优先用 cookie
 cookies_path: "./cookies.txt"
 
 # 代理分流：大流量媒体默认直连，省梯子流量
 proxy:
   enabled: false
-  url: "http://127.0.0.1:7890"
-  for_api: true      # fanicon.net 接口是否走代理
-  for_media: false   # 图片 CDN（流量大）
-  for_live: false    # 直播回放 CloudFront（流量最大）
+  url: "http://127.0.0.1:7890"   # 示例代理地址（如 Clash 默认 7890），按实际软件填写
+  for_api: true       # fanicon.net 接口是否走代理
+  for_media: true     # 图片 CDN（直连被墙时必开；需 enabled: true）
+  for_live: true      # 直播流（流量最大）
 
 media_dir: "./media"
 db_path: "./sqlite.db"
 session_path: "./session.json"
 
 sync:
-  timeline: true      # 时间线总开关
+  timeline: true
   timeline_image: true
   timeline_video: true
-  timeline_live: true   # 直播回放（同步时 ffmpeg 直接收 mp4）
+  timeline_live: true
   timeline_voice: true
   timeline_other: true
-  group_chat: true    # 群聊图片
-  talk: true          # talk 图片/视频
-  profiles: true      # 头像/封面
-  topics: false       # 话题板（可选）
+  group_chat: true
+  talk: true
+  profiles: true
+  topics: false
 
 # 只同步这些 fanclubId（空 = 全部已加入社区）
 fanclub_ids: []
@@ -40,11 +39,55 @@ download:
   timeout_sec: 60
   max_retries: 3
   try_locked_thumbnails: true
-  workers: 8          # 图片并发
-  live_workers: 2     # 直播 ffmpeg 并发（建议 1~3）
+  workers: 4
+  live_workers: 2
 
-# 直播 HLS -> mp4 需要 ffmpeg
-# 可填绝对路径；留空则 install.bat / 程序会自动查找
+# ---------------------------------------------------------------------------
+# 以下是新增的「实时守望 + 录制」配置（原项目没有这一段）
+# ---------------------------------------------------------------------------
+live:
+  # 轮询间隔（秒）。一个社区每轮只请求最新一页卡片，开销很小；
+  # 20 秒起步，社区多时可放宽到 60~120。
+  poll_seconds: 30
+  # 每轮每个社区翻几页（1 页足够发现「刚开播」，翻多了纯浪费）
+  page_limit: 1
+  # 发现直播就自动录制；false = 只通知不录
+  auto_record: true
+  # 分片时长（秒）。录制写成 part_0000.ts 分片，进程崩了只丢当前片；
+  # 结束后自动合并成 mp4。
+  segment_seconds: 10
+  # 单个录制任务上限字节（0 = 不限）
+  max_bytes: 0
+  # 单个录制任务上限秒数（0 = 不限，直到直播结束或手动停止）
+  max_record_seconds: 0
+
+notify:
+  # Windows 右下角气泡（用 PowerShell 系统自带 NotifyIcon，无需装模块）
+  toast: true
+  # 通用 webhook：Telegram / Discord / Slack 的 incoming hook 都能用。
+  # Telegram 填 https://api.telegram.org/bot{token}/sendMessage 并填下面两项。
+  webhook_url: ""
+  webhook_token: ""
+  webhook_chat_id: ""
+
+# 定时自动增量同步（GUI 后台常驻时生效）
+auto_sync:
+  enabled: false
+  # 同步周期（分钟），范围 15 ~ 1440，默认 120（2 小时）
+  interval_minutes: 120
+  # 正在录制直播时自动顺延，避免抢占录播流带宽
+  pause_when_recording: true
+  # 自动同步拉取到新媒体时发送系统托盘通知
+  notify_on_new: true
+
+# 会话日志保留策略（GUI 每次启动在 logs/ 下新建一个 session_<时间戳>_<pid>.log）
+logging:
+  # 保留多少个会话日志；更旧的按时间戳删掉。当前正在写的那个永不删。
+  keep_sessions: 20
+  # 单个会话日志超过这个大小（MB）就轮转，保留 3 个备份；0 = 不限制。
+  # 实测连续同步约 105 KB/h，8 MB ≈ 76 小时连跑。
+  max_mb: 8
+
 ffmpeg_path: ""
 
 rate_limit_sec: 0.35

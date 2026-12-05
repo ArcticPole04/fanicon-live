@@ -11,6 +11,10 @@ from urllib.parse import unquote, urlparse
 _WIN_INVALID = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 _MULTI_SPACE = re.compile(r"\s+")
 
+# Minimum valid size (bytes) for a completed MP4 archive, shared by DB checks,
+# local completeness checks, and HLS download validation.
+MIN_MP4_BYTES = 2_000
+
 
 def safe_name(name: str, max_len: int = 80) -> str:
     s = (name or "").strip() or "unknown"

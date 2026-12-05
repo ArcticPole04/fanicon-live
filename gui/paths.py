@@ -38,7 +38,7 @@ def ensure_config_file(root: Path | None = None) -> Path:
         "sync:\n  timeline: true\n  group_chat: true\n  talk: true\n  profiles: true\n  topics: false\n"
         "fanclub_ids: []\n"
         "download:\n  skip_existing: true\n  timeout_sec: 60\n  max_retries: 3\n"
-        "  try_locked_thumbnails: true\n  workers: 8\n  live_workers: 2\n"
+        "  try_locked_thumbnails: true\n  workers: 4\n  live_workers: 2\n"
         'ffmpeg_path: ""\nrate_limit_sec: 0.35\n',
         encoding="utf-8",
     )

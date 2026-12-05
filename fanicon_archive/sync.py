@@ -51,6 +51,27 @@ GC_TYPE = {
 }
 
 
+def _bucket_for(source: str, media_kind: str) -> str:
+    """Reconstruct target bucket name from (source, media_kind)."""
+    s = (source or "").lower()
+    k = (media_kind or "").lower()
+    if s == "profile":
+        return "profile"
+    if s == "group_chat":
+        return "group_chat"
+    if s == "talk":
+        return "talk"
+    if s == "topic":
+        return "video" if k == "video" else "topic"
+    if k == "live":
+        return "live"
+    if k == "video":
+        return "video"
+    if k == "voice":
+        return "voice"
+    return "timeline"
+
+
 class Syncer:
     def __init__(
         self,
@@ -74,6 +95,9 @@ class Syncer:
         self.cancel = cancel or getattr(store, "cancel", None) or CancelToken()
         self.on_progress = on_progress or getattr(store, "on_progress", None)
         self._job_q: list[dict] = []
+        # (url, source, ref_id) triples already queued, so one card never
+        # queues the same file twice and races itself in the worker pool.
+        self._enqueued: set[tuple[str, str, str]] = set()
         # True: only collect jobs (scan phase); download happens once at end
         self._defer_download = False
         self._fc_index = 0
@@ -101,6 +125,20 @@ class Syncer:
         self._check()
         if not job.get("url"):
             return
+        # Deduplicate on (url, source, ref_id): the same card grows enqueued twice
+        # when its list payload and its detail payload carry the same fileUrl
+        # (see the Live branch below). Two jobs for one URL used to race on the
+        # very same .part.mp4 and interleave two ffmpeg muxers into one file,
+        # producing an unplayable archive ("Invalid NAL unit size").
+        key = (
+            str(job.get("url") or ""),
+            str(job.get("source") or ""),
+            str(job.get("ref_id") or ""),
+        )
+        if key in self._enqueued:
+            log.debug("skip duplicate media job: %s", key[0][:120])
+            return
+        self._enqueued.add(key)
         self._job_q.append(job)
 
     def _flush_jobs(self, label: str = "media") -> None:
@@ -162,7 +200,10 @@ class Syncer:
     def run(self, me: dict) -> None:
         import time
 
+        started_at = int(time.time())
+        before_stats = self.db.stats()
         self.db.set_meta("user", me)
+        self.db.set_meta("last_sync_started_at", started_at)
         fanclubs = self._resolve_fanclubs()
         mode = "FULL history" if self.full else "INCREMENTAL (from last id)"
         self._fc_total = len(fanclubs)
@@ -188,71 +229,108 @@ class Syncer:
         # ---- Phase 1: scan & enqueue only ----
         self._defer_download = True
         self._job_q = []
+        self._enqueued = set()
         scanned = 0
-        for i, item in enumerate(fanclubs):
-            self._check()
-            fc = self._normalize_fanclub(item)
-            if not fc:
-                continue
-            fid = fc["id"]
-            name = fc["name"]
-            self._fc_index = i
-            self._fc_name = name
-            scanned += 1
-            # 扫描进度 0–8%
-            pct = int(8.0 * scanned / max(1, len(fanclubs)))
-            self._emit(
-                phase="scan",
-                message=f"扫描 {scanned}/{len(fanclubs)}: {name} · 已发现 {len(self._job_q)} 项",
-                percent=pct,
-                job_done=0,
-                job_total=0,
-            )
-            log.info("==== scan fanclub %s (%s) ====", name, fid)
-            self.db.upsert_fanclub(fid, name, fc.get("raw") or item)
-
-            if self.sync_cfg.get("profiles", True):
-                self._check()
-                self._sync_profiles(fc)
-
-            if self.sync_cfg.get("timeline", True):
-                self._check()
-                self._sync_timeline(fc)
-
-            if self.sync_cfg.get("group_chat", True):
-                self._check()
-                self._sync_group_chat(fc)
-
-            if self.sync_cfg.get("talk", True):
-                self._check()
-                self._sync_talk(fc)
-
-            if self.sync_cfg.get("topics", False):
-                self._check()
-                self._sync_topics(fc)
-
-        self._check()
-        jobs = list(self._job_q)
-        self._job_q = []
-        self._defer_download = False
-        log.info("scan done: queued_jobs=%s", len(jobs))
-
-        # ---- Phase 2: download with known total ----
+        jobs: list[dict] = []
         try:
-            self._download_all(jobs, label="sync")
+            for i, item in enumerate(fanclubs):
+                self._check()
+                fc = self._normalize_fanclub(item)
+                if not fc:
+                    continue
+                fid = fc["id"]
+                name = fc["name"]
+                self._fc_index = i
+                self._fc_name = name
+                scanned += 1
+                # 扫描进度 0–8%
+                pct = int(8.0 * scanned / max(1, len(fanclubs)))
+                self._emit(
+                    phase="scan",
+                    message=f"扫描 {scanned}/{len(fanclubs)}: {name} · 已发现 {len(self._job_q)} 项",
+                    percent=pct,
+                    job_done=0,
+                    job_total=0,
+                )
+                log.info("==== scan fanclub %s (%s) ====", name, fid)
+                self.db.upsert_fanclub(fid, name, fc.get("raw") or item)
+
+                if self.sync_cfg.get("profiles", True):
+                    self._check()
+                    self._sync_profiles(fc)
+
+                if self.sync_cfg.get("timeline", True):
+                    self._check()
+                    self._sync_timeline(fc)
+
+                if self.sync_cfg.get("group_chat", True):
+                    self._check()
+                    self._sync_group_chat(fc)
+
+                if self.sync_cfg.get("talk", True):
+                    self._check()
+                    self._sync_talk(fc)
+
+                if self.sync_cfg.get("topics", False):
+                    self._check()
+                    self._sync_topics(fc)
+
+            self._check()
+            jobs = list(self._job_q)
+            self._job_q = []
+            self._defer_download = False
+            log.info("scan done: queued_jobs=%s", len(jobs))
+
+            # ---- Phase 2: download with known total ----
+            dl_stats = self._download_all(jobs, label="sync")
         except InterruptedError:
+            self._defer_download = False
             try:
                 self.store.cleanup_incomplete()
             except Exception:
                 pass
+            cur_st = self.db.stats()
+            self.db.set_meta(
+                "last_sync_summary",
+                {
+                    "started_at": started_at,
+                    "finished_at": int(time.time()),
+                    "mode": "full" if self.full else "incremental",
+                    "queued": len(jobs) or len(self._job_q),
+                    "new_cards": max(0, int(cur_st.get("cards", 0)) - int(before_stats.get("cards", 0))),
+                    "new_messages": max(0, int(cur_st.get("messages", 0)) - int(before_stats.get("messages", 0))),
+                    "new_media": max(0, int(cur_st.get("media_ok", 0)) - int(before_stats.get("media_ok", 0))),
+                    "cancelled": True,
+                },
+            )
             raise
 
-        self.db.set_meta("last_sync_at", int(time.time()))
-        self.db.set_meta("last_sync_mode", "full" if self.full else "incremental")
+        finished_at = int(time.time())
         st = self.db.stats()
+        new_cards = max(0, int(st.get("cards", 0)) - int(before_stats.get("cards", 0)))
+        new_messages = max(0, int(st.get("messages", 0)) - int(before_stats.get("messages", 0)))
+        new_media = max(0, int(st.get("media_ok", 0)) - int(before_stats.get("media_ok", 0)))
+        self.db.set_meta("last_sync_at", finished_at)
+        self.db.set_meta("last_sync_mode", "full" if self.full else "incremental")
+        self.db.set_meta(
+            "last_sync_summary",
+            {
+                "started_at": started_at,
+                "finished_at": finished_at,
+                "mode": "full" if self.full else "incremental",
+                "queued": len(jobs),
+                "ok": int(dl_stats.get("ok") or 0),
+                "skip": int(dl_stats.get("skip") or 0),
+                "fail": int(dl_stats.get("fail") or 0),
+                "new_cards": new_cards,
+                "new_messages": new_messages,
+                "new_media": new_media,
+                "cancelled": False,
+            },
+        )
         self._emit(
             phase="done",
-            message=f"同步完成 · 本批 {len(jobs)} 项",
+            message=f"同步完成 · 新帖 {new_cards} · 新消息 {new_messages} · 媒体 {int(dl_stats.get('ok') or 0)}",
             percent=100,
             job_done=len(jobs),
             job_total=len(jobs),
@@ -346,18 +424,22 @@ class Syncer:
         else:
             log.info("timeline %s full scan (no watermark)", name)
         n = 0
-        for card in self.client.iter_cards(fid, stop_at_id=stop_at):
-            self._check()
-            n += 1
-            self.db.upsert_card(card, fid)
-            self._download_card_media(fc, card)
-            if n % 20 == 0:
-                log.info("timeline %s progress new_cards=%s queued=%s", name, n, len(self._job_q))
-                self._emit(
-                    phase="scan",
-                    message=f"时间线 {name}: 已扫 {n} 条",
-                    cards_scanned=n,
-                )
+        try:
+            for card in self.client.iter_cards(fid, stop_at_id=stop_at):
+                self._check()
+                n += 1
+                self.db.upsert_card(card, fid, commit=False)
+                self._download_card_media(fc, card)
+                if n % 20 == 0:
+                    self.db.commit()
+                    log.info("timeline %s progress new_cards=%s queued=%s", name, n, len(self._job_q))
+                    self._emit(
+                        phase="scan",
+                        message=f"时间线 {name}: 已扫 {n} 条",
+                        cards_scanned=n,
+                    )
+        finally:
+            self.db.commit()
         self._flush_jobs(label=f"timeline-{name}")
         log.info("timeline %s new_cards=%s", name, n)
 
@@ -437,6 +519,8 @@ class Syncer:
                         dmedia = dmedia["media"]
                     pull(dig(dmedia, "fileUrl") or dig(dmedia, "playbackUrl"), "video", "video")
                     pull(dig(dmedia, "thumbnailUrl"), "thumb", "timeline")
+                except InterruptedError:
+                    raise
                 except Exception as e:
                     log.warning("card detail %s: %s", cid, e)
             return
@@ -453,21 +537,22 @@ class Syncer:
             # fileUrl = CloudFront HLS archive -> ffmpeg mp4 during sync
             # playbackUrl = realtime IVS channel (expires after live; skip inside MediaStore)
             pull(media.get("fileUrl"), "live", "live")
-            if media.get("isOnLive"):
-                pull(media.get("playbackUrl"), "live", "live")
-            else:
-                # still register skip so it won't warn as fail
-                pull(media.get("playbackUrl"), "live", "live")
+            # Hand the playbackUrl over unconditionally: MediaStore records an
+            # explicit "skip" row for it, which keeps it out of the failure list.
+            pull(media.get("playbackUrl"), "live", "live")
             pull(media.get("thumbnailUrl") or media.get("imgUrl"), "thumb", "timeline")
-            try:
-                detail = self.client.get_card(int(cid), fid)
-                d = detail if isinstance(detail, dict) else {}
-                dmedia = d.get("media") or {}
-                pull(dmedia.get("fileUrl"), "live", "live")
-                pull(dmedia.get("playbackUrl"), "live", "live")
-                pull(dmedia.get("thumbnailUrl"), "thumb", "timeline")
-            except Exception as e:
-                log.debug("live detail %s: %s", cid, e)
+            if not media.get("fileUrl"):
+                try:
+                    detail = self.client.get_card(int(cid), fid)
+                    d = detail if isinstance(detail, dict) else {}
+                    dmedia = d.get("media") or {}
+                    pull(dmedia.get("fileUrl"), "live", "live")
+                    pull(dmedia.get("playbackUrl"), "live", "live")
+                    pull(dmedia.get("thumbnailUrl"), "thumb", "timeline")
+                except InterruptedError:
+                    raise
+                except Exception as e:
+                    log.debug("live detail %s: %s", cid, e)
             return
 
         if not self._want_timeline_kind("other"):
@@ -502,19 +587,24 @@ class Syncer:
         except Exception as e:
             log.warning("group chat unavailable %s: %s", name, e)
             return
-        for msg in iterator:
-            n += 1
-            mid = msg.get("id")
-            self.db.upsert_message(str(mid), "group_chat", fid, "", msg.get("type"), msg)
-            self._download_message_media(
-                fc,
-                msg,
-                source="group_chat",
-                bucket="group_chat",
-                type_map=GC_TYPE,
-            )
-            if n % 50 == 0:
-                log.info("group_chat %s progress new=%s queued=%s", name, n, len(self._job_q))
+        try:
+            for msg in iterator:
+                self._check()
+                n += 1
+                mid = msg.get("id")
+                self.db.upsert_message(str(mid), "group_chat", fid, "", msg.get("type"), msg, commit=False)
+                self._download_message_media(
+                    fc,
+                    msg,
+                    source="group_chat",
+                    bucket="group_chat",
+                    type_map=GC_TYPE,
+                )
+                if n % 50 == 0:
+                    self.db.commit()
+                    log.info("group_chat %s progress new=%s queued=%s", name, n, len(self._job_q))
+        finally:
+            self.db.commit()
         self._flush_jobs(label=f"group_chat-{name}")
         log.info("group_chat %s new_messages=%s", name, n)
 
@@ -532,6 +622,7 @@ class Syncer:
             return
 
         for owner in owners:
+            self._check()
             if not isinstance(owner, dict):
                 continue
             oid = owner.get("id")
@@ -563,9 +654,12 @@ class Syncer:
                     since_id=since_id,
                     full=self.full or since_id is None,
                 ):
+                    self._check()
                     n += 1
                     mid = msg.get("id")
-                    self.db.upsert_message(str(mid), "talk", fid, str(message_id), msg.get("type"), msg)
+                    self.db.upsert_message(
+                        str(mid), "talk", fid, str(message_id), msg.get("type"), msg, commit=False
+                    )
                     self._download_message_media(
                         fc,
                         msg,
@@ -574,9 +668,14 @@ class Syncer:
                         type_map=TALK_TYPE,
                     )
                     if n % 50 == 0:
+                        self.db.commit()
                         log.info("talk %s owner=%s progress new=%s queued=%s", name, oid, n, len(self._job_q))
+            except InterruptedError:
+                raise
             except Exception as e:
                 log.warning("talk messages fc=%s owner=%s: %s", fid, oid, e)
+            finally:
+                self.db.commit()
             self._flush_jobs(label=f"talk-{name}-{oid}")
             log.info("talk %s owner=%s new_messages=%s", name, oid, n)
 
@@ -634,26 +733,32 @@ class Syncer:
     def _sync_topics(self, fc: dict) -> None:
         fid, name = fc["id"], fc["name"]
         n = 0
-        for topic in self.client.iter_topics(fid):
-            n += 1
-            tid = topic.get("id") or topic.get("topicId") or n
-            self.db.upsert_message(str(tid), "topic", fid, "", topic.get("type"), topic)
-            # best-effort extract urls
-            urls = list(self._extract_urls(topic))
-            for i, url in enumerate(urls):
-                kind = "video" if any(x in url.lower() for x in [".mp4", "video", "m3u8"]) else "image"
-                bucket = "video" if kind == "video" else "topic"
-                self._enqueue(
-                    url=url,
-                    fanclub_id=fid,
-                    fanclub_name=name,
-                    source="topic",
-                    ref_id=str(tid),
-                    media_kind=kind,
-                    bucket=bucket,
-                    created_at=topic.get("createdAt"),
-                    index=i,
-                )
+        try:
+            for topic in self.client.iter_topics(fid):
+                self._check()
+                n += 1
+                tid = topic.get("id") or topic.get("topicId") or n
+                self.db.upsert_message(str(tid), "topic", fid, "", topic.get("type"), topic, commit=False)
+                # best-effort extract urls
+                urls = list(self._extract_urls(topic))
+                for i, url in enumerate(urls):
+                    kind = "video" if any(x in url.lower() for x in [".mp4", "video", "m3u8"]) else "image"
+                    bucket = "video" if kind == "video" else "topic"
+                    self._enqueue(
+                        url=url,
+                        fanclub_id=fid,
+                        fanclub_name=name,
+                        source="topic",
+                        ref_id=str(tid),
+                        media_kind=kind,
+                        bucket=bucket,
+                        created_at=topic.get("createdAt"),
+                        index=i,
+                    )
+                if n % 50 == 0:
+                    self.db.commit()
+        finally:
+            self.db.commit()
         self._flush_jobs(label=f"topics-{name}")
         log.info("topics %s total=%s", name, n)
 
@@ -680,7 +785,7 @@ class Syncer:
         if not self.store.ffmpeg:
             raise RuntimeError(
                 "未找到 ffmpeg。请在 config.yaml 设置 ffmpeg_path，例如:\n"
-                r"  ffmpeg_path: C:\驱动\ffmpeg-master-latest-win64-gpl-shared\bin\ffmpeg.exe"
+                r"  ffmpeg_path: C:\ffmpeg\bin\ffmpeg.exe"
             )
 
         names = {
@@ -706,6 +811,7 @@ class Syncer:
         dl_jobs: list[dict] = []
         seen_url: set[str] = set()
         for r in self.db.fetchall("SELECT id, fanclub_id, created_at, raw_json FROM cards"):
+            self._check()
             try:
                 card = json.loads(r["raw_json"])
             except Exception:
@@ -765,10 +871,125 @@ class Syncer:
                 continue
             for m3u in mp4.parent.glob("*.m3u8"):
                 try:
-                    if m3u.stat().st_size < 20_000 and mp4.stem.split("_")[0] in m3u.name:
+                    prefix = mp4.stem.split("_")[0]
+                    if m3u.stat().st_size < 20_000 and prefix and m3u.name.startswith(prefix + "_"):
                         m3u.unlink()
                         cleaned += 1
                 except OSError:
                     pass
         log.info("fix-live done: %s cleaned_m3u8=%s", stats, cleaned)
         log.info("stats=%s", self.db.stats())
+
+    def retry_failed_media(self, *, media_ids: list[int] | None = None) -> dict[str, int]:
+        """Retry previously failed media_files rows without rescanning APIs."""
+        self._check()
+        rows = self.db.list_failed_media(media_ids=media_ids)
+        if not rows:
+            self._emit(
+                phase="done",
+                percent=100,
+                job_done=0,
+                job_total=0,
+                message="没有需要重试的失败项",
+            )
+            return {"total": 0, "ok": 0, "fail": 0, "skip": 0}
+
+        jobs: list[dict[str, Any]] = []
+        row_ids: list[int] = []
+        reserved_paths: set[Path] = set()
+        for ok_r in self.db.fetchall("SELECT local_path FROM media_files WHERE status='ok' AND local_path != ''"):
+            abs_p = self.store._abs_path(ok_r["local_path"])
+            if abs_p is not None:
+                reserved_paths.add(abs_p.resolve())
+
+        for r in rows:
+            self._check()
+            url = str(r.get("url") or "")
+            if not url.startswith("http"):
+                continue
+            fid = int(r["fanclub_id"])
+            fc_name = safe_name(str(r.get("fanclub_name") or f"fanclub_{fid}"))
+            src = str(r.get("source") or "timeline")
+            kind = str(r.get("media_kind") or "file")
+            ref_id = str(r.get("ref_id") or "")
+            bucket = _bucket_for(src, kind)
+            created_at = r.get("ref_created_at") or None
+
+            idx: int | None = None
+            for attempt in range(0, 1000):
+                cand_idx = None if attempt == 0 else attempt
+                cand = self.store.target_path(
+                    fanclub_name=fc_name,
+                    bucket=bucket,
+                    created_at=created_at,
+                    url=url,
+                    ref_id=ref_id,
+                    index=cand_idx,
+                ).resolve()
+                if cand not in reserved_paths:
+                    idx = cand_idx
+                    reserved_paths.add(cand)
+                    break
+            else:
+                idx = int(r["id"])
+
+            jobs.append(
+                {
+                    "url": url,
+                    "fanclub_id": fid,
+                    "fanclub_name": fc_name,
+                    "source": src,
+                    "ref_id": ref_id,
+                    "media_kind": kind,
+                    "bucket": bucket,
+                    "created_at": created_at,
+                    "index": idx,
+                    "force": True,
+                    "cancel_status": "fail",
+                }
+            )
+            row_ids.append(int(r["id"]))
+
+        if not jobs:
+            return {"total": 0, "ok": 0, "fail": 0, "skip": 0}
+
+        try:
+            self._download_all(jobs, label="retry-failed")
+        except InterruptedError:
+            try:
+                self.store.cleanup_incomplete()
+            except Exception:
+                pass
+            # Restore any rows left in 'pending' (not yet started) back to 'fail'
+            # so cancelling a retry never loses failed items from future retries.
+            try:
+                placeholders = ",".join("?" for _ in row_ids)
+                self.db.execute(
+                    f"UPDATE media_files SET status='fail', error='重试已取消' "
+                    f"WHERE id IN ({placeholders}) AND status='pending'",
+                    tuple(row_ids),
+                )
+                self.db.commit()
+            except Exception:
+                pass
+            raise
+
+        # Compute exact post-retry outcome directly from DB status.
+        placeholders = ",".join("?" for _ in row_ids)
+        after = self.db.fetchall(
+            f"SELECT status FROM media_files WHERE id IN ({placeholders})",
+            tuple(row_ids),
+        )
+        ok_n = sum(1 for a in after if a["status"] == "ok")
+        fail_n = sum(1 for a in after if a["status"] == "fail")
+        skip_n = sum(1 for a in after if a["status"] == "skip")
+        summary = {"total": len(row_ids), "ok": ok_n, "fail": fail_n, "skip": skip_n}
+        self._emit(
+            phase="done",
+            percent=100,
+            job_done=len(row_ids),
+            job_total=len(row_ids),
+            message=f"失败重试完成 · 成功 {ok_n} / 仍失败 {fail_n}",
+        )
+        log.info("retry-failed done: %s", summary)
+        return summary

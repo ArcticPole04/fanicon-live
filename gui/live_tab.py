@@ -1,0 +1,745 @@
+from __future__ import annotations
+
+"""Live watching / recording tab.
+
+Two things the CLI already did, now reachable without a terminal:
+
+  守望   long-running poller: notice a stream going on air, toast, auto-record
+  录制   one-shot: scan the selected communities now, record whatever is live
+
+The tab never touches the network itself; ``WatcherWorker`` / ``RecordNowWorker``
+own the FaniconClient. This widget only starts/stops them and reads the
+``live_recordings`` table for display.
+"""
+
+import datetime as dt
+import logging
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+from PySide6.QtCore import Qt, QTimer, Slot
+from PySide6.QtGui import QAction
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QCheckBox,
+    QFrame,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QMenu,
+    QMessageBox,
+    QPushButton,
+    QSpinBox,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+from fanicon_archive.db import Database
+from fanicon_archive.live import find_parts_dir_for_recording
+
+log = logging.getLogger("fanicon.gui")
+
+# status -> (label, colour key)
+_STATUS_TEXT = {
+    "recording": "录制中",
+    "completed": "完成",
+    "partial": "部分",
+    "failed": "失败",
+}
+
+
+def _open_path(path: Path) -> None:
+    path = Path(path)
+    if not path.exists():
+        return
+    target = path if path.is_dir() else path.parent
+    if sys.platform.startswith("win"):
+        os.startfile(str(target))  # type: ignore[attr-defined]
+    elif sys.platform == "darwin":
+        subprocess.Popen(["open", str(target)])
+    else:
+        subprocess.Popen(["xdg-open", str(target)])
+
+
+def _card() -> QFrame:
+    f = QFrame()
+    f.setObjectName("SettingsCard")
+    return f
+
+
+def _hint(text: str) -> QLabel:
+    lab = QLabel(text)
+    lab.setObjectName("FieldHint")
+    lab.setWordWrap(True)
+    return lab
+
+
+def _section_title(text: str) -> QLabel:
+    lab = QLabel(text)
+    lab.setObjectName("SectionTitle")
+    return lab
+
+
+def _fmt_size(n: Any) -> str:
+    try:
+        b = float(n or 0)
+    except (TypeError, ValueError):
+        return "—"
+    if b <= 0:
+        return "—"
+    for unit in ("B", "KB", "MB", "GB"):
+        if b < 1024 or unit == "GB":
+            return f"{b:.0f} {unit}" if unit == "B" else f"{b:.1f} {unit}"
+        b /= 1024
+    return f"{b:.1f} GB"
+
+
+def _fmt_time(ts: Any) -> str:
+    try:
+        v = int(ts or 0)
+    except (TypeError, ValueError):
+        return "—"
+    if v <= 0:
+        return "—"
+    try:
+        return dt.datetime.fromtimestamp(v).strftime("%m-%d %H:%M")
+    except (OSError, ValueError, OverflowError):
+        return "—"
+
+
+def _fmt_duration(start: Any, end: Any) -> str:
+    try:
+        s, e = int(start or 0), int(end or 0)
+    except (TypeError, ValueError):
+        return "—"
+    if s <= 0 or e <= 0 or e < s:
+        return "—"
+    secs = e - s
+    if secs < 60:
+        return f"{secs} 秒"
+    if secs < 3600:
+        return f"{secs // 60} 分 {secs % 60} 秒"
+    return f"{secs // 3600} 时 {(secs % 3600) // 60} 分"
+
+
+class LiveTab(QWidget):
+    """直播守望 + 录制。持有 MainWindow 引用以复用配置与勾选。"""
+
+    def __init__(self, owner) -> None:
+        super().__init__(owner)
+        self.owner = owner
+        self.watcher = None  # type: ignore[assignment]
+        self.recorder = None  # type: ignore[assignment]
+        self._db: Database | None = None
+        self._last_table_sig: Any = None
+        self._auth_expired_flag: bool = False
+        self._active_rec_flag: bool = False
+        self._build()
+
+        self._timer = QTimer(self)
+        self._timer.setInterval(4000)
+        self._timer.timeout.connect(self._on_poll_timer)
+        self._timer.start()
+
+        # 上次异常退出留下的 'recording' 行会在 DB 里永远挂着，启动时收尾
+        QTimer.singleShot(600, self._mark_interrupted)
+
+    # ------------------------------------------------------------------ UI
+    def _build(self) -> None:
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(14, 16, 14, 14)
+        lay.setSpacing(12)
+
+        ctl = _card()
+        cg = QVBoxLayout(ctl)
+        cg.setContentsMargins(16, 12, 16, 12)
+        cg.setSpacing(8)
+        cg.addWidget(_section_title("直播守望"))
+        cg.addWidget(
+            _hint(
+                "守望会按间隔轮询勾选的社区，一开播就弹系统通知并自动录制。"
+                "录好的文件在 media/_live 下。启动前请先登录。"
+            )
+        )
+
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        self.btn_start = QPushButton("启动守望")
+        self.btn_start.setObjectName("SuccessBtn")
+        self.btn_start.clicked.connect(self.on_start_watch)
+        self.btn_stop = QPushButton("停止")
+        self.btn_stop.setObjectName("DangerBtn")
+        self.btn_stop.setEnabled(False)
+        self.btn_stop.clicked.connect(self.on_stop)
+        self.btn_record = QPushButton("立即录制在播")
+        self.btn_record.clicked.connect(self.on_record_now)
+        self.btn_open_live = QPushButton("打开录制目录")
+        self.btn_open_live.setObjectName("GhostBtn")
+        self.btn_open_live.clicked.connect(self.on_open_live_dir)
+        self.btn_merge_partial = QPushButton("合并选中分片")
+        self.btn_merge_partial.setObjectName("GhostBtn")
+        self.btn_merge_partial.setEnabled(False)
+        self.btn_merge_partial.setToolTip("把状态为「部分」的中断录像一键合并为 MP4")
+        self.btn_merge_partial.clicked.connect(self._on_merge_selected)
+        self.btn_refresh = QPushButton("刷新列表")
+        self.btn_refresh.setObjectName("GhostBtn")
+        self.btn_refresh.clicked.connect(lambda: self.refresh_table(force=True))
+        row.addWidget(self.btn_start)
+        row.addWidget(self.btn_stop)
+        row.addWidget(self.btn_record)
+        row.addWidget(self.btn_open_live)
+        row.addWidget(self.btn_merge_partial)
+        row.addWidget(self.btn_refresh)
+        row.addStretch(1)
+        cg.addLayout(row)
+
+        opts = QHBoxLayout()
+        opts.setSpacing(18)
+        opts.addWidget(QLabel("轮询间隔"))
+        self.sp_interval = QSpinBox()
+        self.sp_interval.setRange(20, 600)
+        self.sp_interval.setSuffix(" 秒")
+        self.sp_interval.setValue(30)
+        self.sp_interval.setMinimumWidth(110)
+        opts.addWidget(self.sp_interval)
+        self.chk_auto_record = QCheckBox("发现直播自动录制")
+        self.chk_auto_record.setChecked(True)
+        opts.addWidget(self.chk_auto_record)
+        self.chk_toast = QCheckBox("弹系统通知")
+        self.chk_toast.setChecked(True)
+        opts.addWidget(self.chk_toast)
+        opts.addStretch(1)
+        cg.addLayout(opts)
+
+        self.lbl_state = QLabel("未启动")
+        self.lbl_state.setObjectName("PageHint")
+        cg.addWidget(self.lbl_state)
+        lay.addWidget(ctl)
+
+        head = QHBoxLayout()
+        head.addWidget(_section_title("录制记录"))
+        head.addStretch(1)
+        self.lbl_summary = QLabel("")
+        self.lbl_summary.setObjectName("PageHint")
+        head.addWidget(self.lbl_summary)
+        lay.addLayout(head)
+
+        self.tbl = QTableWidget(0, 6)
+        self.tbl.setHorizontalHeaderLabels(
+            ["状态", "标题", "社区", "大小", "时长", "开始"]
+        )
+        hh = self.tbl.horizontalHeader()
+        hh.setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        hh.setSectionResizeMode(1, QHeaderView.Stretch)
+        hh.setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        hh.setSectionResizeMode(3, QHeaderView.ResizeToContents)
+        hh.setSectionResizeMode(4, QHeaderView.ResizeToContents)
+        hh.setSectionResizeMode(5, QHeaderView.ResizeToContents)
+        self.tbl.verticalHeader().setVisible(False)
+        self.tbl.setAlternatingRowColors(True)
+        self.tbl.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.tbl.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.tbl.setShowGrid(False)
+        self.tbl.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.tbl.doubleClicked.connect(self._on_row_activated)
+        self.tbl.itemSelectionChanged.connect(self._sync_merge_btn)
+        self.tbl.customContextMenuRequested.connect(self._on_table_context_menu)
+        lay.addWidget(self.tbl, 1)
+
+        lay.addWidget(
+            _hint(
+                "双击某行打开所在文件夹。录制中异常退出会留下「部分」记录，"
+                "选中后点「合并选中分片」或右键即可一键合并为 MP4。"
+            )
+        )
+        self.refresh_table()
+
+    # ------------------------------------------------------------------ db
+    def _ensure_db(self) -> Database | None:
+        if self._db is not None:
+            return self._db
+        root = Path(getattr(self.owner, "root", "."))
+        try:
+            cfg = self.owner.cfg or {}
+            db_path = cfg.get("db_path") or (root / "sqlite.db")
+            if not Path(db_path).exists():
+                return None
+            self._db = Database(Path(db_path), tool_root=root)
+            return self._db
+        except Exception as e:  # noqa: BLE001
+            log.debug("live tab db open failed: %s", e)
+            return None
+
+    def _mark_interrupted(self) -> None:
+        db = self._ensure_db()
+        if db is None:
+            return
+        try:
+            n = db.mark_live_interrupted()
+            if n:
+                log.info("live: %s 条上次未收尾的录制已标记为「部分」", n)
+        except Exception as e:  # noqa: BLE001
+            log.debug("mark_live_interrupted failed: %s", e)
+
+    @Slot()
+    def _on_poll_timer(self) -> None:
+        if self.isVisible():
+            self.refresh_table()
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        self.refresh_table()
+
+    @Slot()
+    def refresh_table(self, *, force: bool = False) -> None:
+        db = self._ensure_db()
+        if db is None:
+            return
+        try:
+            rows = db.list_live_recordings(limit=200)
+            stats = db.live_stats()
+            fc_names: dict[int, str] = {}
+            try:
+                for fc_row in db.fetchall("SELECT fanclub_id, name FROM fanclubs"):
+                    if fc_row["name"]:
+                        fc_names[int(fc_row["fanclub_id"])] = str(fc_row["name"])
+            except Exception:  # noqa: BLE001
+                pass
+        except Exception as e:  # noqa: BLE001
+            log.debug("live table refresh failed: %s", e)
+            return
+
+        cfg = getattr(self.owner, "cfg", None) or {}
+        now_ts = int(time.time())
+        live_metrics: dict[int, tuple[int, int]] = {}
+        partial_bytes: dict[int, int] = {}
+        for r in rows:
+            st_r = str(r.get("status") or "")
+            rid = int(r.get("id") or 0)
+            if st_r == "recording":
+                live_b = int(r.get("bytes") or 0)
+                try:
+                    pdir = find_parts_dir_for_recording(cfg, r, db=db)
+                    if pdir is not None and pdir.is_dir():
+                        live_b = sum(p.stat().st_size for p in pdir.glob("part_*.ts") if p.exists())
+                except OSError:
+                    pass
+                started = int(r.get("started_at") or 0)
+                live_end = now_ts if started > 0 else 0
+                live_metrics[rid] = (live_b, live_end)
+            elif st_r == "partial" and int(r.get("bytes") or 0) <= 0:
+                try:
+                    pdir = find_parts_dir_for_recording(cfg, r, db=db)
+                    if pdir is not None and pdir.is_dir():
+                        pb = sum(p.stat().st_size for p in pdir.glob("part_*.ts") if p.exists())
+                        if pb > 0:
+                            partial_bytes[rid] = pb
+                except OSError:
+                    pass
+
+        sig = (
+            tuple(
+                (
+                    r.get("id"),
+                    r.get("status"),
+                    live_metrics[int(r.get("id") or 0)][0]
+                    if int(r.get("id") or 0) in live_metrics
+                    else partial_bytes.get(int(r.get("id") or 0), r.get("bytes")),
+                    (live_metrics[int(r.get("id") or 0)][1] // 4)
+                    if int(r.get("id") or 0) in live_metrics
+                    else r.get("finished_at"),
+                    r.get("error"),
+                    r.get("local_path"),
+                    fc_names.get(int(r["fanclub_id"]), "") if r.get("fanclub_id") is not None else "",
+                )
+                for r in rows
+            ),
+            tuple(sorted(stats.items())),
+        )
+        if not force and sig == self._last_table_sig:
+            return
+        self._last_table_sig = sig
+
+        prev_rec_id = self._selected_rec_id()
+        self.tbl.setRowCount(0)
+        selected_row = -1
+        for r in rows:
+            row = self.tbl.rowCount()
+            self.tbl.insertRow(row)
+            rid = int(r.get("id") or 0)
+            if prev_rec_id is not None and rid == prev_rec_id:
+                selected_row = row
+            st = str(r.get("status") or "")
+            status_item = QTableWidgetItem(_STATUS_TEXT.get(st, st or "—"))
+            if st == "failed":
+                status_item.setToolTip(str(r.get("error") or ""))
+            self.tbl.setItem(row, 0, status_item)
+            title = str(r.get("title") or "") or str(r.get("card_id") or "")
+            if st == "failed" and r.get("error"):
+                title = f"{title}  ({str(r.get('error'))[:60]})"
+            self.tbl.setItem(row, 1, QTableWidgetItem(title))
+            fid = r.get("fanclub_id")
+            fc_label = fc_names.get(int(fid), str(fid)) if fid is not None else ""
+            self.tbl.setItem(row, 2, QTableWidgetItem(fc_label))
+            disp_bytes = live_metrics[rid][0] if rid in live_metrics else partial_bytes.get(rid, r.get("bytes"))
+            disp_end = live_metrics[rid][1] if rid in live_metrics else r.get("finished_at")
+            self.tbl.setItem(row, 3, QTableWidgetItem(_fmt_size(disp_bytes)))
+            self.tbl.setItem(
+                row,
+                4,
+                QTableWidgetItem(_fmt_duration(r.get("started_at"), disp_end)),
+            )
+            self.tbl.setItem(row, 5, QTableWidgetItem(_fmt_time(r.get("started_at"))))
+            # stash local_path on UserRole and full row dict on UserRole+1
+            status_item.setData(Qt.UserRole, str(r.get("local_path") or ""))
+            status_item.setData(Qt.UserRole + 1, dict(r))
+
+        if selected_row >= 0:
+            self.tbl.selectRow(selected_row)
+        self._sync_merge_btn()
+
+        total = sum(v for k, v in stats.items() if k != "bytes")
+        total_bytes = (
+            int(stats.get("bytes") or 0)
+            + sum(v[0] for v in live_metrics.values())
+            + sum(partial_bytes.values())
+        )
+        self.lbl_summary.setText(f"共 {total} 条 · {_fmt_size(total_bytes)}")
+
+    def _selected_rec_row(self) -> dict[str, Any] | None:
+        row = self.tbl.currentRow()
+        if row < 0:
+            return None
+        it = self.tbl.item(row, 0)
+        data = it.data(Qt.UserRole + 1) if it is not None else None
+        return data if isinstance(data, dict) else None
+
+    def _selected_rec_id(self) -> int | None:
+        data = self._selected_rec_row()
+        if not data or data.get("id") is None:
+            return None
+        return int(data["id"])
+
+    @Slot()
+    def _sync_merge_btn(self) -> None:
+        rec = self._selected_rec_row()
+        busy = bool(getattr(self.owner, "_busy", False))
+        self.btn_merge_partial.setEnabled(bool(not busy and rec and rec.get("status") == "partial"))
+
+    @Slot()
+    def _on_merge_selected(self) -> None:
+        rec = self._selected_rec_row()
+        if not rec or rec.get("status") != "partial":
+            return
+        if hasattr(self.owner, "on_merge_live_partial"):
+            self.owner.on_merge_live_partial(rec)
+
+    def _open_rel_path(self, rel: str) -> None:
+        if not rel:
+            return
+        try:
+            p = Path(rel)
+            if not p.is_absolute():
+                p = Path(getattr(self.owner, "root", ".")) / p
+            _open_path(p)
+        except Exception as e:  # noqa: BLE001
+            log.debug("open live file failed: %s", e)
+
+    def _on_table_context_menu(self, pos) -> None:
+        idx = self.tbl.indexAt(pos)
+        if not idx.isValid():
+            return
+        self.tbl.selectRow(idx.row())
+        rec = self._selected_rec_row()
+        if not rec:
+            return
+        busy = bool(getattr(self.owner, "_busy", False))
+        rel_path = str(rec.get("local_path") or "")
+        menu = QMenu(self)
+        act_merge = QAction("合并分片为 MP4", self)
+        act_merge.setEnabled(not busy and rec.get("status") == "partial")
+        act_merge.triggered.connect(self._on_merge_selected)
+        act_open = QAction("打开所在目录", self)
+        act_open.setEnabled(bool(rel_path))
+        act_open.triggered.connect(lambda: self._open_rel_path(rel_path))
+        menu.addAction(act_merge)
+        menu.addAction(act_open)
+        menu.exec(self.tbl.viewport().mapToGlobal(pos))
+
+    @Slot()
+    def _on_row_activated(self, index) -> None:
+        try:
+            item = self.tbl.item(index.row(), 0)
+            rel = item.data(Qt.UserRole) if item else ""
+            if not rel:
+                return
+            p = Path(rel)
+            if not p.is_absolute():
+                p = Path(getattr(self.owner, "root", ".")) / p
+            _open_path(p)
+        except Exception as e:  # noqa: BLE001
+            log.debug("open live file failed: %s", e)
+
+    # ------------------------------------------------------------------ cfg
+    def _job_cfg(self) -> dict[str, Any] | None:
+        try:
+            cfg = self.owner._persist_cfg()
+        except Exception as e:  # noqa: BLE001
+            QMessageBox.warning(self, "配置", str(e))
+            return None
+        cfg["live"] = {
+            "poll_seconds": int(self.sp_interval.value()),
+            "page_limit": int((cfg.get("live") or {}).get("page_limit") or 1),
+            "auto_record": self.chk_auto_record.isChecked(),
+            "segment_seconds": int((cfg.get("live") or {}).get("segment_seconds") or 10),
+            "max_bytes": int((cfg.get("live") or {}).get("max_bytes") or 0),
+            "max_record_seconds": int((cfg.get("live") or {}).get("max_record_seconds") or 0),
+        }
+        cfg["notify"] = dict(cfg.get("notify") or {})
+        cfg["notify"]["toast"] = self.chk_toast.isChecked()
+
+        fids = self.owner._selected_fanclub_ids()
+        if fids:
+            cfg["fanclub_ids"] = fids
+        return cfg
+
+    def _running(self) -> bool:
+        for w in (self.watcher, self.recorder):
+            if w is not None:
+                try:
+                    if w.isRunning():
+                        return True
+                except RuntimeError:
+                    pass
+        return False
+
+    def _notify_owner_tray(self) -> None:
+        fn = getattr(self.owner, "_refresh_tray_state", None)
+        if callable(fn):
+            try:
+                fn()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def is_watching(self) -> bool:
+        return self._alive(self.watcher)
+
+    def is_auth_expired(self) -> bool:
+        return bool(self._auth_expired_flag)
+
+    def has_active_recording(self) -> bool:
+        if self._alive(self.recorder):
+            return True
+        if not self._alive(self.watcher):
+            return False
+        if self._active_rec_flag:
+            return True
+        db = self._ensure_db()
+        if db is not None:
+            try:
+                row = db.fetchone("SELECT 1 FROM live_recordings WHERE status='recording' LIMIT 1")
+                if row is not None:
+                    return True
+            except Exception:  # noqa: BLE001
+                pass
+        return False
+
+    # ------------------------------------------------------------------ actions
+    @Slot()
+    def on_start_watch(self) -> None:
+        if self._running():
+            QMessageBox.information(self, "直播", "守望或录制已在运行。")
+            return
+        cfg = self._job_cfg()
+        if cfg is None:
+            return
+        from .workers import WatcherWorker
+
+        w = WatcherWorker(cfg)
+        w.event.connect(self._on_event)
+        w.done.connect(self._on_watch_done)
+        w.failed.connect(self._on_failed)
+        w.finished.connect(w.deleteLater)
+        self.watcher = w
+        self._auth_expired_flag = False
+        self._active_rec_flag = False
+        self.btn_start.setEnabled(False)
+        self.btn_record.setEnabled(False)
+        self.btn_stop.setEnabled(True)
+        self.lbl_state.setText(f"守望中 · 每 {self.sp_interval.value()} 秒轮询")
+        self.owner._set_status("直播守望已启动")
+        log.info("live watch started")
+        self._notify_owner_tray()
+        w.start()
+
+    @Slot()
+    def on_record_now(self) -> None:
+        if self._running():
+            QMessageBox.information(self, "直播", "守望或录制已在运行。")
+            return
+        cfg = self._job_cfg()
+        if cfg is None:
+            return
+        from .workers import RecordNowWorker
+
+        w = RecordNowWorker(cfg)
+        w.event.connect(self._on_event)
+        w.done.connect(self._on_record_done)
+        w.failed.connect(self._on_failed)
+        w.finished.connect(w.deleteLater)
+        self.recorder = w
+        self._active_rec_flag = True
+        self.btn_start.setEnabled(False)
+        self.btn_record.setEnabled(False)
+        self.btn_stop.setEnabled(True)
+        self.lbl_state.setText("扫描在播直播…")
+        self.owner._set_status("正在扫描在播直播")
+        log.info("live record-now started")
+        self._notify_owner_tray()
+        w.start()
+
+    @Slot()
+    def on_stop(self) -> None:
+        w = self.watcher if self._alive(self.watcher) else self.recorder
+        if w is None:
+            return
+        try:
+            w.request_cancel()
+        except Exception:  # noqa: BLE001
+            pass
+        self.lbl_state.setText("正在停止…")
+        self.owner._set_status("正在停止直播任务…")
+        self.btn_stop.setEnabled(False)
+
+    @staticmethod
+    def _alive(w) -> bool:
+        if w is None:
+            return False
+        try:
+            return bool(w.isRunning())
+        except RuntimeError:
+            return False
+
+    @Slot(str, object)
+    def _on_event(self, kind: str, payload: object) -> None:
+        data = payload if isinstance(payload, dict) else {}
+        if kind == "watch_start":
+            names = data.get("fanclubs") or []
+            self.lbl_state.setText(f"守望中 · {len(names)} 个社区")
+            log.info("watch: %s 个社区 %s", len(names), names)
+        elif kind == "live_start":
+            fc = data.get("fanclub") or ""
+            title = data.get("title") or ""
+            self.lbl_state.setText(f"检测到直播：{fc} / {title}")
+            self.owner._set_status(f"直播开播：{fc}")
+            log.info("LIVE: %s / %s", fc, title)
+            self.refresh_table()
+            self._notify_owner_tray()
+        elif kind == "record_start":
+            title = data.get("title") or data.get("card_id") or ""
+            self._active_rec_flag = True
+            self.lbl_state.setText(f"录制中：{title}")
+            log.info("recording: %s", title)
+            self.refresh_table()
+            self._notify_owner_tray()
+        elif kind == "login":
+            log.info("live worker logged in as %s", data.get("user"))
+        elif kind == "live_error":
+            err = str(data.get("error") or "直播录制异常")
+            self._active_rec_flag = False
+            self.lbl_state.setText(f"自动录制已停用：{err[:60]}")
+            self.owner._set_status(f"直播录制错误：{err[:60]}")
+            self._notify_owner_tray()
+            QMessageBox.warning(self, "直播录制错误", err)
+        elif kind == "auth_expired":
+            self._auth_expired_flag = True
+            self.lbl_state.setText("告警：登录会话已过期，请到「账号登录」重新登录或更新 Cookie")
+            self.owner._set_status("守望告警：登录会话已过期")
+            self._notify_owner_tray()
+        elif kind == "auth_recovered":
+            self._auth_expired_flag = False
+            self.lbl_state.setText("守望中（会话已恢复正常）")
+            self.owner._set_status("守望会话已恢复")
+            self._notify_owner_tray()
+
+    @Slot(object)
+    def _on_watch_done(self, summary: object) -> None:
+        self.watcher = None
+        self._auth_expired_flag = False
+        self._active_rec_flag = False
+        self._reset_buttons("守望已停止")
+        log.info("live watch stopped: %s", summary)
+        self.refresh_table()
+        self._notify_owner_tray()
+
+    @Slot(object)
+    def _on_record_done(self, summary: object) -> None:
+        data = summary if isinstance(summary, dict) else {}
+        self.recorder = None
+        self._active_rec_flag = False
+        if data.get("empty"):
+            self._reset_buttons("当前没有在播的直播")
+            QMessageBox.information(self, "直播", "扫描完成：当前没有正在直播的流。")
+        else:
+            self._reset_buttons("录制已结束")
+        self.refresh_table()
+        self._notify_owner_tray()
+
+    @Slot(str)
+    def _on_failed(self, msg: str) -> None:
+        self.watcher = None
+        self.recorder = None
+        self._auth_expired_flag = False
+        self._active_rec_flag = False
+        self._reset_buttons("未启动")
+        self.owner._set_status(f"直播任务失败: {msg}")
+        log.error("live worker failed: %s", msg)
+        QMessageBox.warning(self, "直播任务失败", msg)
+        self.refresh_table()
+        self._notify_owner_tray()
+
+    def _reset_buttons(self, state: str) -> None:
+        self.btn_start.setEnabled(True)
+        self.btn_record.setEnabled(True)
+        self.btn_stop.setEnabled(False)
+        self.lbl_state.setText(state)
+        self.owner._set_status(state)
+
+    @Slot()
+    def on_open_live_dir(self) -> None:
+        try:
+            cfg = self.owner.cfg or {}
+            media = Path(cfg.get("media_dir") or (Path(self.owner.root) / "media"))
+            target = media / "_live"
+            target.mkdir(parents=True, exist_ok=True)
+            _open_path(target)
+        except Exception as e:  # noqa: BLE001
+            QMessageBox.warning(self, "打开失败", str(e))
+
+    # ------------------------------------------------------------------ lifecycle
+    def shutdown(self) -> None:
+        """Called from MainWindow.closeEvent so ffmpeg children are not orphaned."""
+        try:
+            self._timer.stop()
+        except Exception:  # noqa: BLE001
+            pass
+        for w in (self.watcher, self.recorder):
+            if w is None:
+                continue
+            try:
+                w.request_cancel()
+                w.wait(8000)
+            except Exception:  # noqa: BLE001
+                pass
+        if self._db is not None:
+            try:
+                self._db.close()
+            except Exception:  # noqa: BLE001
+                pass
+            self._db = None

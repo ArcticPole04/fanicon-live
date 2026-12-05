@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any
 
@@ -16,7 +17,10 @@ def _parse_scalar(s: str) -> Any:
     if s == "{}":
         return {}
     if len(s) >= 2 and s[0] in {'"', "'"} and s[-1] == s[0]:
-        return s[1:-1]
+        inner = s[1:-1]
+        if s[0] == '"':
+            return re.sub(r'\\(["\\])', r"\1", inner)
+        return inner.replace("''", "'")
     low = s.lower()
     if low in {"true", "yes", "on"}:
         return True
@@ -34,77 +38,32 @@ def _parse_scalar(s: str) -> Any:
         return s
 
 
-def _simple_yaml_load(text: str) -> dict[str, Any]:
-    """Minimal indented YAML loader (maps/lists/scalars) for local config."""
+def _strip_comment(raw: str) -> str:
+    """Drop a trailing ``#`` comment without touching ``#`` inside a quoted value.
 
-    root: dict[str, Any] = {}
-    # stack frames: (indent, container)
-    stack: list[tuple[int, Any]] = [( -1, root )]
-
-    def current_container(indent: int) -> Any:
-        while len(stack) > 1 and indent <= stack[-1][0]:
-            stack.pop()
-        return stack[-1][1]
-
-    for raw in text.splitlines():
-        if not raw.strip() or raw.lstrip().startswith("#"):
+    A naive ``raw.split("#", 1)[0]`` turns ``password: "p#ss:word"`` into
+    ``password: "p`` -- the login then fails with no hint that the password was
+    mangled. PyYAML is listed in requirements.txt, but this fallback runs
+    whenever the import fails, so it has to be correct on its own.
+    """
+    quote: str | None = None
+    escaped = False
+    for i, ch in enumerate(raw):
+        if escaped:
+            escaped = False
             continue
-        line = raw.split("#", 1)[0].rstrip()
-        if not line.strip():
-            continue
-        indent = len(line) - len(line.lstrip(" "))
-        content = line.lstrip(" ")
-
-        # list item
-        if content.startswith("- ") or content == "-":
-            container = current_container(indent)
-            # if parent dict just created empty dict placeholder for this list, replace it
-            # Find owning dict: previous frame
-            if isinstance(container, dict):
-                # invalid: list under dict without key — ignore
-                continue
-            value_raw = "" if content == "-" else content[2:].strip()
-            if value_raw == "":
-                new_map: dict[str, Any] = {}
-                container.append(new_map)
-                stack.append((indent, new_map))
-            elif ":" in value_raw and not value_raw.startswith("http"):
-                # inline key: val on list item -> map
-                k, rest = value_raw.split(":", 1)
-                new_map = {k.strip(): _parse_scalar(rest)}
-                container.append(new_map)
-                stack.append((indent, new_map))
-            else:
-                container.append(_parse_scalar(value_raw))
-            continue
-
-        if ":" not in content:
-            continue
-        key, rest = content.split(":", 1)
-        key = key.strip()
-        rest = rest.strip()
-        container = current_container(indent)
-        if not isinstance(container, dict):
-            continue
-
-        if rest == "":
-            # look-ahead not available; create dict first. If next lines are list items
-            # with greater indent, list branch may need conversion.
-            # Use a special box to allow later conversion.
-            box: dict[str, Any] = {}
-            container[key] = box
-            stack.append((indent, box))
-            # mark this frame as convertible by storing sibling ref on a side channel
-            # We'll convert when first list child appears via _maybe_convert
-            continue
-
-        container[key] = _parse_scalar(rest)
-
-    # second pass not needed if we handle list conversion on the fly:
-    # Fix: when list item appears and current container is empty dict created as nested map,
-    # convert parent's value to list.
-    # Implemented by re-walking with a smarter approach below if tests fail.
-    return root
+        if quote:
+            if ch == "\\" and quote == '"':
+                escaped = True
+            elif ch == quote:
+                quote = None
+        elif ch in {'"', "'"}:
+            quote = ch
+        elif ch == "#" and (i == 0 or raw[i - 1] in " \t"):
+            # YAML only starts a comment at line start or after whitespace,
+            # so ``http://h/#frag`` keeps its fragment.
+            return raw[:i]
+    return raw
 
 
 def _simple_yaml_load_v2(text: str) -> dict[str, Any]:
@@ -116,7 +75,7 @@ def _simple_yaml_load_v2(text: str) -> dict[str, Any]:
     for raw in text.splitlines():
         if not raw.strip() or raw.lstrip().startswith("#"):
             continue
-        line = raw.split("#", 1)[0].rstrip()
+        line = _strip_comment(raw).rstrip()
         if not line.strip():
             continue
         indent = len(line) - len(line.lstrip(" "))
@@ -275,17 +234,63 @@ def load_config(
         "max_retries": int(dl.get("max_retries") or 3),
         "try_locked_thumbnails": bool(dl.get("try_locked_thumbnails", True)),
         # 普通图片/文件并发
-        "workers": int(dl.get("workers") or 8),
+        "workers": int(dl.get("workers") or 4),
         # ffmpeg 拉 HLS 回放并发（太高会抢带宽/代理）
-        "live_workers": int(dl.get("live_workers") or 3),
+        "live_workers": int(dl.get("live_workers") or 2),
         # 兼容旧字段；优先用 proxy.for_live
         "live_via_proxy": bool(dl.get("live_via_proxy", False)),
+    }
+    live = data.get("live") or {}
+    if not isinstance(live, dict):
+        live = {}
+    data["live"] = {
+        "poll_seconds": max(20, int(live.get("poll_seconds") or 30)),
+        "page_limit": max(1, int(live.get("page_limit") or 1)),
+        "auto_record": bool(live.get("auto_record", True)),
+        "segment_seconds": max(2, int(live.get("segment_seconds") or 10)),
+        "max_bytes": int(live.get("max_bytes") or 0),
+        "max_record_seconds": int(live.get("max_record_seconds") or 0),
+    }
+    notify = data.get("notify") or {}
+    if not isinstance(notify, dict):
+        notify = {}
+    data["notify"] = {
+        "toast": bool(notify.get("toast", True)),
+        "webhook_url": str(notify.get("webhook_url") or "").strip(),
+        "webhook_token": str(notify.get("webhook_token") or ""),
+        "webhook_chat_id": str(notify.get("webhook_chat_id") or ""),
+    }
+    auto_sync = data.get("auto_sync") or {}
+    if not isinstance(auto_sync, dict):
+        auto_sync = {}
+    raw_iv = auto_sync.get("interval_minutes")
+    try:
+        iv_min = int(raw_iv) if raw_iv not in (None, "") else 120
+    except (TypeError, ValueError):
+        iv_min = 120
+    data["auto_sync"] = {
+        "enabled": bool(auto_sync.get("enabled", False)),
+        "interval_minutes": max(15, min(1440, iv_min)),
+        "pause_when_recording": bool(auto_sync.get("pause_when_recording", True)),
+        "notify_on_new": bool(auto_sync.get("notify_on_new", True)),
+    }
+    logging_cfg = data.get("logging") or {}
+    if not isinstance(logging_cfg, dict):
+        logging_cfg = {}
+    raw_max_mb = logging_cfg.get("max_mb")
+    max_mb = 8 if (raw_max_mb is None or raw_max_mb == "") else max(0, int(raw_max_mb))
+    data["logging"] = {
+        # 保留多少次真实会话的日志文件（碎片另算，见 gui/logging_bridge.py）
+        "keep_sessions": max(1, int(logging_cfg.get("keep_sessions") or 20)),
+        # 单个会话日志超过这个大小就轮转，0 = 不限制
+        "max_mb": max_mb,
     }
     fids = data.get("fanclub_ids") or []
     if not isinstance(fids, list):
         fids = []
     data["fanclub_ids"] = fids
-    data["rate_limit_sec"] = float(data.get("rate_limit_sec") or 0.35)
+    raw_rate = data.get("rate_limit_sec")
+    data["rate_limit_sec"] = 0.35 if (raw_rate is None or raw_rate == "") else max(0.0, float(raw_rate))
     data["fanicon_id"] = str(data.get("fanicon_id") or "").strip()
     data["password"] = data.get("password") or ""
     ff = str(data.get("ffmpeg_path") or "").strip()
@@ -310,6 +315,10 @@ def save_config(cfg: dict[str, Any], path: str | Path | None = None) -> Path:
     proxy = cfg.get("proxy") or {}
     sync = cfg.get("sync") or {}
     dl = cfg.get("download") or {}
+    live = cfg.get("live") or {}
+    notify = cfg.get("notify") or {}
+    auto_sync = cfg.get("auto_sync") or {}
+    logging_cfg = cfg.get("logging") or {}
     fids = cfg.get("fanclub_ids") or []
 
     def y_bool(v: Any) -> str:
@@ -371,11 +380,39 @@ def save_config(cfg: dict[str, Any], path: str | Path | None = None) -> Path:
         f"  timeout_sec: {int(dl.get('timeout_sec') or 60)}",
         f"  max_retries: {int(dl.get('max_retries') or 3)}",
         f"  try_locked_thumbnails: {y_bool(dl.get('try_locked_thumbnails', True))}",
-        f"  workers: {int(dl.get('workers') or 8)}",
+        f"  workers: {int(dl.get('workers') or 4)}",
         f"  live_workers: {int(dl.get('live_workers') or 2)}",
+        # Written back so a hand-edited legacy flag survives one GUI save.
+        f"  live_via_proxy: {y_bool(dl.get('live_via_proxy', False))}",
+        "",
+        "live:",
+        f"  poll_seconds: {int(live.get('poll_seconds') or 30)}",
+        f"  page_limit: {int(live.get('page_limit') or 1)}",
+        f"  auto_record: {y_bool(live.get('auto_record', True))}",
+        f"  segment_seconds: {int(live.get('segment_seconds') or 10)}",
+        f"  max_bytes: {int(live.get('max_bytes') or 0)}",
+        f"  max_record_seconds: {int(live.get('max_record_seconds') or 0)}",
+        "",
+        "notify:",
+        f"  toast: {y_bool(notify.get('toast', True))}",
+        f"  webhook_url: {y_str(notify.get('webhook_url') or '')}",
+        f"  webhook_token: {y_str(notify.get('webhook_token') or '')}",
+        f"  webhook_chat_id: {y_str(notify.get('webhook_chat_id') or '')}",
+        "",
+        "auto_sync:",
+        f"  enabled: {y_bool(auto_sync.get('enabled', False))}",
+        f"  interval_minutes: {max(15, min(1440, int(auto_sync.get('interval_minutes') or 120)))}",
+        f"  pause_when_recording: {y_bool(auto_sync.get('pause_when_recording', True))}",
+        f"  notify_on_new: {y_bool(auto_sync.get('notify_on_new', True))}",
+        "",
+        # Must be written back here: save_config is a per-section whitelist, so a
+        # section that is not emitted is silently erased on the next GUI save.
+        "logging:",
+        f"  keep_sessions: {int(logging_cfg.get('keep_sessions') or 20)}",
+        f"  max_mb: {8 if (logging_cfg.get('max_mb') is None or logging_cfg.get('max_mb') == '') else max(0, int(logging_cfg.get('max_mb')))}",
         "",
         f"ffmpeg_path: {y_str(cfg.get('ffmpeg_path') or '')}",
-        f"rate_limit_sec: {float(cfg.get('rate_limit_sec') or 0.35)}",
+        f"rate_limit_sec: {0.35 if (cfg.get('rate_limit_sec') is None or cfg.get('rate_limit_sec') == '') else max(0.0, float(cfg.get('rate_limit_sec')))}",
         "",
     ]
 

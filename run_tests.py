@@ -1,0 +1,119 @@
+#!/usr/bin/env python3
+"""Unified test runner for fanicon-live.
+
+Default runs all fast offline suites (unittest + standalone regression scripts +
+headless Qt GUI checks) with QT_QPA_PLATFORM=offscreen.
+
+Usage:
+    python run_tests.py           # fast offline suite (recommended)
+    python run_tests.py --all     # also include live/ffmpeg integration scripts
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+TESTS_DIR = ROOT / "tests"
+
+UNITTEST_MODULES = [
+    "tests_batch1_fixes",
+    "tests_batch2_fixes",
+    "tests_batch3_fixes",
+    "tests_recent_sync",
+    "tests_features_123",
+    "tests_feature_4",
+    "tests_feature_5",
+    "tests_features_6_7",
+]
+
+OFFLINE_SCRIPTS = [
+    "tests_archive_integrity.py",
+    "tests_http_resume.py",
+    "tests_log_retention.py",
+    "tests_review_2026_11_21.py",
+    "tests_review_fixes.py",
+    "tests_single_instance.py",
+    "tests_timeline_v2.py",
+    "tests_watcher.py",
+    "tests_gui_display.py",
+    "tests_last_sync_label.py",
+]
+
+INTEGRATION_SCRIPTS = [
+    "tests_crash_recovery.py",
+    "tests_live_smoke.py",
+    "tests_gui_close.py",
+]
+
+
+def _run(cmd: list[str], env: dict[str, str], *, verbose: bool) -> tuple[bool, float, str]:
+    t0 = time.monotonic()
+    proc = subprocess.run(
+        cmd,
+        cwd=str(ROOT),
+        env=env,
+        capture_output=not verbose,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    dt = time.monotonic() - t0
+    out = "" if verbose else ((proc.stdout or "") + (proc.stderr or ""))
+    return proc.returncode == 0, dt, out
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Run fanicon-live test suites")
+    parser.add_argument("--all", action="store_true", help="Include live/ffmpeg integration scripts")
+    parser.add_argument("-v", "--verbose", action="store_true", help="Stream test output")
+    args = parser.parse_args(argv)
+
+    env = os.environ.copy()
+    env.setdefault("QT_QPA_PLATFORM", "offscreen")
+    py_path = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{ROOT}{os.pathsep}{py_path}" if py_path else str(ROOT)
+
+    failures: list[tuple[str, str]] = []
+    t_total = time.monotonic()
+
+    # 1. Standard unittest suites in one invocation
+    unittest_targets = [f"tests.{m}" for m in UNITTEST_MODULES]
+    ok, dt, out = _run([sys.executable, "-m", "unittest", *unittest_targets], env, verbose=args.verbose)
+    print(f"[{'PASS' if ok else 'FAIL'}] unittest ({', '.join(UNITTEST_MODULES)})  {dt:.2f}s")
+    if not ok:
+        failures.append(("unittest", out))
+
+    # 2. Standalone regression scripts
+    scripts = list(OFFLINE_SCRIPTS)
+    if args.all:
+        scripts.extend(INTEGRATION_SCRIPTS)
+
+    total = 1
+    for script in scripts:
+        path = TESTS_DIR / script
+        if not path.exists():
+            continue
+        total += 1
+        ok, dt, out = _run([sys.executable, str(path)], env, verbose=args.verbose)
+        print(f"[{'PASS' if ok else 'FAIL'}] {script}  {dt:.2f}s")
+        if not ok:
+            failures.append((script, out))
+
+    elapsed = time.monotonic() - t_total
+    print(f"\nSummary: {total - len(failures)}/{total} passed in {elapsed:.2f}s")
+    if failures:
+        for name, out in failures:
+            print(f"\n--- FAILED: {name} ---")
+            print(out[-2000:])
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

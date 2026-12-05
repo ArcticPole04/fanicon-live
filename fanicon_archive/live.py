@@ -1,0 +1,1081 @@
+from __future__ import annotations
+
+"""Live watching + realtime recording.
+
+The upstream project deliberately skips ``playback.live-video.net`` URLs because
+they expire once a stream ends (see media.py ``is_realtime_playback_url``).
+That is correct for an *archiver*, but those same URLs are the only way to
+capture a stream **while it is airing**. This module adds that missing half:
+
+  watch  -> poll newest cards, detect ``media.isOnLive``
+  record -> spawn ffmpeg with the segment muxer so a crash/reboot keeps parts
+  notify -> Windows toast / webhook the moment a stream goes on air
+
+Nothing here bypasses the paywall: it only reads cards the logged-in account can
+already see, and records the URL the API already handed us.
+"""
+
+import logging
+import os
+import subprocess
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import requests
+
+from .cancel import CancelToken
+from .client import ApiError, FaniconClient, is_auth_error
+from .db import Database
+from .media import find_ffmpeg
+from .util import ensure_dir, resolve_under_root, safe_name, to_rel_under_root, url_fingerprint
+
+log = logging.getLogger("fanicon.live")
+
+
+class LiveError(RuntimeError):
+    """Raised when a recording cannot even be started (bad config, no ffmpeg)."""
+
+
+# media_type values that can carry a live stream (see sync.MEDIA)
+LIVE_MEDIA_TYPES = {10, 12, 14, 15, 16}
+
+# Windows: hide the ffmpeg console window
+def _hidden_kwargs() -> dict[str, Any]:
+    kw: dict[str, Any] = {}
+    if os.name == "nt":
+        kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    return kw
+
+
+# ---------------------------------------------------------------- notifications
+
+
+def _win_toast(title: str, message: str) -> bool:
+    """Balloon tip via PowerShell; no extra modules required.
+
+    Fired without waiting: the script has to stay alive while the balloon is
+    on screen (``Start-Sleep``), and blocking the poll loop for 8 seconds per
+    notification stalled the watcher whenever two communities went live
+    together.
+    """
+    ps = (
+        "Add-Type -AssemblyName System.Windows.Forms;"
+        "Add-Type -AssemblyName System.Drawing;"
+        "$n = New-Object System.Windows.Forms.NotifyIcon;"
+        "$n.Icon = [System.Drawing.SystemIcons]::Information;"
+        "$n.Visible = $true;"
+        "$n.ShowBalloonTip(8000,'{t}','{m}',[System.Windows.Forms.ToolTipIcon]::Info);"
+        "Start-Sleep -Milliseconds 8200;"
+        "$n.Dispose()"
+    ).format(t=title.replace("'", "''"), m=message.replace("'", "''"))
+    try:
+        subprocess.Popen(
+            ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            **_hidden_kwargs(),
+        )
+        return True
+    except Exception as e:  # noqa: BLE001
+        log.debug("toast failed: %s", e)
+        return False
+
+
+def _webhook_notify(cfg: dict, title: str, message: str) -> bool:
+    """Generic POST; works with Telegram bot API / Discord / Slack incoming hooks.
+
+    ``notify.webhook_token`` + ``notify.webhook_chat_id`` fills a Telegram-style
+    ``{"chat_id":..,"text":..}`` body. Anything else gets ``{"title":..,"text":..}``.
+    """
+    n = cfg.get("notify") or {}
+    url = (n.get("webhook_url") or "").strip()
+    if not url:
+        return False
+    token = n.get("webhook_token") or ""
+    chat = n.get("webhook_chat_id") or ""
+    if token and "{token}" in url:
+        url = url.replace("{token}", str(token))
+    if chat:
+        payload: dict[str, Any] = {"chat_id": chat, "text": f"{title}\n{message}"}
+    else:
+        payload = {"title": title, "text": message}
+    px = cfg.get("proxy") or {}
+    proxies: dict[str, str] | None = None
+    if px.get("enabled") and str(px.get("url") or "").strip() and px.get("for_api", True):
+        purl = str(px["url"]).strip()
+        proxies = {"http": purl, "https": purl}
+    try:
+        r = requests.post(url, json=payload, timeout=15, proxies=proxies)
+        r.raise_for_status()
+        return True
+    except requests.RequestException as e:
+        log.warning("webhook failed: %s", e)
+        return False
+
+
+def notify(cfg: dict, title: str, message: str) -> None:
+    n = cfg.get("notify") or {}
+    if n.get("toast", True) and os.name == "nt":
+        _win_toast(title, message)
+    if n.get("webhook_url"):
+        # Fire-and-forget so a slow or unreachable webhook never stalls polling.
+        threading.Thread(
+            target=_webhook_notify,
+            args=(cfg, title, message),
+            daemon=True,
+            name="live-webhook",
+        ).start()
+    log.info("NOTIFY %s | %s", title, message)
+
+
+# ---------------------------------------------------------------- card probing
+
+
+def live_url_of(card: dict) -> str | None:
+    """Return the *realtime* playback URL if this card is on air right now."""
+    media = card.get("media")
+    if not isinstance(media, dict):
+        return None
+    if not media.get("isOnLive"):
+        return None
+    url = media.get("playbackUrl") or ""
+    if not url.startswith("http"):
+        # The list endpoint normally carries playbackUrl, but it is not
+        # guaranteed for every plan/multihost state. Staying silent here made
+        # those misses invisible, so say it once at debug level.
+        log.debug(
+            "card %s reports isOnLive but the list payload has no playbackUrl",
+            card.get("id"),
+        )
+        return None
+    return url
+
+
+def live_url_from_detail(client: FaniconClient, card: dict, fanclub_id: int) -> str | None:
+    """Fall back to the card detail endpoint when the list entry lacks a URL.
+
+    Only called after ``live_url_of`` came back empty while ``isOnLive`` was
+    true -- one extra request per such card, not per poll.
+    """
+    media = card.get("media")
+    if not isinstance(media, dict) or not media.get("isOnLive"):
+        return None
+    try:
+        detail = client.get_card(int(card.get("id")), int(fanclub_id))
+    except (ApiError, ValueError, TypeError) as e:
+        log.warning("live detail lookup failed for card %s: %s", card.get("id"), e)
+        return None
+    dmedia = detail.get("media") if isinstance(detail.get("media"), dict) else {}
+    for candidate in (dmedia.get("playbackUrl"), media.get("playbackUrl")):
+        if isinstance(candidate, str) and candidate.startswith("http"):
+            log.info("card %s: playbackUrl recovered from detail endpoint", card.get("id"))
+            return candidate
+    log.warning("card %s isOnLive but no playbackUrl in list or detail", card.get("id"))
+    return None
+
+
+def live_title_of(card: dict) -> str:
+    media = card.get("media") if isinstance(card.get("media"), dict) else {}
+    for key in ("title", "name", "liveTitle"):
+        v = media.get(key) or card.get(key)
+        if v:
+            return str(v)[:120]
+    return f"live-{card.get('id')}"
+
+
+# ---------------------------------------------------------------- the recorder
+
+
+@dataclass
+class Recording:
+    rec_id: int
+    fanclub_id: int
+    card_id: str
+    title: str
+    url: str
+    parts_dir: Path
+    ffmpeg: str
+    started_at: float = field(default_factory=time.time)
+    proc: subprocess.Popen | None = None
+    stop_ev: threading.Event = field(default_factory=threading.Event)
+    thread: threading.Thread | None = None
+    error: str = ""
+
+
+class LiveRecorder:
+    """Records one live stream to crash-resilient TS parts, then muxes to mp4."""
+
+    def __init__(
+        self,
+        cfg: dict,
+        db: Database,
+        *,
+        fanclub_id: int,
+        card_id: str,
+        title: str,
+        url: str,
+        cancel: CancelToken | None = None,
+    ):
+        self.cfg = cfg
+        self.db = db
+        self.fanclub_id = int(fanclub_id)
+        self.card_id = str(card_id)
+        self.title = title
+        self.url = url
+        self.cancel = cancel or CancelToken()
+        self.ffmpeg = find_ffmpeg(cfg)
+        live_cfg = cfg.get("live") or {}
+        self.segment_seconds = max(2, int(live_cfg.get("segment_seconds") or 10))
+        self.max_bytes = int(live_cfg.get("max_bytes") or 0)
+        self.max_seconds = int(live_cfg.get("max_record_seconds") or 0)
+        if not self.ffmpeg:
+            # Popen([None, ...]) otherwise dies as a bare "spawn failed" and the
+            # user has no idea that ffmpeg simply is not on PATH.
+            raise LiveError(
+                "找不到 ffmpeg：请在 设置 → ffmpeg 路径 填写可执行文件全路径，"
+                "或把 ffmpeg.exe 放到 PATH 上。"
+            )
+        out_root = Path(cfg.get("media_dir") or "./media")
+        self.live_root = ensure_dir(out_root / "_live")
+        stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime())
+        # The timestamp keeps two broadcasts with the same title apart; card_id
+        # alone is reused across restarts and would overwrite the earlier file.
+        self.parts_dir = self.live_root / f"{safe_name(str(fanclub_id))}-{self.card_id}-{stamp}"
+        self.rec: Recording | None = None
+        self._status: str = ""
+
+    # -- db plumbing ------------------------------------------------------
+    def _register(self) -> Recording:
+        rel_parts = to_rel_under_root(self.parts_dir, Path(self.cfg.get("_root") or "."))
+        rec_id = self.db.start_live_recording(
+            fanclub_id=self.fanclub_id,
+            card_id=self.card_id,
+            title=self.title,
+            url=self.url,
+            url_fp=url_fingerprint(self.url),
+            local_path=rel_parts,
+        )
+        rec = Recording(
+            rec_id=rec_id,
+            fanclub_id=self.fanclub_id,
+            card_id=self.card_id,
+            title=self.title,
+            url=self.url,
+            parts_dir=self.parts_dir,
+            ffmpeg=self.ffmpeg or "",
+        )
+        self.rec = rec
+        return rec
+
+    # -- ffmpeg -----------------------------------------------------------
+    def _cmd(self, rec: Recording) -> list[str]:
+        ensure_dir(self.parts_dir)
+        cmd = [
+            rec.ffmpeg,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "warning",
+            "-stats",
+            "-reconnect",
+            "1",
+            "-reconnect_streamed",
+            "1",
+            "-reconnect_on_network_error",
+            "1",
+            "-reconnect_delay_max",
+            "15",
+            "-i",
+            self.url,
+            "-c",
+            "copy",
+            "-f",
+            "segment",
+            "-segment_time",
+            str(self.segment_seconds),
+            "-reset_timestamps",
+            "1",
+            "-segment_format",
+            "mpegts",
+        ]
+        if self.max_seconds > 0:
+            # Output-side limit: ffmpeg stops cleanly and finalizes the segment
+            # instead of aborting the input read with a nonzero exit code.
+            cmd += ["-t", str(self.max_seconds)]
+        cmd.append(str(self.parts_dir / "part_%04d.ts"))
+        return cmd
+
+    def _proxy_modes(self) -> list[bool]:
+        """Network routes to try, in order. First one is the user's preference.
+
+        Historically only one direction existed (proxy -> direct), so a machine
+        that could not reach the CDN directly had no way back to the proxy, and
+        a machine that wanted direct still inherited system proxy env vars.
+        Both directions now fall back to the other.
+        """
+        px = self.cfg.get("proxy") or {}
+        dl = self.cfg.get("download") or {}
+        usable = bool(px.get("enabled") and str(px.get("url") or "").strip())
+        if not usable:
+            return [False]
+        if px.get("for_live") or dl.get("live_via_proxy", False):
+            return [True, False]
+        return [False, True]
+
+    def _attempt(self, rec: Recording, *, use_proxy: bool) -> int:
+        """Run ffmpeg once; return the bytes captured (0 means nothing usable)."""
+        cmd = self._cmd(rec)
+        env = os.environ.copy()
+        px = self.cfg.get("proxy") or {}
+        if use_proxy:
+            url = str(px["url"]).strip()
+            cmd = cmd[:1] + ["-http_proxy", url] + cmd[1:]
+            env["https_proxy"] = env["http_proxy"] = url
+            env["HTTPS_PROXY"] = env["HTTP_PROXY"] = url
+        else:
+            # Honour "direct" literally: drop inherited proxy env, otherwise a
+            # system-wide HTTP_PROXY silently routes the stream through the proxy.
+            for key in ("http_proxy", "https_proxy", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
+                env.pop(key, None)
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=env,
+                bufsize=1,
+                **_hidden_kwargs(),
+            )
+        except Exception as e:  # noqa: BLE001
+            rec.error = f"spawn failed: {e}"
+            return 0
+        rec.proc = proc
+        t: threading.Thread | None = None
+        registered = False
+        try:
+            self.cancel.register(proc)
+            registered = True
+
+            def _reap() -> None:
+                if proc.stderr is None:
+                    return
+                try:
+                    for line in proc.stderr:
+                        line = line.strip()
+                        if not line:
+                            continue
+                        if "error" in line.lower() or "failed" in line.lower():
+                            log.debug("ffmpeg: %s", line[:200])
+                            rec.error = line[:200]
+                except ValueError:
+                    pass
+
+            t = threading.Thread(target=_reap, daemon=True)
+            t.start()
+            # Wall-clock deadline as well as ffmpeg's own -t: -t counts media time,
+            # so a stalled stream (no packets arriving) would never hit the limit.
+            deadline = (time.monotonic() + self.max_seconds) if self.max_seconds > 0 else 0.0
+            while proc.poll() is None:
+                if rec.stop_ev.is_set() or self.cancel.is_cancelled():
+                    _terminate(proc)
+                    break
+                if deadline and time.monotonic() >= deadline:
+                    log.info("max_record_seconds reached (wall clock), stopping card=%s", self.card_id)
+                    _terminate(proc)
+                    break
+                if self.max_bytes > 0:
+                    try:
+                        if _dir_size(self.parts_dir) > self.max_bytes:
+                            log.info("max_bytes reached, stopping card=%s", self.card_id)
+                            _terminate(proc)
+                            break
+                    except OSError:
+                        pass
+                time.sleep(1.0)
+        finally:
+            try:
+                if proc.poll() is None:
+                    _terminate(proc)
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                try:
+                    proc.wait(timeout=2)
+                except (subprocess.TimeoutExpired, OSError):
+                    pass
+            except OSError:
+                pass
+            if registered:
+                self.cancel.unregister(proc)
+            if proc.stderr is not None:
+                try:
+                    proc.stderr.close()
+                except OSError:
+                    pass
+            if t is not None:
+                t.join(timeout=2.0)
+        return _dir_size(self.parts_dir)
+
+    def _run(self, rec: Recording) -> None:
+        try:
+            ensure_dir(self.parts_dir)
+        except Exception as e:  # noqa: BLE001
+            rec.error = f"prepare failed: {e}"
+            self.db.finish_live_recording(rec.rec_id, status="failed", error=rec.error)
+            return
+        log.info("live record start card=%s -> %s", self.card_id, self.parts_dir)
+        modes = self._proxy_modes()
+        try:
+            for idx, use_proxy in enumerate(modes):
+                route = "proxy" if use_proxy else "direct"
+                if idx:
+                    log.info("retrying card=%s via %s (%s)", self.card_id, route, rec.error or "no data")
+                captured = self._attempt(rec, use_proxy=use_proxy)
+                # A run that pulled real bytes is the answer, even if it then dropped:
+                # switching routes mid-broadcast would duplicate or truncate footage.
+                if captured >= 200 * 1024:
+                    break
+                if self.cancel.is_cancelled() or rec.stop_ev.is_set():
+                    break
+        except InterruptedError:
+            log.info("live record cancelled card=%s", self.card_id)
+        except Exception as e:  # noqa: BLE001
+            rec.error = rec.error or str(e)
+            log.warning("live record error card=%s: %s", self.card_id, e)
+        finally:
+            self._finalize(rec)
+
+    # -- finalize ---------------------------------------------------------
+    def _finalize(self, rec: Recording) -> None:
+        parts = sorted(self.parts_dir.glob("part_*.ts"))
+        total = sum(p.stat().st_size for p in parts if p.exists())
+        if not parts or total < 200 * 1024:
+            self._status = "failed"
+            self.db.finish_live_recording(
+                rec.rec_id, status="failed", error=rec.error or "no data", bytes=total
+            )
+            log.warning("live record empty card=%s (%s bytes)", self.card_id, total)
+            return
+        out = self._unique_out_path()
+        merged = self._merge(parts, out)
+        final_bytes = int(total)
+        if merged:
+            try:
+                final_bytes = int(merged.stat().st_size)
+            except OSError:
+                pass
+            for p in parts:
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+            try:
+                (self.parts_dir / "concat.txt").unlink(missing_ok=True)
+                self.parts_dir.rmdir()
+            except OSError:
+                pass
+        self._status = "completed" if merged else "partial"
+        self.db.finish_live_recording(
+            rec.rec_id,
+            status=self._status,
+            local_path=to_rel_under_root(merged or self.parts_dir, Path(self.cfg.get("_root") or ".")),
+            bytes=final_bytes,
+            error="" if merged else (rec.error or "merge failed, parts kept"),
+        )
+        log.info(
+            "live record done card=%s | %.1fMB | %s",
+            self.card_id,
+            final_bytes / 1048576,
+            "mp4" if merged else "ts parts kept",
+        )
+
+    def _unique_out_path(self) -> Path:
+        """Never overwrite an earlier mp4: titles repeat across broadcasts."""
+        return _unique_live_out_path(self.live_root, self.title, self.card_id)
+
+    def _merge(self, parts: list[Path], out: Path) -> Path | None:
+        if not self.ffmpeg or not parts:
+            return None
+        return _concat_ts_to_mp4(self.ffmpeg, parts, self.parts_dir, out)
+
+    # -- public -----------------------------------------------------------
+    def start(self) -> None:
+        rec = self._register()
+        rec.thread = threading.Thread(target=self._run, args=(rec,), daemon=True)
+        rec.thread.start()
+
+    def stop(self, timeout: float = 30.0) -> None:
+        if not self.rec:
+            return
+        self.rec.stop_ev.set()
+        if self.rec.thread:
+            self.rec.thread.join(timeout=timeout)
+
+    def is_alive(self) -> bool:
+        return bool(self.rec and self.rec.thread and self.rec.thread.is_alive())
+
+    @property
+    def status_of_last_run(self) -> str:
+        """Terminal status of this recorder's run, or '' while it is still live."""
+        return self._status
+
+
+def _terminate(proc: subprocess.Popen) -> None:
+    try:
+        if proc.poll() is not None:
+            return
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            try:
+                proc.wait(timeout=3)
+            except (subprocess.TimeoutExpired, OSError):
+                pass
+    except OSError:
+        pass
+
+
+def _dir_size(path: Path) -> int:
+    return sum(p.stat().st_size for p in path.glob("part_*.ts") if p.exists())
+
+
+def _unique_live_out_path(live_root: Path, title: str, card_id: str) -> Path:
+    """Never overwrite an earlier mp4: titles repeat across broadcasts.
+
+    Build ``{stem}.mp4`` directly rather than ``Path(...).with_suffix('.mp4')``
+    so dots inside titles (e.g. ``Vol.2`` or ``2026.12.05``) never truncate the
+    trailing ``-{card_id}`` suffix.
+    """
+    stem = f"{safe_name(title)}-{card_id}"
+    candidate = live_root / f"{stem}.mp4"
+    n = 2
+    while candidate.exists():
+        candidate = live_root / f"{stem}-{n}.mp4"
+        n += 1
+    return candidate
+
+
+def _concat_ts_to_mp4(
+    ffmpeg: str,
+    parts: list[Path],
+    parts_dir: Path,
+    out: Path,
+    *,
+    min_bytes: int = 200 * 1024,
+    cancel: CancelToken | None = None,
+) -> Path | None:
+    if not ffmpeg or not parts:
+        return None
+    if cancel is not None:
+        cancel.check()
+    lst = parts_dir / "concat.txt"
+    try:
+        def _esc_concat(path: Path) -> str:
+            return path.resolve().as_posix().replace("'", "'\\''")
+
+        lst.write_text(
+            "\n".join(f"file '{_esc_concat(p)}'" for p in parts), encoding="utf-8"
+        )
+    except OSError as e:
+        log.warning("concat list failed: %s", e)
+        return None
+    tmp = out.with_suffix(".part.mp4")
+    if tmp.exists():
+        tmp.unlink()
+    cmd = [
+        ffmpeg,
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "concat",
+        "-safe",
+        "0",
+        "-i",
+        str(lst),
+        "-c",
+        "copy",
+        "-bsf:a",
+        "aac_adtstoasc",
+        "-movflags",
+        "+faststart",
+        str(tmp),
+    ]
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            **_hidden_kwargs(),
+        )
+    except Exception as e:  # noqa: BLE001
+        log.warning("merge spawn failed: %s", e)
+        return None
+
+    registered = False
+    err_chunks: list[bytes] = []
+
+    def _drain_stderr() -> None:
+        if proc.stderr is None:
+            return
+        try:
+            err_chunks.append(proc.stderr.read() or b"")
+        except Exception:  # noqa: BLE001
+            pass
+
+    t_err = threading.Thread(target=_drain_stderr, daemon=True)
+    t_err.start()
+    cleanup_tmp = False
+    try:
+        if cancel is not None:
+            cancel.register(proc)
+            registered = True
+        deadline = time.monotonic() + 3600.0
+        while proc.poll() is None:
+            if cancel is not None and cancel.is_cancelled():
+                cleanup_tmp = True
+                _terminate(proc)
+                raise InterruptedError("用户取消")
+            if time.monotonic() >= deadline:
+                cleanup_tmp = True
+                _terminate(proc)
+                log.warning("merge timed out after 3600s")
+                return None
+            time.sleep(0.2)
+        rc = proc.returncode
+    except InterruptedError:
+        cleanup_tmp = True
+        raise
+    finally:
+        if registered and cancel is not None:
+            cancel.unregister(proc)
+        try:
+            if proc.poll() is None:
+                _terminate(proc)
+            proc.wait(timeout=5)
+        except (subprocess.TimeoutExpired, OSError):
+            try:
+                proc.kill()
+                proc.wait(timeout=3)
+            except (subprocess.TimeoutExpired, OSError):
+                pass
+        if proc.stderr is not None:
+            try:
+                proc.stderr.close()
+            except OSError:
+                pass
+        t_err.join(timeout=2.0)
+        if cleanup_tmp:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    stderr_bytes = b"".join(err_chunks)
+    if rc != 0:
+        log.warning("merge failed rc=%s: %s", rc, stderr_bytes[-400:])
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return None
+    if not tmp.exists():
+        log.warning("merge produced no output (rc=0): %s", stderr_bytes[-400:])
+        return None
+    if tmp.stat().st_size < min_bytes:
+        log.warning(
+            "merge output too small (%s bytes, rc=0); keeping ts parts",
+            tmp.stat().st_size,
+        )
+        tmp.unlink(missing_ok=True)
+        return None
+    try:
+        tmp.replace(out)
+    except OSError as e:
+        log.warning("merge rename failed: %s", e)
+        tmp.unlink(missing_ok=True)
+        return None
+    return out
+
+
+def find_parts_dir_for_recording(
+    cfg: dict,
+    rec_row: dict[str, Any],
+    *,
+    db: Database | None = None,
+) -> Path | None:
+    """Locate the TS parts directory for a recording/partial DB row (including legacy empty-path rows)."""
+    root = Path(cfg.get("_root") or ".").resolve()
+    lp = str(rec_row.get("local_path") or "").strip()
+    if lp:
+        p = resolve_under_root(lp, root)
+        if p is not None and p.is_dir():
+            return p
+
+    # Fallback for legacy interrupted rows whose local_path was empty at start_live_recording.
+    media_dir = Path(cfg.get("media_dir") or (root / "media"))
+    if not media_dir.is_absolute():
+        media_dir = (root / media_dir).resolve()
+    live_root = media_dir / "_live"
+    if not live_root.is_dir():
+        return None
+    fid = safe_name(str(rec_row.get("fanclub_id") or ""))
+    cid = str(rec_row.get("card_id") or "")
+    if not cid:
+        return None
+
+    # Exclude directories already claimed by other DB rows (especially active recordings).
+    claimed: set[Path] = set()
+    if db is not None:
+        my_id = rec_row.get("id")
+        try:
+            for other in db.fetchall(
+                "SELECT id, local_path FROM live_recordings WHERE local_path != ''"
+            ):
+                if my_id is not None and int(other["id"]) == int(my_id):
+                    continue
+                op = resolve_under_root(other["local_path"], root)
+                if op is not None:
+                    claimed.add(op.resolve())
+        except Exception:  # noqa: BLE001
+            pass
+
+    prefix = f"{fid}-{cid}-"
+    cands = [
+        d.resolve()
+        for d in live_root.iterdir()
+        if d.is_dir()
+        and d.name.startswith(prefix)
+        and d.resolve() not in claimed
+        and any(d.glob("part_*.ts"))
+    ]
+    if not cands:
+        return None
+
+    started_at = int(rec_row.get("started_at") or 0)
+    if started_at > 0:
+        best: Path | None = None
+        best_diff = 10**9
+        for d in cands:
+            stamp = d.name[len(prefix) :]
+            try:
+                ts = int(time.mktime(time.strptime(stamp, "%Y%m%d-%H%M%S")))
+                diff = abs(ts - started_at)
+                if diff < best_diff:
+                    best_diff = diff
+                    best = d
+            except ValueError:
+                continue
+        if best is not None and best_diff <= 120:
+            return best
+        # Do not match an unrelated directory from a different broadcast.
+        return None
+    return cands[0] if len(cands) == 1 else None
+
+
+def merge_live_parts(
+    cfg: dict,
+    db: Database,
+    rec_row: dict[str, Any],
+    *,
+    cancel: CancelToken | None = None,
+) -> Path:
+    """Manually merge a partial live recording's TS parts into a finished MP4."""
+    ffmpeg = find_ffmpeg(cfg)
+    if not ffmpeg:
+        raise LiveError(
+            "找不到 ffmpeg：请在 设置 → ffmpeg 路径 填写可执行文件全路径，或把 ffmpeg.exe 放到 PATH 上。"
+        )
+    rec_id = int(rec_row["id"])
+    fresh = db.fetchone(
+        "SELECT id, fanclub_id, card_id, title, url, local_path, status, error,"
+        " bytes, started_at, finished_at FROM live_recordings WHERE id=?",
+        (rec_id,),
+    )
+    if fresh is None:
+        raise LiveError("找不到该录制记录。")
+    row = dict(fresh)
+    if row.get("status") != "partial":
+        raise LiveError(f"当前记录状态为「{row.get('status')}」，仅「部分」状态可手动合并。")
+
+    parts_dir = find_parts_dir_for_recording(cfg, row, db=db)
+    if parts_dir is None or not parts_dir.is_dir():
+        raise LiveError("找不到该记录的分片目录，可能已被手动清理或正被其他任务占用。")
+    parts = sorted(parts_dir.glob("part_*.ts"))
+    if not parts:
+        raise LiveError("分片目录中没有可合并的 .ts 分片文件。")
+
+    # Preserve original finished_at (or derive from latest segment mtime) so merging
+    # an old interrupted recording days later does not inflate its recorded duration.
+    orig_fin = int(row.get("finished_at") or 0)
+    if orig_fin <= 0:
+        try:
+            orig_fin = max(int(p.stat().st_mtime) for p in parts if p.exists())
+        except (OSError, ValueError):
+            orig_fin = int(time.time())
+
+    root = Path(cfg.get("_root") or ".").resolve()
+    media_dir = Path(cfg.get("media_dir") or (root / "media"))
+    if not media_dir.is_absolute():
+        media_dir = (root / media_dir).resolve()
+    live_root = ensure_dir(media_dir / "_live")
+
+    title = str(row.get("title") or f"live-{row.get('card_id')}")
+    card_id = str(row.get("card_id") or "")
+    out = _unique_live_out_path(live_root, title, card_id)
+    merged = _concat_ts_to_mp4(ffmpeg, parts, parts_dir, out, min_bytes=2_000, cancel=cancel)
+    if merged is None:
+        raise LiveError("ffmpeg 合并失败，原始 .ts 分片已完整保留。")
+
+    for p in parts:
+        try:
+            p.unlink()
+        except OSError:
+            pass
+    try:
+        (parts_dir / "concat.txt").unlink(missing_ok=True)
+        parts_dir.rmdir()
+    except OSError:
+        pass
+
+    final_bytes = int(merged.stat().st_size)
+    db.finish_live_recording(
+        rec_id,
+        status="completed",
+        local_path=to_rel_under_root(merged, root),
+        bytes=final_bytes,
+        error="",
+        finished_at=orig_fin,
+    )
+    log.info("merged partial live rec=%s -> %s (%.1fMB)", rec_id, merged.name, final_bytes / 1048576)
+    return merged
+
+
+# ---------------------------------------------------------------- the watcher
+
+
+class LiveWatcher:
+    """Polls the newest cards of every joined community and records new lives.
+
+    One HTTP request per community per cycle: the cards endpoint already returns
+    newest-first, so the first page is enough to notice a stream starting.
+    """
+
+    def __init__(
+        self,
+        cfg: dict,
+        client: FaniconClient,
+        db: Database,
+        *,
+        cancel: CancelToken | None = None,
+        on_event: Any = None,
+    ):
+        self.cfg = cfg
+        self.client = client
+        self.db = db
+        self.cancel = cancel or CancelToken()
+        self.on_event = on_event
+        live_cfg = cfg.get("live") or {}
+        self.poll_seconds = max(20, int(live_cfg.get("poll_seconds") or 60))
+        self.page_limit = max(1, int(live_cfg.get("page_limit") or 1))
+        self.auto_record = bool(live_cfg.get("auto_record", True))
+        self.recorders: dict[str, LiveRecorder] = {}
+        self._seen_live: set[str] = set()
+        self._lock = threading.RLock()
+        self._consec_auth_errors: int = 0
+        self._auth_alerted: bool = False
+
+    def _record_api_success(self) -> None:
+        was_alerted = self._auth_alerted
+        self._consec_auth_errors = 0
+        self._auth_alerted = False
+        if was_alerted:
+            self._emit(type="auth_recovered")
+
+    def _record_api_error(self, err: ApiError) -> None:
+        if not is_auth_error(err):
+            return
+        self._consec_auth_errors += 1
+        if self._consec_auth_errors >= 2 and not self._auth_alerted:
+            self._auth_alerted = True
+            log.error("live watcher auth expired: %s", err)
+            self._emit(type="auth_expired", error=str(err))
+            notify(
+                self.cfg,
+                "[Fanicon] 登录会话已过期",
+                "直播守望拉取失败，请尽快重新登录或更新 Cookie。",
+            )
+
+    def _emit(self, **payload: Any) -> None:
+        if not self.on_event:
+            return
+        try:
+            self.on_event(payload)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def fanclubs(self) -> list[dict]:
+        ids = self.cfg.get("fanclub_ids") or []
+        try:
+            items = self.client.list_my_fanclubs()
+            self._record_api_success()
+        except ApiError as e:
+            log.warning("list fanclubs failed: %s", e)
+            self._record_api_error(e)
+            return []
+        out = []
+        for it in items:
+            fc = it.get("fanclub") if isinstance(it, dict) else None
+            fc = fc if isinstance(fc, dict) else (it if isinstance(it, dict) else {})
+            fid = fc.get("id")
+            if fid is None:
+                continue
+            if ids and int(fid) not in {int(x) for x in ids}:
+                continue
+            out.append({"id": int(fid), "name": fc.get("name") or str(fid)})
+        return out
+
+    def poll_once(self, fanclubs: list[dict]) -> list[dict]:
+        """Return the list of streams found on air during this cycle."""
+        found: list[dict] = []
+        for fc in fanclubs:
+            self.cancel.check()
+            fid, name = fc["id"], fc["name"]
+            try:
+                cards = list(
+                    self.client.iter_cards(fid, page_limit=self.page_limit)
+                )
+                self._record_api_success()
+            except ApiError as e:
+                log.warning("cards %s: %s", fid, e)
+                self._record_api_error(e)
+                continue
+            for card in cards:
+                url = live_url_of(card)
+                if not url:
+                    media = card.get("media")
+                    if isinstance(media, dict) and media.get("isOnLive"):
+                        url = live_url_from_detail(self.client, card, fid)
+                if not url:
+                    continue
+                cid = str(card.get("id"))
+                found.append(
+                    {
+                        "fanclub_id": fid,
+                        "fanclub_name": name,
+                        "card_id": cid,
+                        "title": live_title_of(card),
+                        "url": url,
+                    }
+                )
+                if cid in self._seen_live:
+                    continue
+                self._seen_live.add(cid)
+                log.info("LIVE ON AIR: %s / %s (card %s)", name, live_title_of(card), cid)
+                self._emit(type="live_start", fanclub=name, card_id=cid, title=live_title_of(card))
+                if self.auto_record:
+                    self._start_recording(fc, card, url)
+                notify(self.cfg, f"[Fanicon] {name} 正在直播", live_title_of(card))
+        return found
+
+    def _start_recording(self, fc: dict, card: dict, url: str) -> None:
+        cid = str(card.get("id"))
+        with self._lock:
+            cur = self.recorders.get(cid)
+            if cur and cur.is_alive():
+                return
+            # The DB is the durable guard: in-process state is lost on restart,
+            # while a completed/recording row means this card is already handled.
+            try:
+                if self.db.live_already_recorded(cid):
+                    log.info("card %s already recorded, skipping", cid)
+                    return
+            except Exception as e:  # noqa: BLE001
+                log.warning("already-recorded check failed for %s: %s", cid, e)
+            try:
+                rec = LiveRecorder(
+                    self.cfg,
+                    self.db,
+                    fanclub_id=fc["id"],
+                    card_id=cid,
+                    title=live_title_of(card),
+                    url=url,
+                    cancel=self.cancel,
+                )
+                rec.start()
+            except LiveError as e:
+                log.error("auto-record disabled (%s)", e)
+                self.auto_record = False
+                self._emit(type="live_error", card_id=cid, error=str(e))
+                return
+            except Exception as e:  # noqa: BLE001
+                log.warning("record start failed card=%s: %s", cid, e)
+                return
+            self.recorders[cid] = rec
+
+    def stop_finished(self) -> None:
+        """Drop dead recorders and let their cards be detected again.
+
+        The seen-set must not outlive the recorder it guards. A stream that dies
+        from a network blip keeps the same card id when it comes back, so
+        retaining the id would make every later poll skip it -- one hiccup would
+        permanently abandon that broadcast until the process restarts.
+        """
+        with self._lock:
+            for cid, rec in list(self.recorders.items()):
+                if not rec.is_alive():
+                    self.recorders.pop(cid, None)
+                    # Only forget the card if its recording did not finish
+                    # cleanly; a completed one should still be skipped.
+                    if rec.status_of_last_run != "completed":
+                        self._seen_live.discard(cid)
+                    else:
+                        self._seen_live.add(cid)
+
+    def run(self) -> None:
+        log.info("watch start | poll=%ss auto_record=%s", self.poll_seconds, self.auto_record)
+        fanclubs = self.fanclubs()
+        log.info("watching %s community(ies)", len(fanclubs))
+        if not fanclubs:
+            # An empty list is usually a failed API call or an account that has
+            # not joined anything yet; spinning silently looks like a hang.
+            log.warning("no communities to watch: join one on fanicon.net or check the login")
+            self._emit(type="watch_empty")
+        self._emit(type="watch_start", fanclubs=[f["name"] for f in fanclubs])
+        # Re-read the join list now and then: a community joined while the
+        # watcher is running used to stay invisible until a restart.
+        refresh_every = max(1, int(600 / max(1, self.poll_seconds)))
+        cycle = 0
+        while not self.cancel.is_cancelled():
+            try:
+                self.poll_once(fanclubs)
+                self.stop_finished()
+            except InterruptedError:
+                break
+            except Exception as e:  # noqa: BLE001
+                log.warning("poll cycle error: %s", e)
+            cycle += 1
+            if cycle % refresh_every == 0:
+                fresh = self.fanclubs()
+                if fresh and [f["id"] for f in fresh] != [f["id"] for f in fanclubs]:
+                    log.info("community list changed: %s -> %s", len(fanclubs), len(fresh))
+                    fanclubs = fresh
+                    self._emit(type="watch_start", fanclubs=[f["name"] for f in fanclubs])
+            for _ in range(self.poll_seconds):
+                if self.cancel.is_cancelled():
+                    break
+                time.sleep(1)
+        with self._lock:
+            active = list(self.recorders.values())
+        for rec in active:
+            rec.stop()
+        log.info("watch stopped")

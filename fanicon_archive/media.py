@@ -9,15 +9,18 @@ import subprocess
 import sys
 import threading
 import time
+import zlib
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Callable
 
 import requests
+from requests.adapters import HTTPAdapter
 
 from .cancel import CancelToken
 from .db import Database
 from .util import (
+    MIN_MP4_BYTES,
     ensure_dir,
     ext_from_url,
     filename_from_url,
@@ -78,7 +81,6 @@ def find_ffmpeg(cfg: dict) -> str | None:
         candidates.append(Path(which))
     candidates.extend(
         [
-            Path(r"C:\驱动\ffmpeg-master-latest-win64-gpl-shared\bin\ffmpeg.exe"),
             Path(r"C:\ffmpeg\bin\ffmpeg.exe"),
             Path(r"C:\Program Files\ffmpeg\bin\ffmpeg.exe"),
         ]
@@ -109,6 +111,11 @@ class MediaStore:
         self.on_progress = on_progress
         self._partials: set[Path] = set()
         self._partials_lock = threading.Lock()
+        # Fixed-size striped locks keyed by destination path. Two workers that
+        # resolve to the same .part.mp4 used to run two ffmpeg muxers into one
+        # file ("Invalid NAL unit size"); striping keeps memory O(1) even on
+        # tens of thousands of files.
+        self._dest_locks: list[threading.Lock] = [threading.Lock() for _ in range(256)]
         self.tool_root = Path(cfg.get("_root") or Path(cfg["media_dir"]).parent).resolve()
         self.root = Path(cfg["media_dir"])
         if not self.root.is_absolute():
@@ -120,8 +127,12 @@ class MediaStore:
         self.timeout = int(dl.get("timeout_sec") or 60)
         self.skip_existing = bool(dl.get("skip_existing", True))
         self.retries = int(dl.get("max_retries") or 3)
-        self.http_workers = max(1, int(dl.get("workers") or 8))
-        self.live_workers = max(1, int(dl.get("live_workers") or 3))
+        self.http_workers = max(1, int(dl.get("workers") or 4))
+        # Sum with http_workers is what matters: the proxy saturates around
+        # four concurrent connections (measured 2026-11-22: n=4 -> 42.4 MB/s,
+        # n=8 -> 25.2 MB/s with TLS resets), so the two pools must not add up
+        # to something much larger than that.
+        self.live_workers = max(1, int(dl.get("live_workers") or 2))
         px = cfg.get("proxy") or {}
         # 大流量默认直连，避免打光梯子流量
         self.media_via_proxy = bool(px.get("enabled") and px.get("url") and px.get("for_media", False))
@@ -147,9 +158,20 @@ class MediaStore:
                 self.http_workers,
             )
 
-    def _http(self) -> requests.Session:
-        """Per-thread session (requests.Session is not fully thread-safe)."""
-        s = getattr(self._local, "session", None)
+    def _http(self, use_proxy: bool | None = None) -> requests.Session:
+        """Per-thread session (requests.Session is not fully thread-safe).
+
+        ``use_proxy`` forces one routing or the other; ``None`` follows the
+        ``proxy.for_media`` setting. Downloads pass it explicitly so they can
+        retry the other way when the preferred route dies -- a proxy that is
+        up but stale must not fail an entire sync.
+        """
+        want_proxy = self.media_via_proxy if use_proxy is None else bool(use_proxy)
+        cache = getattr(self._local, "sessions", None)
+        if cache is None:
+            cache = {}
+            self._local.sessions = cache
+        s = cache.get(want_proxy)
         if s is not None:
             return s
         s = requests.Session()
@@ -158,7 +180,16 @@ class MediaStore:
             s.cookies.update(self.session.cookies)
         except Exception:
             pass
-        if self.media_via_proxy:
+        # Keep-alive pool sized to the worker count. Without an explicit
+        # adapter urllib3 defaults to pool_maxsize=10 while also retrying on
+        # its own, which fights download()'s retry loop and re-handshakes TLS
+        # for every chunk of a new host. max_retries=0 makes this layer fail
+        # fast and lets the single retry policy in download() own recovery.
+        pool = max(4, self.http_workers + self.live_workers + 2)
+        adapter = HTTPAdapter(pool_connections=pool, pool_maxsize=pool, max_retries=0)
+        s.mount("http://", adapter)
+        s.mount("https://", adapter)
+        if want_proxy:
             p = (self.cfg.get("proxy") or {}).get("url") or ""
             if p:
                 s.proxies.update({"http": p, "https": p})
@@ -166,8 +197,20 @@ class MediaStore:
             # 明确直连，避免继承环境变量里的代理
             s.trust_env = False
             s.proxies.clear()
-        self._local.session = s
+        cache[want_proxy] = s
         return s
+
+    def _http_modes(self) -> list[bool]:
+        """Routing order for plain HTTP downloads.
+
+        Mirrors ``_download_hls``: prefer whichever route the user configured,
+        but always keep the other one as a fallback. Direct-only stays
+        direct-only when no proxy is configured.
+        """
+        px = self.cfg.get("proxy") or {}
+        if not (px.get("enabled") and (px.get("url") or "").strip()):
+            return [False]
+        return [True, False] if self.media_via_proxy else [False, True]
 
     def _store_path(self, abs_path: Path) -> str:
         """DB 里只存相对工具根目录的路径。"""
@@ -210,7 +253,7 @@ class MediaStore:
         if path.suffix.lower() == ".m3u8" and path.stat().st_size < 20_000:
             return False
         # tiny mp4 is suspicious
-        if path.suffix.lower() == ".mp4" and path.stat().st_size < 50_000:
+        if path.suffix.lower() == ".mp4" and path.stat().st_size < MIN_MP4_BYTES:
             return False
         return True
 
@@ -221,6 +264,68 @@ class MediaStore:
             self.on_progress(payload)
         except Exception:
             pass
+
+    def decodes_cleanly(self, path: Path) -> tuple[bool, str]:
+        """Ask ffprobe to actually demux a finished product.
+
+        Size alone proved too weak: a file written by two ffmpeg muxers at once
+        was ~600 MB yet every frame failed with "Invalid NAL unit size".
+        ffprobe is cheap (about 0.3 s for a 10-minute archive) and catches that
+        class of corruption before the product is renamed into place.
+
+        Returns ``(True, "")`` when the file is fine *or* when no probe binary
+        is available -- refusing to ship every download because ffprobe is
+        missing would be worse than the corruption it guards against.
+        """
+        probe = self._ffprobe_path()
+        if not probe or not path.exists():
+            return True, ""
+        try:
+            r = subprocess.run(
+                [probe, "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(path)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=180,
+                **_subprocess_hidden_kwargs(),
+            )
+        except Exception as e:  # probe crashed or timed out: do not block the job
+            return True, f"ffprobe unavailable: {e}"
+        dur = (r.stdout or "").strip()
+        err = (r.stderr or "").strip()
+        if r.returncode != 0 or not dur or dur.startswith("N/A"):
+            return False, err[:300] or f"ffprobe rc={r.returncode} no duration"
+        # A demuxable file can still log stream warnings; only hard failures
+        # (no duration) are treated as fatal, so keep the text for the log.
+        return True, err[:300]
+
+    def _ffprobe_path(self) -> str | None:
+        """Locate ffprobe next to the configured ffmpeg.
+
+        Bundled ffmpeg builds ship both binaries, so deriving the probe from the
+        resolved ffmpeg path is more reliable than a second config key.
+        """
+        if not self.ffmpeg:
+            return None
+        try:
+            p = Path(self.ffmpeg)
+            cand = p.with_name("ffprobe" + p.suffix)
+            if cand.exists():
+                return str(cand)
+            if p.suffix.lower() == ".exe":
+                for alt in ("ffprobe.exe", "ffprobe"):
+                    c2 = p.with_name(alt)
+                    if c2.exists():
+                        return str(c2)
+        except OSError:
+            pass
+        return shutil.which("ffprobe")
+
+    def _dest_lock(self, path: Path) -> threading.Lock:
+        """Return a striped lock so one file never has two concurrent writers."""
+        idx = zlib.crc32(str(path).lower().encode("utf-8")) % len(self._dest_locks)
+        return self._dest_locks[idx]
 
     def _track_partial(self, path: Path) -> None:
         with self._partials_lock:
@@ -269,6 +374,7 @@ class MediaStore:
         created_at=None,
         index: int | None = None,
         force: bool = False,
+        cancel_status: str = "skip",
     ) -> Path | None:
         self.cancel.check()
         if not url or not str(url).startswith("http"):
@@ -296,10 +402,6 @@ class MediaStore:
         hls = is_hls_url(url)
 
         if not force and self.skip_existing and self.db.media_done(fp, source, str(ref_id)):
-            # double-check local completeness for HLS-as-mp4
-            row_ok = True
-            # if previously marked ok but only m3u8, redo
-            # media_done already checks path; still
             log.info("skip existing media: %s", url)
             return None
 
@@ -357,22 +459,72 @@ class MediaStore:
         )
 
         last_err = ""
-        for attempt in range(1, self.retries + 1):
-            try:
-                self.cancel.check()
-                if hls:
-                    out = self._download_hls(url, dest)
-                else:
-                    out = self._download_http(url, dest)
-                self.db.mark_media(fp, source, str(ref_id), status="ok", local_path=self._store_path(out))
-                log.info("download media: %s -> %s (%s bytes)", url, out, out.stat().st_size)
-                return out
-            except InterruptedError:
-                self.db.mark_media(fp, source, str(ref_id), status="skip", error="用户取消")
-                raise
-            except Exception as e:
-                last_err = str(e)
-                log.warning("download fail attempt=%s %s: %s", attempt, url, e)
+        with self._dest_lock(dest):
+            # A worker that waited on this lock may find the file finished by
+            # the worker ahead of it; re-check rather than re-download.
+            if not force and self.skip_existing and self._is_complete_file(dest):
+                log.info("skip existing file (raced): %s", dest)
+                self.db.upsert_media(
+                    source=source,
+                    fanclub_id=fanclub_id,
+                    ref_id=str(ref_id),
+                    url=url,
+                    url_fp=fp,
+                    media_kind=media_kind,
+                    local_path=self._store_path(dest),
+                    status="ok",
+                )
+                return dest
+            modes = self._http_modes() if not hls else [None]
+            permanent_err = False
+            for attempt in range(1, self.retries + 1):
+                # Walk the routing modes before spending a retry: a proxy that
+                # accepts connections but cannot reach the CDN would otherwise
+                # burn every attempt and fail the job outright.
+                for mode_i, use_proxy in enumerate(modes):
+                    try:
+                        self.cancel.check()
+                        if hls:
+                            out = self._download_hls(url, dest)
+                        else:
+                            out = self._download_http(url, dest, use_proxy=use_proxy)
+                        self.db.mark_media(fp, source, str(ref_id), status="ok", local_path=self._store_path(out))
+                        log.info("download media: %s -> %s (%s bytes)", url, out, out.stat().st_size)
+                        return out
+                    except InterruptedError:
+                        self.db.mark_media(fp, source, str(ref_id), status=cancel_status, error="用户取消")
+                        raise
+                    except requests.HTTPError as e:
+                        last_err = str(e)
+                        code = e.response.status_code if e.response is not None else None
+                        where = "proxy" if use_proxy else "direct"
+                        log.warning("download fail attempt=%s (%s) %s: %s", attempt, where, url, e)
+                        if code in {403, 404, 410}:
+                            # Permanent client error: don't burn retries or leave an empty .part.
+                            part = dest.with_suffix(dest.suffix + ".part")
+                            part.unlink(missing_ok=True)
+                            self._untrack_partial(part)
+                            permanent_err = True
+                            break
+                        if mode_i + 1 < len(modes):
+                            log.info("switching route for %s: %s -> %s", dest.name, where,
+                                     "proxy" if modes[mode_i + 1] else "direct")
+                    except Exception as e:
+                        last_err = str(e)
+                        where = "proxy" if use_proxy else "direct"
+                        log.warning("download fail attempt=%s (%s) %s: %s", attempt, where, url, e)
+                        if mode_i + 1 < len(modes):
+                            log.info("switching route for %s: %s -> %s", dest.name, where,
+                                     "proxy" if modes[mode_i + 1] else "direct")
+                if permanent_err:
+                    break
+                if attempt < self.retries:
+                    delay = min(1.5 * attempt, 5.0)
+                    waited = 0.0
+                    while waited < delay and not self.cancel.is_cancelled():
+                        step = min(0.2, delay - waited)
+                        time.sleep(step)
+                        waited += step
         self.db.mark_media(fp, source, str(ref_id), status="fail", error=last_err[:500])
         log.error("download give up: %s (%s)", url, last_err)
         return None
@@ -475,62 +627,160 @@ class MediaStore:
         log.info("%s done: %s", label, stats)
         return stats
 
-    def _download_http(self, url: str, dest: Path) -> Path:
-        with self._http().get(url, stream=True, timeout=self.timeout) as r:
-            r.raise_for_status()
-            ctype = (r.headers.get("Content-Type") or "").split(";")[0].strip().lower()
-            if dest.suffix in {"", ".bin"} and ctype:
-                guess = mimetypes.guess_extension(ctype) or ""
-                if guess == ".jpe":
-                    guess = ".jpg"
-                if guess:
-                    dest = dest.with_suffix(guess)
-            # if server returned m3u8 body unexpectedly
-            if "mpegurl" in ctype or url.lower().endswith(".m3u8"):
-                # fall through to save then maybe user runs fix-live
-                pass
-            tmp = dest.with_suffix(dest.suffix + ".part")
-            self._track_partial(tmp)
-            size = 0
-            try:
-                with tmp.open("wb") as f:
+    def _download_http(self, url: str, dest: Path, *, use_proxy: bool | None = None) -> Path:
+        """Stream one file to disk, resuming a previous partial if possible.
+
+        ``IncompleteRead`` on a multi-hundred-MB upload is routine here (the
+        CDN drops long-lived connections), and the original implementation
+        deleted the ``.part`` file on every failure, so each retry restarted at
+        byte 0 -- an 85 MB file that died at 99% cost the full download again.
+        Google Storage answers ``Range`` with 206 and a byte-identical body
+        (verified 2026-11-22), so keep the partial and continue from its size.
+
+        Resume is only trusted when the server confirms the same total size;
+        if the object changed underneath us the partial is discarded and the
+        file is fetched once more from the start rather than spliced together.
+
+        ``use_proxy`` selects the routing for this attempt; ``download()``
+        walks ``_http_modes()`` so a dead proxy falls through to direct.
+        """
+        tmp = dest.with_suffix(dest.suffix + ".part")
+        self._track_partial(tmp)
+        session = self._http(use_proxy)
+        restarted = False
+        while True:
+            offset = tmp.stat().st_size if tmp.exists() else 0
+            headers: dict[str, str] = {}
+            if offset > 0:
+                headers["Range"] = f"bytes={offset}-"
+            with session.get(url, stream=True, timeout=self.timeout, headers=headers) as r:
+                if offset > 0 and r.status_code == 206:
+                    crange = r.headers.get("Content-Range") or ""
+                    cm = re.match(r"bytes\s+(\d+)-(\d+)/(\d+|\*)", crange, re.IGNORECASE)
+                    if not cm or int(cm.group(1)) != offset:
+                        log.warning(
+                            "unexpected Content-Range %r for %s (offset=%s), restarting from 0",
+                            crange,
+                            dest.name,
+                            offset,
+                        )
+                        tmp.unlink(missing_ok=True)
+                        offset = 0
+                        if restarted:
+                            raise RuntimeError(f"invalid Content-Range: {crange!r}")
+                        restarted = True
+                        continue
+                    log.info("resuming %s at %.1fMB", dest.name, offset / (1024 * 1024))
+                elif offset > 0 and r.status_code == 416:
+                    # The partial is at or past the end of the remote object, so
+                    # the offset no longer means anything. Start over once; a
+                    # second 416 from byte 0 is a genuine error.
+                    log.info("range not satisfiable for %s (partial %.1fMB), restarting from 0",
+                             dest.name, offset / (1024 * 1024))
+                    tmp.unlink(missing_ok=True)
+                    offset = 0
+                    if restarted:
+                        r.raise_for_status()
+                    else:
+                        restarted = True
+                        continue
+                elif offset > 0 and r.status_code == 200:
+                    # Server ignored Range (or the object shrank): the partial
+                    # cannot be trusted, so start over exactly once.
+                    log.info("range not honoured for %s, restarting from 0", dest.name)
+                    tmp.unlink(missing_ok=True)
+                    offset = 0
+                    if restarted:
+                        r.raise_for_status()
+                    else:
+                        restarted = True
+                        continue
+                else:
+                    r.raise_for_status()
+                ctype = (r.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+                if dest.suffix in {"", ".bin"} and ctype and offset == 0:
+                    guess = mimetypes.guess_extension(ctype) or ""
+                    if guess == ".jpe":
+                        guess = ".jpg"
+                    if guess:
+                        self._untrack_partial(tmp)
+                        dest = dest.with_suffix(guess)
+                        tmp = dest.with_suffix(dest.suffix + ".part")
+                        self._track_partial(tmp)
+                # Expected final size, from Content-Range when resuming.
+                expected_total = 0
+                crange = r.headers.get("Content-Range") or ""
+                m = re.match(r"bytes\s+\d+-\d+/(\d+)", crange, re.IGNORECASE)
+                if m:
+                    expected_total = int(m.group(1))
+                elif offset == 0:
+                    raw_len = r.headers.get("Content-Length") or ""
+                    if raw_len.isdigit():
+                        expected_total = int(raw_len)
+                size = offset
+                last_log = time.monotonic()
+                last_report = last_log
+                with tmp.open("ab" if offset else "wb") as f:
                     for chunk in r.iter_content(chunk_size=1024 * 128):
                         self.cancel.check()
                         if not chunk:
                             continue
                         f.write(chunk)
                         size += len(chunk)
+                        now = time.monotonic()
+                        # Silent streaming is why an 85 MB file looked like a
+                        # hang for 5-10 minutes in the GUI log view.
+                        if now - last_log >= 5.0:
+                            log.info(
+                                "http progress %s | %.1fMB%s",
+                                dest.name,
+                                size / (1024 * 1024),
+                                f" / {expected_total / (1024 * 1024):.1f}MB" if expected_total else "",
+                            )
+                            last_log = now
+                        if expected_total and size >= expected_total:
+                            break
+                        if now - last_report >= 30.0:
+                            self._emit_progress(
+                                url=url,
+                                bytes=size,
+                                total=expected_total,
+                                dest=str(dest),
+                            )
+                            last_report = now
                 if size <= 0:
                     raise RuntimeError("empty body")
                 # detect playlist saved as non-mp4
                 if size < 20_000:
-                    head = tmp.read_bytes()[:16]
+                    head = tmp.read_bytes()[:16] if tmp.exists() else b""
                     if head.startswith(b"#EXTM3U"):
                         tmp.unlink(missing_ok=True)
+                        self._untrack_partial(tmp)
                         raise RuntimeError("got m3u8 playlist via http path; use ffmpeg")
+                if expected_total and size != expected_total:
+                    # A body that disagrees with its own advertised length is
+                    # not trustworthy. Retry once from zero; if that also comes
+                    # up short, fail loudly so download() records the reason.
+                    log.warning(
+                        "size mismatch for %s (got %s, expected %s)",
+                        dest.name,
+                        size,
+                        expected_total,
+                    )
+                    tmp.unlink(missing_ok=True)
+                    if restarted:
+                        raise RuntimeError(f"truncated body ({size} of {expected_total} bytes)")
+                    restarted = True
+                    continue
                 tmp.replace(dest)
                 self._untrack_partial(tmp)
-            except InterruptedError:
-                try:
-                    tmp.unlink(missing_ok=True)
-                except Exception:
-                    pass
-                self._untrack_partial(tmp)
-                raise
-            except Exception:
-                try:
-                    tmp.unlink(missing_ok=True)
-                except Exception:
-                    pass
-                self._untrack_partial(tmp)
-                raise
-        return dest
+                return dest
 
     def _download_hls(self, url: str, dest: Path) -> Path:
         if not self.ffmpeg:
             raise RuntimeError(
                 "HLS 回放需要 ffmpeg。请在 config.yaml 设置 ffmpeg_path，"
-                r"例如 C:\驱动\ffmpeg-master-latest-win64-gpl-shared\bin\ffmpeg.exe"
+                r"例如 C:\ffmpeg\bin\ffmpeg.exe"
             )
         dest = dest.with_suffix(".mp4")
         # ffmpeg 靠扩展名判断封装；不能用 .mp4.part
@@ -538,14 +788,12 @@ class MediaStore:
         self._track_partial(tmp)
 
         proxy_cfg = self.cfg.get("proxy") or {}
+        # 默认只直连（省梯子流量）。仅 for_live=true 时先代理，失败回退直连；
+        # for_live=false 则先直连、失败再试代理——否则系统设了代理却「直连」
+        # 反而回不去，而禁止系统代理时又完全没有退路。
         proxy_url = (proxy_cfg.get("url") or "").strip() if proxy_cfg.get("enabled") else ""
-
-        # 默认只直连（省梯子流量）。仅 for_live=true 时走代理，失败可再试直连
-        modes: list[bool] = []
-        if self.live_via_proxy and proxy_url:
-            modes = [True, False]
-        else:
-            modes = [False]
+        prefer_proxy = bool(self.live_via_proxy and proxy_url)
+        modes: list[bool] = [True, False] if prefer_proxy else ([False, True] if proxy_url else [False])
 
         copy_args = ["-c", "copy", "-bsf:a", "aac_adtstoasc", "-movflags", "+faststart"]
         aac_args = ["-c:v", "copy", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart"]
@@ -570,7 +818,16 @@ class MediaStore:
                 "1",
                 "-reconnect_delay_max",
                 "15",
-                "-timeout",
+                # Must be -rw_timeout (AVIO generic), not -timeout. `-timeout`
+                # only resolves for the RTMP listener and for plain sockets;
+                # as soon as -http_proxy is passed ffmpeg parses the option in
+                # the HTTP protocol namespace and dies with
+                # "Option timeout not found." -- which silently turned every
+                # proxied HLS archive into a failure and fell back to the
+                # rate-limited direct route. Verified 2026-11-22 against
+                # ffmpeg N-123625: with -http_proxy, -rw_timeout returns rc=0
+                # while -timeout exits before opening the input.
+                "-rw_timeout",
                 "30000000",
             ]
             env = os.environ.copy()
@@ -613,7 +870,7 @@ class MediaStore:
                 buf = ""
                 while True:
                     if self.cancel.is_cancelled():
-                        self.cancel._kill_proc(proc)
+                        self.cancel.kill_child(proc)
                         raise InterruptedError("用户取消")
                     chunk = proc.stderr.read(256)
                     if not chunk:
@@ -660,13 +917,20 @@ class MediaStore:
             )
             return rc, "\n".join(err_buf[-15:])
 
-        def ok_out() -> bool:
-            return tmp.exists() and tmp.stat().st_size >= 50_000
+        def ok_out(size: int) -> bool:
+            """Accept a small-but-real file, not just >=50 KB.
+
+            The old flat 50 KB cutoff deleted perfectly good captures of very
+            short clips or a brief live snippet. A zero/tiny file is still
+            rejected, and ffprobe remains the real arbiter downstream.
+            """
+            return size >= MIN_MP4_BYTES
 
         for use_proxy in modes:
             for args in (copy_args, aac_args):
                 try:
                     rc, err_text = run_ffmpeg(args, use_proxy=use_proxy)
+                    produced = tmp.stat().st_size if tmp.exists() else 0
                 except InterruptedError:
                     try:
                         if tmp.exists():
@@ -678,7 +942,16 @@ class MediaStore:
                 except Exception as e:
                     last_err = f"ffmpeg exec failed: {e}"
                     continue
-                if rc == 0 and ok_out():
+                if rc == 0 and ok_out(produced):
+                    good, why = self.decodes_cleanly(tmp)
+                    if not good:
+                        last_err = f"ffprobe rejected product: {why}"
+                        log.warning("discarding corrupt capture %s: %s", tmp.name, why)
+                        try:
+                            tmp.unlink(missing_ok=True)
+                        except Exception:
+                            pass
+                        continue
                     tmp.replace(dest)
                     self._untrack_partial(tmp)
                     log.info("ffmpeg saved: %s (%.1fMB)", dest, dest.stat().st_size / (1024 * 1024))

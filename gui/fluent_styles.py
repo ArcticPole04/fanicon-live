@@ -21,9 +21,15 @@ QLabel {
 }
 
 QPushButton {
-    border-radius: 5px;
-    padding: 9px 16px;
+    border-radius: 6px;
+    padding: 8px 15px;
     min-height: 20px;
+}
+QPushButton#PillBtn {
+    border-radius: 14px;
+    padding: 4px 12px;
+    min-height: 18px;
+    font-size: 12px;
 }
 QPushButton:focus {
     border-color: __ACCENT__;
@@ -178,11 +184,28 @@ QTabWidget::pane {
 QTabBar::tab {
     background: transparent;
     border: none;
-    border-bottom: 2px solid transparent;
-    border-top-left-radius: 4px;
-    border-top-right-radius: 4px;
+    border-bottom: 3px solid transparent;
+    border-top-left-radius: 6px;
+    border-top-right-radius: 6px;
     padding: 9px 18px;
     margin-right: 4px;
+}
+QTabBar::tab:selected {
+    font-weight: 600;
+}
+QSplitter::handle:horizontal {
+    width: 6px;
+    margin: 24px 1px;
+    border-radius: 3px;
+    background: transparent;
+}
+QMenu {
+    border-radius: 8px;
+    padding: 4px;
+}
+QMenu::item {
+    padding: 6px 20px 6px 14px;
+    border-radius: 4px;
 }
 
 QProgressBar {
@@ -232,14 +255,16 @@ QScrollArea, QAbstractScrollArea {
     border: none;
     background: transparent;
 }
+QScrollArea > QWidget#qt_scrollarea_viewport {
+    background: transparent;
+}
 QFormLayout {
     background: transparent;
 }
 
 #BrandTitle {
-    font-size: 17px;
+    font-size: 15px;
     font-weight: 700;
-    letter-spacing: 0.2px;
     background: transparent;
 }
 #BrandSub {
@@ -256,7 +281,7 @@ QFormLayout {
     background: transparent;
 }
 #StatValue {
-    font-size: 18px;
+    font-size: 14px;
     font-weight: 600;
     background: transparent;
 }
@@ -269,6 +294,20 @@ QFormLayout {
     font-size: 15px;
     font-weight: 600;
     background: transparent;
+}
+#MetaTitle {
+    font-size: 13px;
+    font-weight: 600;
+    background: transparent;
+}
+#PreviewStage {
+    border-radius: 8px;
+    padding: 6px;
+}
+#ToolSep {
+    max-width: 1px;
+    min-width: 1px;
+    margin: 4px 2px;
 }
 #LogView {
     font-family: "Cascadia Mono", "Consolas", "Microsoft YaHei UI", monospace;
@@ -321,18 +360,42 @@ QLabel {
     color: #b8b8b8;
 }
 #UserBadge {
-    background-color: #292929;
-    border: 1px solid #3d3d3d;
+    background-color: #272a31;
+    border: 1px solid #393e48;
+    border-left: 3px solid #479ef5;
 }
 #UserName {
     color: #ffffff;
 }
 #StatCard, #HeroCard, #SettingsCard {
-    background-color: #292929;
-    border: 1px solid #3d3d3d;
+    background-color: #26282e;
+    border: 1px solid #383c45;
 }
-#StatValue, #PageTitle, #SectionTitle {
+#StatValue, #PageTitle, #SectionTitle, #MetaTitle {
     color: #ffffff;
+}
+#PreviewStage {
+    background-color: #16181e;
+    border: 1px solid #313540;
+    color: #8f96a3;
+}
+#ToolSep {
+    background-color: #3d414b;
+}
+QSplitter::handle:horizontal:hover {
+    background-color: #479ef5;
+}
+QMenu {
+    background-color: #2b2e36;
+    border: 1px solid #434854;
+    color: #f5f5f5;
+}
+QMenu::item:selected {
+    background-color: #324f6b;
+    color: #ffffff;
+}
+QMenu::item:disabled {
+    color: #6e737f;
 }
 #PathValue {
     color: #75b6ff;
@@ -397,6 +460,35 @@ QPushButton#GhostBtn:hover {
 }
 QPushButton#GhostBtn:pressed {
     background-color: #282828;
+}
+QPushButton#GhostBtn:checked {
+    background-color: #1f3b5c;
+    border-color: #479ef5;
+    color: #ffffff;
+}
+QPushButton#GhostBtn:checked:hover {
+    background-color: #27486f;
+    border-color: #62abf5;
+}
+QPushButton#PillBtn {
+    background-color: transparent;
+    border: 1px solid #444852;
+    color: #d6dae2;
+}
+QPushButton#PillBtn:hover {
+    background-color: #313540;
+    border-color: #585e6b;
+    color: #ffffff;
+}
+QPushButton#PillBtn:checked {
+    background-color: #1e3b5c;
+    border-color: #479ef5;
+    color: #ffffff;
+    font-weight: 600;
+}
+QPushButton#PillBtn:checked:hover {
+    background-color: #274a72;
+    border-color: #62abf5;
 }
 QPushButton#SuccessBtn {
     background-color: #173a24;
@@ -464,6 +556,25 @@ QTableWidget {
 }
 QTableWidget::item:hover {
     background-color: #303030;
+}
+QListWidget {
+    background-color: #242424;
+    border: 1px solid #3d3d3d;
+    border-radius: 6px;
+    color: #f5f5f5;
+    outline: none;
+}
+QListWidget::item {
+    border-radius: 6px;
+    padding: 6px;
+    color: #f5f5f5;
+}
+QListWidget::item:hover {
+    background-color: #303030;
+}
+QListWidget::item:selected {
+    background-color: #324f6b;
+    color: #ffffff;
 }
 QHeaderView::section {
     background-color: #2d2d2d;
@@ -577,18 +688,42 @@ QLabel {
     color: #616161;
 }
 #UserBadge {
-    background-color: #f0f0f0;
-    border: 1px solid #dfdfdf;
+    background-color: #fbfcfe;
+    border: 1px solid #dfe4ec;
+    border-left: 3px solid #0f6cbd;
 }
 #UserName {
     color: #111111;
 }
 #StatCard, #HeroCard, #SettingsCard {
-    background-color: #fbfbfb;
-    border: 1px solid #e1e1e1;
+    background-color: #ffffff;
+    border: 1px solid #e1e5ec;
 }
-#StatValue, #PageTitle, #SectionTitle {
+#StatValue, #PageTitle, #SectionTitle, #MetaTitle {
     color: #111111;
+}
+#PreviewStage {
+    background-color: #f2f5fa;
+    border: 1px solid #dce3ee;
+    color: #6e7685;
+}
+#ToolSep {
+    background-color: #d8dee8;
+}
+QSplitter::handle:horizontal:hover {
+    background-color: #0f6cbd;
+}
+QMenu {
+    background-color: #ffffff;
+    border: 1px solid #d5dbe4;
+    color: #1a1a1a;
+}
+QMenu::item:selected {
+    background-color: #e8f3fc;
+    color: #0f6cbd;
+}
+QMenu::item:disabled {
+    color: #a0a6b0;
 }
 #PathValue {
     color: #0f6cbd;
@@ -653,6 +788,35 @@ QPushButton#GhostBtn:hover {
 }
 QPushButton#GhostBtn:pressed {
     background-color: #e5e5e5;
+}
+QPushButton#GhostBtn:checked {
+    background-color: #e8f3fc;
+    border-color: #0f6cbd;
+    color: #0f6cbd;
+}
+QPushButton#GhostBtn:checked:hover {
+    background-color: #d6eaf9;
+    border-color: #115ea3;
+}
+QPushButton#PillBtn {
+    background-color: transparent;
+    border: 1px solid #d1d6df;
+    color: #363c48;
+}
+QPushButton#PillBtn:hover {
+    background-color: #eef2f7;
+    border-color: #bdc4d0;
+    color: #111111;
+}
+QPushButton#PillBtn:checked {
+    background-color: #e8f3fc;
+    border-color: #0f6cbd;
+    color: #0f6cbd;
+    font-weight: 600;
+}
+QPushButton#PillBtn:checked:hover {
+    background-color: #d6eaf9;
+    border-color: #115ea3;
 }
 QPushButton#SuccessBtn {
     background-color: #edf7ed;
@@ -720,6 +884,25 @@ QTableWidget {
 }
 QTableWidget::item:hover {
     background-color: #f5f5f5;
+}
+QListWidget {
+    background-color: #ffffff;
+    border: 1px solid #e1e1e1;
+    border-radius: 6px;
+    color: #1a1a1a;
+    outline: none;
+}
+QListWidget::item {
+    border-radius: 6px;
+    padding: 6px;
+    color: #1a1a1a;
+}
+QListWidget::item:hover {
+    background-color: #f5f5f5;
+}
+QListWidget::item:selected {
+    background-color: #e8f3fc;
+    color: #111111;
 }
 QHeaderView::section {
     background-color: #f5f5f5;
@@ -829,18 +1012,27 @@ LOG_COLORS = {
 
 
 def _qss_file_url(path: str) -> str:
-    """Return a QSS-safe file URL, including for Windows drive letters."""
+    """Return a URL that Qt's QSS parser can actually load.
+
+    On Windows ``Path.as_uri()`` produces ``file:///C:/x.png``. Qt re-parses
+    that into a backslash form it cannot open and only logs
+    ``Could not create pixmap from file:...`` -- the image silently never
+    draws (this is why the checkbox tick was missing). A plain forward-slash
+    path such as ``C:/x.png`` loads fine, including when the directory name
+    has spaces or parentheses. POSIX keeps the canonical ``file://`` form.
+    """
     if not path:
         return ""
-    try:
-        from pathlib import Path
+    from pathlib import Path
 
-        return Path(path).resolve().as_uri()
+    try:
+        p = Path(path).resolve()
     except Exception:
-        normalized = str(path).replace("\\", "/")
-        if len(normalized) >= 2 and normalized[1] == ":":
-            return "file:///" + normalized
-        return normalized
+        return str(path).replace("\\", "/")
+    posix = p.as_posix()
+    if len(posix) >= 2 and posix[1] == ":":
+        return posix
+    return p.as_uri()
 
 
 def stylesheet_for(

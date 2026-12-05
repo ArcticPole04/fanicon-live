@@ -1,3 +1,5 @@
 requests>=2.31.0
+# 配置读写：缺失时会退回手写解析器（现已修正 # 截断），但仍以 PyYAML 为准
+PyYAML>=6.0
 # GUI：Essentials 已含 QtCore/Gui/Widgets，体积小于完整 PySide6
 PySide6-Essentials>=6.6.0

@@ -12,9 +12,31 @@ if str(_ROOT) not in sys.path:
 
 
 def main() -> int:
-    from gui.app import run
+    # Two windows used to be allowed, and both wrote the same sqlite.db /
+    # config.yaml / gui_prefs.json. Acquire before importing gui.app: the lock
+    # needs no QApplication, so a second launch fails fast and silently.
+    from gui.paths import app_root
+    from gui.single_instance import acquire, show_conflict, try_activate_existing
 
-    return run()
+    root = app_root()
+    lock, info = acquire(root)
+    if lock is None:
+        # If the running instance is hidden in the system tray, bring it back
+        # instead of popping a "second instance" error dialog.
+        if try_activate_existing(root):
+            return 0
+        # Returning 0 on purpose: run_gui.bat ends with "if errorlevel 1 pause",
+        # so a non-zero code would leave the user staring at a black console
+        # asking for a keypress just because they double-clicked twice.
+        show_conflict(info)
+        return 0
+
+    try:
+        from gui.app import run
+
+        return run()
+    finally:
+        lock.unlock()
 
 
 if __name__ == "__main__":

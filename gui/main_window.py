@@ -2,135 +2,81 @@ from __future__ import annotations
 
 import datetime as dt
 import logging
-import os
 import shutil
-import subprocess
 import sys
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import Qt, QTimer, Slot
-from PySide6.QtGui import QGuiApplication, QTextCursor
+from PySide6.QtCore import QEvent, Qt, QTimer, Slot
+from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import (
-    QAbstractItemView,
-    QAbstractSpinBox,
     QApplication,
-    QCheckBox,
     QFileDialog,
     QFrame,
     QGridLayout,
     QHBoxLayout,
-    QHeaderView,
     QLabel,
     QLineEdit,
     QMainWindow,
     QMessageBox,
+    QPlainTextEdit,
     QProgressBar,
     QPushButton,
     QScrollArea,
     QSizePolicy,
-    QSpinBox,
     QStatusBar,
-    QTableWidget,
     QTableWidgetItem,
     QTabWidget,
-    QTextEdit,
     QVBoxLayout,
     QWidget,
 )
 
+from fanicon_archive.client import ApiError, is_auth_error
 from fanicon_archive.config import load_config, save_config
 
+from .archive_tab import ArchiveTab
 from .icons import ensure_theme_icons
-from .logging_bridge import LogEmitter, install_qt_logging, make_session_log_path
+from .live_tab import LiveTab
+from .logging_bridge import (
+    DEFAULT_KEEP_SESSIONS,
+    DEFAULT_MAX_MB,
+    LogEmitter,
+    install_qt_logging,
+    make_session_log_path,
+    prune_session_logs,
+)
 from .paths import app_root, ensure_config_file
 from .prefs import load_prefs, save_prefs
+from .recent_tab import RecentSyncTab
+from .scheduler import AutoSyncScheduler
+from .single_instance import WakeServer
 from .styles import LOG_COLORS, stylesheet_for
+from .tabs_about import build_about_tab
+from .tabs_account import build_account_tab
+from .tabs_settings import build_settings_tab
+from .tabs_sync import build_sync_tab
+from .tray import TrayController, make_app_icon
+from .widgets import open_path as _open_path
 from .workers import (
     BaseWorker,
     CommunitiesWorker,
+    ExportArchiveWorker,
     FixLiveWorker,
     LoginWorker,
+    MergeLiveWorker,
+    ProxyTestWorker,
+    RetryFailedWorker,
     StatusWorker,
     SyncWorker,
 )
 
 log = logging.getLogger("fanicon.gui")
+# Keep live ProxyTestWorker QThreads alive until their OS thread exits even if
+# MainWindow is closed during a slow socket connect (prevents Qt abort).
+_ACTIVE_PROBE_WORKERS: set[ProxyTestWorker] = set()
 
-
-def _open_path(path: Path) -> None:
-    path = Path(path)
-    path.mkdir(parents=True, exist_ok=True)
-    if sys.platform.startswith("win"):
-        os.startfile(str(path))  # type: ignore[attr-defined]
-    elif sys.platform == "darwin":
-        subprocess.Popen(["open", str(path)])
-    else:
-        subprocess.Popen(["xdg-open", str(path)])
-
-
-def _card() -> QFrame:
-    f = QFrame()
-    f.setObjectName("SettingsCard")
-    return f
-
-
-def _hint(text: str) -> QLabel:
-    lab = QLabel(text)
-    lab.setObjectName("FieldHint")
-    lab.setWordWrap(True)
-    return lab
-
-
-def _section_title(text: str) -> QLabel:
-    lab = QLabel(text)
-    lab.setObjectName("SectionTitle")
-    return lab
-
-
-def _make_stepper(spin: QSpinBox) -> QWidget:
-    """SpinBox + 明确的 - / + 文字按钮（大号加粗，避免显示成小点）。"""
-    spin.setButtonSymbols(QAbstractSpinBox.NoButtons)
-    spin.setAlignment(Qt.AlignCenter)
-    spin.setMinimumHeight(40)
-    spin.setMinimumWidth(80)
-    spin.setMaximumWidth(100)
-    spin.setStyleSheet("font-size: 16px; font-weight: 600;")
-
-    wrap = QWidget()
-    h = QHBoxLayout(wrap)
-    h.setContentsMargins(0, 0, 0, 0)
-    h.setSpacing(8)
-
-    def _mk_btn(text: str, tip: str) -> QPushButton:
-        b = QPushButton(text)
-        b.setObjectName("GhostBtn")
-        b.setFixedSize(40, 40)
-        b.setToolTip(tip)
-        b.setCursor(Qt.PointingHandCursor)
-        # 强制大号 ASCII，不用特殊 Unicode 减号（部分字体只显示成点）
-        b.setStyleSheet(
-            "QPushButton#GhostBtn {"
-            "  font-family: 'Segoe UI','Microsoft YaHei UI',sans-serif;"
-            "  font-size: 22px;"
-            "  font-weight: 700;"
-            "  padding: 0px;"
-            "  min-width: 40px;"
-            "  min-height: 40px;"
-            "}"
-        )
-        return b
-
-    btn_minus = _mk_btn("-", "减少")
-    btn_minus.clicked.connect(spin.stepDown)
-    btn_plus = _mk_btn("+", "增加")
-    btn_plus.clicked.connect(spin.stepUp)
-
-    h.addWidget(btn_minus)
-    h.addWidget(spin)
-    h.addWidget(btn_plus)
-    h.addStretch(1)
-    return wrap
+# 日志面板行数上限（约等于 8 小时连续同步的量）。超出后 Qt 自动丢弃最旧的行。
+LOG_VIEW_MAX_BLOCKS = 5000
 
 
 class MainWindow(QMainWindow):
@@ -147,36 +93,70 @@ class MainWindow(QMainWindow):
         self.cfg: dict[str, Any] = {}
         self._worker: BaseWorker | None = None
         self._status_worker: BaseWorker | None = None
+        self._proxy_worker: ProxyTestWorker | None = None
+        self._next_after_worker: Any = None
         self._communities: list[dict[str, Any]] = []
         self._busy = False
+        self._force_quit = False
+        self._was_maximized = False
+        self._current_sync_auto = False
+        self._sync_before_media_ok: int | None = None
+        self._last_progress_pct: int = 0
+        # refresh_local_status() bails out while a job is running. The job's ok
+        # handler always runs *while* busy is still True (see _bind_worker), so
+        # without this flag the post-sync refresh would be dropped for good and
+        # "上次同步" would stay at "—" until the user pulled communities again.
+        self._refresh_pending = False
         self.session_log_path: Path | None = None
         self._icon_cache = self.root / ".gui_icons"
 
-        self._apply_theme(self.theme, persist=False)
+        self.setWindowIcon(make_app_icon("idle"))
         self._build_ui()
         self._setup_logging()
+
+        self.tray = TrayController(self)
+        self.scheduler = AutoSyncScheduler(
+            self,
+            is_busy_fn=self._worker_running,
+            is_recording_fn=lambda: bool(hasattr(self, "live_tab") and self.live_tab.has_active_recording()),
+        )
+        self.scheduler.trigger_sync.connect(lambda: self.on_sync(full=False, auto=True))
+        self.scheduler.state_changed.connect(self._on_scheduler_state_changed)
+
+        self._wake_server = WakeServer(self)
+        self._wake_server.activated.connect(self.restore_from_tray)
+        self._wake_server.start(self.root)
+
         self._load_cfg_into_ui()
+        self._load_prefs_into_ui()
         self._refresh_about_paths()
+        self._refresh_tray_state()
         QTimer.singleShot(100, self.refresh_local_status)
 
     # ------------------------------------------------------------------ theme
+    def _sync_theme_buttons(self) -> None:
+        if hasattr(self, "btn_theme_dark"):
+            self.btn_theme_dark.setChecked(self.theme == "dark")
+            self.btn_theme_light.setChecked(self.theme == "light")
+            self.lbl_theme.setText("主题")
+
     def _apply_theme(self, theme: str, *, persist: bool = True) -> None:
         theme = "light" if str(theme).lower() == "light" else "dark"
         self.theme = theme
         icons = ensure_theme_icons(self._icon_cache, theme=theme)
         ss = stylesheet_for(theme, icons)
-        self.setStyleSheet(ss)
         app = QApplication.instance()
         if app is not None:
             app.setStyleSheet(ss)
+        else:
+            self.setStyleSheet(ss)
         if persist:
             self.prefs["theme"] = theme
             save_prefs(self.root, {"theme": theme})
-        # sync toggle buttons if already built
-        if hasattr(self, "btn_theme_dark"):
-            self.btn_theme_dark.setEnabled(theme != "dark")
-            self.btn_theme_light.setEnabled(theme != "light")
-            self.lbl_theme.setText("当前：深色" if theme == "dark" else "当前：浅色")
+        self._sync_theme_buttons()
+        rt = getattr(self, "recent_tab", None)
+        if rt is not None and getattr(rt, "_rows", None):
+            rt._render_items()
 
     # ------------------------------------------------------------------ UI
     def _build_ui(self) -> None:
@@ -208,13 +188,15 @@ class MainWindow(QMainWindow):
 
         theme_row = QHBoxLayout()
         theme_row.setSpacing(6)
-        self.lbl_theme = QLabel("")
+        self.lbl_theme = QLabel("主题")
         self.lbl_theme.setObjectName("PageHint")
         self.btn_theme_dark = QPushButton("深色")
-        self.btn_theme_dark.setObjectName("GhostBtn")
+        self.btn_theme_dark.setObjectName("PillBtn")
+        self.btn_theme_dark.setCheckable(True)
         self.btn_theme_dark.clicked.connect(lambda: self._apply_theme("dark"))
         self.btn_theme_light = QPushButton("浅色")
-        self.btn_theme_light.setObjectName("GhostBtn")
+        self.btn_theme_light.setObjectName("PillBtn")
+        self.btn_theme_light.setCheckable(True)
         self.btn_theme_light.clicked.connect(lambda: self._apply_theme("light"))
         theme_row.addWidget(self.lbl_theme)
         theme_row.addWidget(self.btn_theme_dark)
@@ -226,8 +208,12 @@ class MainWindow(QMainWindow):
         head.addWidget(self.lbl_busy, 0, Qt.AlignRight | Qt.AlignVCenter)
         ml.addLayout(head)
 
-        # init theme button states
-        self._apply_theme(self.theme, persist=False)
+        # init theme button states; apply QSS only if gui.app.run() didn't already
+        app = QApplication.instance()
+        if app is None or not app.styleSheet():
+            self._apply_theme(self.theme, persist=False)
+        else:
+            self._sync_theme_buttons()
 
         prog_row = QVBoxLayout()
         prog_row.setSpacing(4)
@@ -247,45 +233,73 @@ class MainWindow(QMainWindow):
         # 上：工作区 / 下：日志 —— 固定分区，不可拖拽拉伸
         self.tabs = QTabWidget()
         self.tabs.addTab(self._build_sync_tab(), "同步")
+        self.recent_tab = RecentSyncTab(self)
+        self.tabs.addTab(self.recent_tab, "最近同步")
+        self.live_tab = LiveTab(self)
+        self.tabs.addTab(self.live_tab, "直播录制")
+        self.archive_tab = ArchiveTab(self)
+        self.tabs.addTab(self.archive_tab, "归档与导出")
         self.tabs.addTab(self._build_account_tab(), "账号登录")
         self.tabs.addTab(self._build_settings_tab(), "设置")
         self.tabs.addTab(self._build_about_tab(), "关于")
         ml.addWidget(self.tabs, 1)
 
-        log_wrap = QWidget()
-        log_wrap.setObjectName("LogWrap")
-        log_wrap.setFixedHeight(200)
-        ll = QVBoxLayout(log_wrap)
+        self._log_wrap = QWidget()
+        self._log_wrap.setObjectName("LogWrap")
+        self._log_wrap.setFixedHeight(168)
+        self._log_collapsed = False
+        ll = QVBoxLayout(self._log_wrap)
         ll.setContentsMargins(0, 0, 0, 0)
         ll.setSpacing(6)
         log_head = QHBoxLayout()
+        log_head.setSpacing(6)
         log_title = QLabel("运行日志")
         log_title.setObjectName("SectionTitle")
         log_head.addWidget(log_title)
         log_head.addStretch(1)
+        self.btn_toggle_log = QPushButton("折叠")
+        self.btn_toggle_log.setObjectName("PillBtn")
+        self.btn_toggle_log.clicked.connect(self._toggle_log_panel)
+        log_head.addWidget(self.btn_toggle_log)
         btn_clear = QPushButton("清空")
-        btn_clear.setObjectName("GhostBtn")
+        btn_clear.setObjectName("PillBtn")
         btn_clear.clicked.connect(lambda: self.log_view.clear())
         log_head.addWidget(btn_clear)
         ll.addLayout(log_head)
-        self.log_view = QTextEdit()
+        self.log_view = QPlainTextEdit()
         self.log_view.setObjectName("LogView")
         self.log_view.setReadOnly(True)
+        # A long watch session emits a line per download; without a cap the
+        # document (and its re-layout cost) grows forever.
+        self.log_view.setMaximumBlockCount(LOG_VIEW_MAX_BLOCKS)
         ll.addWidget(self.log_view, 1)
-        ml.addWidget(log_wrap, 0)
+        ml.addWidget(self._log_wrap, 0)
 
         outer.addWidget(main, 1)
 
         self.setStatusBar(QStatusBar())
         self._set_status(f"数据目录: {self.root}")
 
+    def _toggle_log_panel(self) -> None:
+        self._log_collapsed = not self._log_collapsed
+        self.log_view.setVisible(not self._log_collapsed)
+        self._log_wrap.setFixedHeight(34 if self._log_collapsed else 168)
+        self.btn_toggle_log.setText("展开" if self._log_collapsed else "折叠")
+
     def _build_sidebar(self) -> QWidget:
+        scroll = QScrollArea()
+        scroll.setObjectName("SidebarScroll")
+        scroll.setFixedWidth(256)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+
         side = QFrame()
         side.setObjectName("Sidebar")
-        side.setFixedWidth(256)
         side_l = QVBoxLayout(side)
-        side_l.setContentsMargins(16, 18, 16, 16)
-        side_l.setSpacing(10)
+        side_l.setContentsMargins(14, 14, 14, 14)
+        side_l.setSpacing(8)
 
         brand = QLabel("Fanicon Archive")
         brand.setObjectName("BrandTitle")
@@ -297,8 +311,8 @@ class MainWindow(QMainWindow):
         badge = QFrame()
         badge.setObjectName("UserBadge")
         bl = QVBoxLayout(badge)
-        bl.setContentsMargins(12, 12, 12, 12)
-        bl.setSpacing(4)
+        bl.setContentsMargins(10, 10, 10, 10)
+        bl.setSpacing(3)
         self.lbl_user = QLabel("未登录")
         self.lbl_user.setObjectName("UserName")
         self.lbl_user_meta = QLabel("请到「账号登录」填写信息")
@@ -337,33 +351,40 @@ class MainWindow(QMainWindow):
         self.btn_stop.clicked.connect(self.on_stop)
         side_l.addWidget(self.btn_stop)
 
-        side_l.addSpacing(6)
+        side_l.addSpacing(4)
         stats_box = QFrame()
         stats_box.setObjectName("StatCard")
+        stats_box.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         sg = QGridLayout(stats_box)
-        sg.setContentsMargins(12, 12, 12, 12)
-        sg.setHorizontalSpacing(14)
-        sg.setVerticalSpacing(10)
+        sg.setContentsMargins(10, 8, 10, 8)
+        sg.setHorizontalSpacing(10)
+        sg.setVerticalSpacing(6)
         self.stat_labels: dict[str, QLabel] = {}
         for i, (key, title) in enumerate(
             [
                 ("fanclubs", "社区"),
                 ("cards", "帖子"),
+                ("messages", "消息"),
                 ("media_ok", "已下"),
-                ("media_fail", "失败"),
-                ("live_mp4", "直播mp4"),
+                ("live_mp4", "直播"),
                 ("media_pending", "待下"),
+                ("media_fail", "失败"),
+                ("media_skip", "跳过"),
             ]
         ):
-            cell = QVBoxLayout()
-            cell.setSpacing(2)
+            cell = QHBoxLayout()
+            cell.setContentsMargins(0, 0, 0, 0)
+            cell.setSpacing(4)
             t = QLabel(title)
             t.setObjectName("StatLabel")
             v = QLabel("—")
             v.setObjectName("StatValue")
+            v.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
             cell.addWidget(t)
+            cell.addStretch(1)
             cell.addWidget(v)
             wrap = QWidget()
+            wrap.setMinimumHeight(20)
             wrap.setLayout(cell)
             sg.addWidget(wrap, i // 2, i % 2)
             self.stat_labels[key] = v
@@ -373,6 +394,12 @@ class MainWindow(QMainWindow):
         self.lbl_last_sync.setObjectName("UserMeta")
         self.lbl_last_sync.setWordWrap(True)
         side_l.addWidget(self.lbl_last_sync)
+
+        self.lbl_next_auto_sync = QLabel("")
+        self.lbl_next_auto_sync.setObjectName("UserMeta")
+        self.lbl_next_auto_sync.setWordWrap(True)
+        self.lbl_next_auto_sync.setVisible(False)
+        side_l.addWidget(self.lbl_next_auto_sync)
 
         side_l.addStretch(1)
 
@@ -394,567 +421,49 @@ class MainWindow(QMainWindow):
         # 设置页单独使用的按钮（避免把侧栏控件 reparent 走）
         self.btn_fix_live = QPushButton("补拉直播 fix-live")
         self.btn_fix_live.clicked.connect(self.on_fix_live)
-        return side
+        scroll.setWidget(side)
+        return scroll
 
     def _build_sync_tab(self) -> QWidget:
-        w = QWidget()
-        w.setObjectName("TabInner")
-        lay = QVBoxLayout(w)
-        lay.setContentsMargins(14, 16, 14, 14)
-        lay.setSpacing(12)
-
-        opts = _card()
-        opts.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        og = QVBoxLayout(opts)
-        og.setContentsMargins(16, 12, 16, 12)
-        og.setSpacing(8)
-        og.addWidget(_section_title("本次同步范围"))
-        og.addWidget(
-            _hint("范围一行五个；时间线类型可细分。同步哪些社区以下方列表勾选为准。")
-        )
-
-        self.chk_timeline = QCheckBox("时间线")
-        self.chk_group = QCheckBox("群聊")
-        self.chk_talk = QCheckBox("Talk")
-        self.chk_profiles = QCheckBox("头像/封面")
-        self.chk_topics = QCheckBox("话题板")
-        row = QHBoxLayout()
-        row.setSpacing(18)
-        for c in (
-            self.chk_timeline,
-            self.chk_group,
-            self.chk_talk,
-            self.chk_profiles,
-            self.chk_topics,
-        ):
-            c.setChecked(True)
-            c.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
-            row.addWidget(c)
-        self.chk_topics.setChecked(False)
-        row.addStretch(1)
-        og.addLayout(row)
-
-        # 时间线细分：保留图片/视频/直播/语音，不要「其他」
-        og.addWidget(_hint("时间线内容类型（需勾选「时间线」）："))
-        self.chk_tl_image = QCheckBox("图片")
-        self.chk_tl_video = QCheckBox("视频")
-        self.chk_tl_live = QCheckBox("直播回放")
-        self.chk_tl_voice = QCheckBox("语音")
-        trow = QHBoxLayout()
-        trow.setSpacing(18)
-        for c in (
-            self.chk_tl_image,
-            self.chk_tl_video,
-            self.chk_tl_live,
-            self.chk_tl_voice,
-        ):
-            c.setChecked(True)
-            c.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
-            trow.addWidget(c)
-        trow.addStretch(1)
-        og.addLayout(trow)
-        self.chk_timeline.toggled.connect(self._on_timeline_master_toggled)
-        lay.addWidget(opts)
-
-        head = QHBoxLayout()
-        head.addWidget(_section_title("社区列表（勾选 = 参与同步）"))
-        head.addStretch(1)
-        self.btn_sel_all = QPushButton("全选")
-        self.btn_sel_all.setObjectName("GhostBtn")
-        self.btn_sel_all.clicked.connect(lambda: self._select_all_fc(True))
-        self.btn_sel_none = QPushButton("全不选")
-        self.btn_sel_none.setObjectName("GhostBtn")
-        self.btn_sel_none.clicked.connect(lambda: self._select_all_fc(False))
-        head.addWidget(self.btn_sel_all)
-        head.addWidget(self.btn_sel_none)
-        lay.addLayout(head)
-
-        self.tbl = QTableWidget(0, 4)
-        self.tbl.setHorizontalHeaderLabels(["同步", "ID", "社区名", "本地上次"])
-        self.tbl.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
-        self.tbl.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
-        self.tbl.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
-        self.tbl.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeToContents)
-        self.tbl.verticalHeader().setVisible(False)
-        self.tbl.setAlternatingRowColors(True)
-        self.tbl.setSelectionBehavior(QAbstractItemView.SelectRows)
-        self.tbl.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        self.tbl.setShowGrid(False)
-        lay.addWidget(self.tbl, 1)
-
-        lay.addWidget(
-            _hint(
-                "提示：列表勾选决定同步哪些社区。首次建议全量；之后用增量。"
-                "登录请到「账号登录」。"
-            )
-        )
-        return w
+        return build_sync_tab(self)
 
     def _build_account_tab(self) -> QWidget:
-        """All login-related actions in-app — no hand-editing config required."""
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.NoFrame)
-        inner = QWidget()
-        inner.setObjectName("SettingsScrollInner")
-        lay = QVBoxLayout(inner)
-        lay.setContentsMargins(14, 16, 14, 20)
-        lay.setSpacing(16)
-
-        # --- password login ---
-        card1 = _card()
-        c1 = QVBoxLayout(card1)
-        c1.setContentsMargins(18, 16, 18, 16)
-        c1.setSpacing(12)
-        c1.addWidget(_section_title("方式 A · 账号密码"))
-        c1.addWidget(_hint("填写 Web 版 Fanicon ID / 邮箱 + 密码。点登录后自动写入 config.yaml 与 session.json。"))
-
-        c1.addWidget(QLabel("Fanicon ID / 邮箱"))
-        self.ed_id = QLineEdit()
-        self.ed_id.setPlaceholderText("your_id_or_email")
-        self.ed_id.setMinimumHeight(36)
-        c1.addWidget(self.ed_id)
-
-        c1.addWidget(QLabel("密码"))
-        pw_row = QHBoxLayout()
-        self.ed_pw = QLineEdit()
-        self.ed_pw.setEchoMode(QLineEdit.Password)
-        self.ed_pw.setPlaceholderText("密码不会显示在界面日志中")
-        self.ed_pw.setMinimumHeight(36)
-        self.btn_show_pw = QPushButton("显示")
-        self.btn_show_pw.setObjectName("GhostBtn")
-        self.btn_show_pw.setCheckable(True)
-        self.btn_show_pw.toggled.connect(self._toggle_password)
-        pw_row.addWidget(self.ed_pw, 1)
-        pw_row.addWidget(self.btn_show_pw)
-        c1.addLayout(pw_row)
-
-        btn_row = QHBoxLayout()
-        self.btn_login_save = QPushButton("保存并登录")
-        self.btn_login_save.setObjectName("PrimaryBtn")
-        self.btn_login_save.clicked.connect(lambda: self.on_login(force=False))
-        self.btn_relogin = QPushButton("强制重新登录")
-        self.btn_relogin.setObjectName("GhostBtn")
-        self.btn_relogin.setToolTip("删除旧 session.json 后重新走密码/Cookie 登录")
-        self.btn_relogin.clicked.connect(lambda: self.on_login(force=True))
-        self.btn_clear_session = QPushButton("清除会话")
-        self.btn_clear_session.setObjectName("DangerBtn")
-        self.btn_clear_session.clicked.connect(self.on_clear_session)
-        btn_row.addWidget(self.btn_login_save)
-        btn_row.addWidget(self.btn_relogin)
-        btn_row.addWidget(self.btn_clear_session)
-        btn_row.addStretch(1)
-        c1.addLayout(btn_row)
-        lay.addWidget(card1)
-
-        # --- cookies ---
-        card2 = _card()
-        c2 = QVBoxLayout(card2)
-        c2.setContentsMargins(18, 16, 18, 16)
-        c2.setSpacing(12)
-        c2.addWidget(_section_title("方式 B · Cookie（推荐）"))
-        c2.addWidget(
-            _hint(
-                "浏览器登录 fanicon.net 后，用扩展导出 Netscape cookies.txt 或 JSON。\n"
-                "可「浏览导入」文件，或把内容粘贴到下方后点「保存 Cookie」。存在时优先用 Cookie。"
-            )
-        )
-
-        c2.addWidget(QLabel("Cookie 文件路径（相对工具目录或绝对路径）"))
-        cookie_row = QHBoxLayout()
-        self.ed_cookies = QLineEdit()
-        self.ed_cookies.setPlaceholderText("./cookies.txt")
-        self.ed_cookies.setMinimumHeight(36)
-        btn_cookie_browse = QPushButton("浏览导入…")
-        btn_cookie_browse.setObjectName("GhostBtn")
-        btn_cookie_browse.clicked.connect(self._browse_cookies)
-        btn_cookie_open = QPushButton("打开所在目录")
-        btn_cookie_open.setObjectName("GhostBtn")
-        btn_cookie_open.clicked.connect(self._open_cookies_dir)
-        cookie_row.addWidget(self.ed_cookies, 1)
-        cookie_row.addWidget(btn_cookie_browse)
-        cookie_row.addWidget(btn_cookie_open)
-        c2.addLayout(cookie_row)
-
-        c2.addWidget(QLabel("粘贴 Cookie 内容（Netscape 文本或 JSON）"))
-        self.ed_cookie_paste = QTextEdit()
-        self.ed_cookie_paste.setPlaceholderText(
-            "# Netscape HTTP Cookie File\n"
-            "或 JSON：[{\"name\":\"...\",\"value\":\"...\",\"domain\":\"fanicon.net\"}, ...]"
-        )
-        self.ed_cookie_paste.setMinimumHeight(140)
-        self.ed_cookie_paste.setAcceptRichText(False)
-        c2.addWidget(self.ed_cookie_paste)
-
-        cookie_btns = QHBoxLayout()
-        self.btn_save_cookie_paste = QPushButton("保存粘贴内容为 Cookie 文件")
-        self.btn_save_cookie_paste.setObjectName("PrimaryBtn")
-        self.btn_save_cookie_paste.clicked.connect(self.on_save_cookie_paste)
-        self.btn_login_cookie = QPushButton("用 Cookie 登录")
-        self.btn_login_cookie.setObjectName("SuccessBtn")
-        self.btn_login_cookie.clicked.connect(self.on_login_with_cookie)
-        self.btn_clear_cookie_paste = QPushButton("清空粘贴框")
-        self.btn_clear_cookie_paste.setObjectName("GhostBtn")
-        self.btn_clear_cookie_paste.clicked.connect(self.ed_cookie_paste.clear)
-        cookie_btns.addWidget(self.btn_save_cookie_paste)
-        cookie_btns.addWidget(self.btn_login_cookie)
-        cookie_btns.addWidget(self.btn_clear_cookie_paste)
-        cookie_btns.addStretch(1)
-        c2.addLayout(cookie_btns)
-        lay.addWidget(card2)
-
-        # --- session status ---
-        card3 = _card()
-        c3 = QVBoxLayout(card3)
-        c3.setContentsMargins(18, 16, 18, 16)
-        c3.setSpacing(10)
-        c3.addWidget(_section_title("本地会话文件"))
-        self.lbl_session_detail = QLabel("")
-        self.lbl_session_detail.setObjectName("PathValue")
-        self.lbl_session_detail.setWordWrap(True)
-        self.lbl_session_detail.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        c3.addWidget(self.lbl_session_detail)
-        c3.addWidget(
-            _hint(
-                "session.json 由登录成功后自动生成。换电脑时不要分享该文件。"
-                "路径始终位于「工具/exe 所在目录」，搬家整夹即可。"
-            )
-        )
-        sess_btns = QHBoxLayout()
-        btn_open_sess = QPushButton("打开会话所在目录")
-        btn_open_sess.setObjectName("GhostBtn")
-        btn_open_sess.clicked.connect(self.on_open_root)
-        btn_refresh_sess = QPushButton("刷新状态")
-        btn_refresh_sess.setObjectName("GhostBtn")
-        btn_refresh_sess.clicked.connect(self._refresh_session_labels)
-        sess_btns.addWidget(btn_open_sess)
-        sess_btns.addWidget(btn_refresh_sess)
-        sess_btns.addStretch(1)
-        c3.addLayout(sess_btns)
-        lay.addWidget(card3)
-
-        lay.addStretch(1)
-        scroll.setWidget(inner)
-        return scroll
+        return build_account_tab(self)
 
     def _build_settings_tab(self) -> QWidget:
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.NoFrame)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-
-        inner = QWidget()
-        inner.setObjectName("SettingsScrollInner")
-        lay = QVBoxLayout(inner)
-        lay.setContentsMargins(14, 16, 14, 20)
-        lay.setSpacing(16)
-
-        # appearance
-        card_t = _card()
-        ct = QVBoxLayout(card_t)
-        ct.setContentsMargins(18, 16, 18, 16)
-        ct.setSpacing(12)
-        ct.addWidget(_section_title("外观"))
-        ct.addWidget(_hint("主题保存在工具目录 gui_prefs.json，与账号配置分开。"))
-        thr = QHBoxLayout()
-        self.btn_set_dark = QPushButton("使用深色主题")
-        self.btn_set_dark.setObjectName("GhostBtn")
-        self.btn_set_dark.clicked.connect(lambda: self._apply_theme("dark"))
-        self.btn_set_light = QPushButton("使用浅色主题")
-        self.btn_set_light.setObjectName("GhostBtn")
-        self.btn_set_light.clicked.connect(lambda: self._apply_theme("light"))
-        thr.addWidget(self.btn_set_dark)
-        thr.addWidget(self.btn_set_light)
-        thr.addStretch(1)
-        ct.addLayout(thr)
-        lay.addWidget(card_t)
-
-        # proxy
-        card_p = _card()
-        cp = QVBoxLayout(card_p)
-        cp.setContentsMargins(18, 16, 18, 16)
-        cp.setSpacing(12)
-        cp.addWidget(_section_title("代理分流"))
-        cp.addWidget(
-            _hint(
-                "大流量（图片 / 直播）建议直连，只让 API 走梯子，避免把代理流量打光。"
-                "国内若接口不通，打开「启用代理」并勾选 API。"
-            )
-        )
-        self.chk_proxy = QCheckBox("启用代理")
-        cp.addWidget(self.chk_proxy)
-        cp.addWidget(QLabel("代理 URL"))
-        self.ed_proxy = QLineEdit()
-        self.ed_proxy.setPlaceholderText("http://127.0.0.1:7890")
-        self.ed_proxy.setMinimumHeight(36)
-        cp.addWidget(self.ed_proxy)
-        prow = QHBoxLayout()
-        prow.setSpacing(18)
-        self.chk_px_api = QCheckBox("API 走代理")
-        self.chk_px_media = QCheckBox("图片媒体走代理")
-        self.chk_px_live = QCheckBox("直播回放走代理")
-        prow.addWidget(self.chk_px_api)
-        prow.addWidget(self.chk_px_media)
-        prow.addWidget(self.chk_px_live)
-        prow.addStretch(1)
-        cp.addLayout(prow)
-        lay.addWidget(card_p)
-
-        # paths
-        card_path = _card()
-        cpath = QVBoxLayout(card_path)
-        cpath.setContentsMargins(18, 16, 18, 16)
-        cpath.setSpacing(12)
-        cpath.addWidget(_section_title("路径"))
-        cpath.addWidget(
-            _hint(
-                "默认都相对「工具/exe 所在目录」。把整个文件夹拷到别的盘，路径会自动跟着变，"
-                "无需改盘符。也可点浏览选绝对路径。"
-            )
-        )
-
-        cpath.addWidget(QLabel("媒体目录 media_dir"))
-        media_row = QHBoxLayout()
-        self.ed_media = QLineEdit()
-        self.ed_media.setPlaceholderText("./media")
-        self.ed_media.setMinimumHeight(36)
-        btn_media = QPushButton("浏览…")
-        btn_media.setObjectName("GhostBtn")
-        btn_media.clicked.connect(self._browse_media_dir)
-        btn_media_open = QPushButton("打开")
-        btn_media_open.setObjectName("GhostBtn")
-        btn_media_open.clicked.connect(self.on_open_media)
-        media_row.addWidget(self.ed_media, 1)
-        media_row.addWidget(btn_media)
-        media_row.addWidget(btn_media_open)
-        cpath.addLayout(media_row)
-
-        cpath.addWidget(QLabel("数据库 db_path"))
-        db_row = QHBoxLayout()
-        self.ed_db = QLineEdit()
-        self.ed_db.setPlaceholderText("./sqlite.db")
-        self.ed_db.setMinimumHeight(36)
-        btn_db = QPushButton("浏览…")
-        btn_db.setObjectName("GhostBtn")
-        btn_db.clicked.connect(self._browse_db)
-        db_row.addWidget(self.ed_db, 1)
-        db_row.addWidget(btn_db)
-        cpath.addLayout(db_row)
-
-        cpath.addWidget(QLabel("ffmpeg 可执行文件（直播回放需要）"))
-        ff_row = QHBoxLayout()
-        self.ed_ffmpeg = QLineEdit()
-        self.ed_ffmpeg.setPlaceholderText("留空则自动在 PATH 查找")
-        self.ed_ffmpeg.setMinimumHeight(36)
-        btn_ff = QPushButton("浏览…")
-        btn_ff.setObjectName("GhostBtn")
-        btn_ff.clicked.connect(self._browse_ffmpeg)
-        btn_ff_which = QPushButton("检测 PATH")
-        btn_ff_which.setObjectName("GhostBtn")
-        btn_ff_which.clicked.connect(self._detect_ffmpeg)
-        ff_row.addWidget(self.ed_ffmpeg, 1)
-        ff_row.addWidget(btn_ff)
-        ff_row.addWidget(btn_ff_which)
-        cpath.addLayout(ff_row)
-
-        self.lbl_root_path = QLabel("")
-        self.lbl_root_path.setObjectName("PathValue")
-        self.lbl_root_path.setWordWrap(True)
-        self.lbl_root_path.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        cpath.addWidget(self.lbl_root_path)
-        lay.addWidget(card_path)
-
-        # download
-        card_d = _card()
-        cd = QVBoxLayout(card_d)
-        cd.setContentsMargins(18, 16, 18, 16)
-        cd.setSpacing(12)
-        cd.addWidget(_section_title("下载并发"))
-        cd.addWidget(_hint("图片并发可高一些；直播 ffmpeg 建议 1～3，太高容易抢带宽。"))
-        grid = QGridLayout()
-        grid.setHorizontalSpacing(20)
-        grid.setVerticalSpacing(10)
-        grid.addWidget(QLabel("图片 workers"), 0, 0)
-        self.sp_workers = QSpinBox()
-        self.sp_workers.setRange(1, 64)
-        grid.addWidget(_make_stepper(self.sp_workers), 0, 1)
-        grid.addWidget(QLabel("直播 live_workers"), 1, 0)
-        self.sp_live_workers = QSpinBox()
-        self.sp_live_workers.setRange(1, 8)
-        grid.addWidget(_make_stepper(self.sp_live_workers), 1, 1)
-        grid.setColumnStretch(2, 1)
-        cd.addLayout(grid)
-        lay.addWidget(card_d)
-
-        # default sync
-        card_s = _card()
-        cs = QVBoxLayout(card_s)
-        cs.setContentsMargins(18, 16, 18, 16)
-        cs.setSpacing(12)
-        cs.addWidget(_section_title("默认同步范围"))
-        cs.addWidget(_hint("保存后作为新开任务的默认勾选（同步页仍可临时改）。"))
-        srow = QHBoxLayout()
-        srow.setSpacing(16)
-        self.chk_def_timeline = QCheckBox("时间线")
-        self.chk_def_group = QCheckBox("群聊")
-        self.chk_def_talk = QCheckBox("Talk")
-        self.chk_def_profiles = QCheckBox("资料图")
-        self.chk_def_topics = QCheckBox("话题板")
-        for c in (
-            self.chk_def_timeline,
-            self.chk_def_group,
-            self.chk_def_talk,
-            self.chk_def_profiles,
-            self.chk_def_topics,
-        ):
-            srow.addWidget(c)
-        srow.addStretch(1)
-        cs.addLayout(srow)
-        cs.addWidget(_hint("时间线默认类型："))
-        srow2 = QHBoxLayout()
-        srow2.setSpacing(16)
-        self.chk_def_tl_image = QCheckBox("图片")
-        self.chk_def_tl_video = QCheckBox("视频")
-        self.chk_def_tl_live = QCheckBox("直播回放")
-        self.chk_def_tl_voice = QCheckBox("语音")
-        self.chk_def_tl_other = QCheckBox("其他")
-        for c in (
-            self.chk_def_tl_image,
-            self.chk_def_tl_video,
-            self.chk_def_tl_live,
-            self.chk_def_tl_voice,
-            self.chk_def_tl_other,
-        ):
-            c.setChecked(True)
-            srow2.addWidget(c)
-        srow2.addStretch(1)
-        cs.addLayout(srow2)
-        lay.addWidget(card_s)
-
-        # tools / folders
-        card_tools = _card()
-        cto = QVBoxLayout(card_tools)
-        cto.setContentsMargins(18, 16, 18, 16)
-        cto.setSpacing(12)
-        cto.addWidget(_section_title("目录与工具"))
-        cto.addWidget(
-            _hint(
-                "同步时已自动把直播 HLS 收成 mp4。仅当个别失败/漏下时，才需要「补拉直播」。"
-            )
-        )
-        tbtns = QHBoxLayout()
-        # 设置页用独立按钮，不挪动侧栏上的同名按钮
-        for text, slot in (
-            ("打开媒体目录", self.on_open_media),
-            ("打开工具目录", self.on_open_root),
-            ("打开配置位置", self.on_open_cfg_dir),
-            ("打开日志目录", self.on_open_logs),
-        ):
-            b = QPushButton(text)
-            b.setObjectName("GhostBtn")
-            b.clicked.connect(slot)
-            tbtns.addWidget(b)
-        tbtns.addStretch(1)
-        cto.addLayout(tbtns)
-        self.btn_fix_live.setObjectName("GhostBtn")
-        cto.addWidget(self.btn_fix_live)
-        lay.addWidget(card_tools)
-
-        # actions
-        act = QHBoxLayout()
-        act.addStretch(1)
-        self.btn_reload_cfg = QPushButton("从文件重新加载")
-        self.btn_reload_cfg.setObjectName("GhostBtn")
-        self.btn_reload_cfg.clicked.connect(self._load_cfg_into_ui)
-        self.btn_save_cfg = QPushButton("保存全部设置")
-        self.btn_save_cfg.setObjectName("PrimaryBtn")
-        self.btn_save_cfg.clicked.connect(self.on_save_settings)
-        act.addWidget(self.btn_reload_cfg)
-        act.addWidget(self.btn_save_cfg)
-        lay.addLayout(act)
-
-        lay.addStretch(1)
-        scroll.setWidget(inner)
-        return scroll
+        return build_settings_tab(self)
 
     def _build_about_tab(self) -> QWidget:
-        w = QWidget()
-        w.setObjectName("TabInner")
-        lay = QVBoxLayout(w)
-        lay.setContentsMargins(16, 18, 16, 16)
-        lay.setSpacing(14)
-
-        card = _card()
-        cl = QVBoxLayout(card)
-        cl.setContentsMargins(20, 18, 20, 18)
-        cl.setSpacing(12)
-        t = QLabel("Fanicon Archive Desktop")
-        t.setObjectName("PageTitle")
-        cl.addWidget(t)
-
-        body = QLabel(
-            "把你已加入的 Fanicon 社区中的图片 / 视频 / 群聊图 / 直播回放归档到本地。\n\n"
-            "· 非官方工具，仅供个人备份\n"
-            "· 不绕过付费墙，不走内嵌浏览器\n"
-            "· 核心逻辑与 CLI 共用 fanicon_archive 包\n"
-            "· 直播回放在同步时会直接收成 mp4（需 ffmpeg）\n"
-            "· 每次启动在 logs/ 下生成 session_时间戳.log\n"
-            "· 请勿分享 config.yaml / session.json / cookies / media / sqlite.db"
-        )
-        body.setObjectName("PageHint")
-        body.setWordWrap(True)
-        body.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        cl.addWidget(body)
-        lay.addWidget(card)
-
-        card2 = _card()
-        c2 = QVBoxLayout(card2)
-        c2.setContentsMargins(20, 18, 20, 18)
-        c2.setSpacing(10)
-        c2.addWidget(_section_title("数据路径"))
-
-        self.lbl_about_root = QLabel("")
-        self.lbl_about_root.setObjectName("PathValue")
-        self.lbl_about_root.setWordWrap(True)
-        self.lbl_about_root.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        c2.addWidget(self.lbl_about_root)
-
-        self.lbl_about_cfg = QLabel("")
-        self.lbl_about_cfg.setObjectName("PathValue")
-        self.lbl_about_cfg.setWordWrap(True)
-        self.lbl_about_cfg.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        c2.addWidget(self.lbl_about_cfg)
-
-        row = QHBoxLayout()
-        b1 = QPushButton("复制数据目录路径")
-        b1.setObjectName("GhostBtn")
-        b1.clicked.connect(lambda: self._copy_text(str(self.root)))
-        b2 = QPushButton("打开数据目录")
-        b2.setObjectName("GhostBtn")
-        b2.clicked.connect(self.on_open_root)
-        b3 = QPushButton("刷新显示")
-        b3.setObjectName("GhostBtn")
-        b3.clicked.connect(self._refresh_about_paths)
-        row.addWidget(b1)
-        row.addWidget(b2)
-        row.addWidget(b3)
-        row.addStretch(1)
-        c2.addLayout(row)
-
-        lay.addWidget(card2)
-        lay.addStretch(1)
-        return w
+        return build_about_tab(self)
 
     # ------------------------------------------------------------------ logging / cfg
     def _setup_logging(self) -> None:
         self._log_emitter = LogEmitter()
         self.session_log_path = make_session_log_path(self.root)
+
+        # `self.cfg` is still empty here (_load_cfg_into_ui runs a few lines
+        # later), so read the file directly for the retention policy.
+        try:
+            log_cfg = dict((load_config(self.cfg_path, root=self.root) or {}).get("logging") or {})
+        except Exception:  # noqa: BLE001 - a broken config must not block logging
+            log_cfg = {}
+        keep = int(log_cfg.get("keep_sessions") or DEFAULT_KEEP_SESSIONS)
+        raw_max_mb = log_cfg.get("max_mb")
+        max_mb = DEFAULT_MAX_MB if (raw_max_mb is None or raw_max_mb == "") else max(0, int(raw_max_mb))
+
+        # Prune before creating the new file, so "how many sessions exist" is not
+        # off by the one being written right now.
+        removed = prune_session_logs(self.root, keep=keep)
+
         install_qt_logging(
             self._log_emitter,
             level=logging.INFO,
             log_file=self.session_log_path,
+            max_mb=max_mb,
         )
         self._log_emitter.message.connect(self._append_log)
+        if removed:
+            log.info("pruned %s stale session log(s)", len(removed))
         log.info("session log file: %s", self.session_log_path)
         self._set_status(f"日志: {self.session_log_path.name}")
 
@@ -963,9 +472,11 @@ class MainWindow(QMainWindow):
         colors = LOG_COLORS.get(self.theme) or LOG_COLORS["dark"]
         color = colors.get(level, colors["default"])
         safe = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-        self.log_view.moveCursor(QTextCursor.End)
-        self.log_view.insertHtml(f'<span style="color:{color}">{safe}</span><br>')
-        self.log_view.moveCursor(QTextCursor.End)
+        sb = self.log_view.verticalScrollBar()
+        at_bottom = sb.value() >= sb.maximum() - 2
+        self.log_view.appendHtml(f'<span style="color:{color}">{safe}</span>')
+        if at_bottom:
+            sb.setValue(sb.maximum())
 
     def _rel_display(self, path: Path | str | None, default: str = "") -> str:
         if not path:
@@ -1000,7 +511,7 @@ class MainWindow(QMainWindow):
         self.ed_ffmpeg.setText(str(self.cfg.get("ffmpeg_path") or ""))
 
         dl = self.cfg.get("download") or {}
-        self.sp_workers.setValue(int(dl.get("workers") or 8))
+        self.sp_workers.setValue(int(dl.get("workers") or 4))
         self.sp_live_workers.setValue(int(dl.get("live_workers") or 2))
 
         syn = self.cfg.get("sync") or {}
@@ -1015,6 +526,32 @@ class MainWindow(QMainWindow):
         self.chk_def_tl_live.setChecked(bool(syn.get("timeline_live", True)))
         self.chk_def_tl_voice.setChecked(bool(syn.get("timeline_voice", True)))
         self.chk_def_tl_other.setChecked(bool(syn.get("timeline_other", True)))
+
+        live = self.cfg.get("live") or {}
+        self.sp_live_poll.setValue(int(live.get("poll_seconds") or 30))
+        self.sp_live_pages.setValue(int(live.get("page_limit") or 1))
+        self.sp_live_seg.setValue(int(live.get("segment_seconds") or 10))
+        self.chk_live_auto.setChecked(bool(live.get("auto_record", True)))
+        ntf = self.cfg.get("notify") or {}
+        self.chk_live_toast.setChecked(bool(ntf.get("toast", True)))
+        self.ed_webhook.setText(str(ntf.get("webhook_url") or ""))
+        chat = str(ntf.get("webhook_chat_id") or "")
+        self.chk_webhook_telegram.setChecked(bool(chat))
+        self.ed_webhook_chat.setText(chat)
+        self.ed_webhook_chat.setEnabled(bool(chat))
+
+        logc = self.cfg.get("logging") or {}
+        self.sp_log_keep.setValue(int(logc.get("keep_sessions") or DEFAULT_KEEP_SESSIONS))
+        raw_mb = logc.get("max_mb")
+        self.sp_log_mb.setValue(DEFAULT_MAX_MB if (raw_mb is None or raw_mb == "") else max(0, int(raw_mb)))
+
+        asyn = self.cfg.get("auto_sync") or {}
+        if hasattr(self, "chk_auto_sync"):
+            self.chk_auto_sync.setChecked(bool(asyn.get("enabled", False)))
+            self.sp_auto_sync_min.setValue(max(15, min(1440, int(asyn.get("interval_minutes") or 120))))
+            self.chk_auto_sync_pause_rec.setChecked(bool(asyn.get("pause_when_recording", True)))
+            self.chk_auto_sync_notify.setChecked(bool(asyn.get("notify_on_new", True)))
+        self._apply_auto_sync_cfg()
 
         self.chk_timeline.setChecked(self.chk_def_timeline.isChecked())
         self.chk_group.setChecked(self.chk_def_group.isChecked())
@@ -1062,6 +599,23 @@ class MainWindow(QMainWindow):
         cfg["ffmpeg_path"] = self.ed_ffmpeg.text().strip()
         cfg["download"]["workers"] = int(self.sp_workers.value())
         cfg["download"]["live_workers"] = int(self.sp_live_workers.value())
+        cfg["live"] = {
+            "poll_seconds": int(self.sp_live_poll.value()),
+            "page_limit": int(self.sp_live_pages.value()),
+            "auto_record": self.chk_live_auto.isChecked(),
+            "segment_seconds": int(self.sp_live_seg.value()),
+            # 页面上不暴露；保留文件名里的既有值
+            "max_bytes": int((cfg.get("live") or {}).get("max_bytes") or 0),
+            "max_record_seconds": int((cfg.get("live") or {}).get("max_record_seconds") or 0),
+        }
+        tg = self.chk_webhook_telegram.isChecked()
+        url = self.ed_webhook.text().strip()
+        cfg["notify"] = {
+            "toast": self.chk_live_toast.isChecked(),
+            "webhook_url": url,
+            "webhook_token": str((cfg.get("notify") or {}).get("webhook_token") or ""),
+            "webhook_chat_id": self.ed_webhook_chat.text().strip() if tg else "",
+        }
         cfg["sync"] = {
             "timeline": self.chk_def_timeline.isChecked(),
             "timeline_image": self.chk_def_tl_image.isChecked(),
@@ -1074,6 +628,27 @@ class MainWindow(QMainWindow):
             "profiles": self.chk_def_profiles.isChecked(),
             "topics": self.chk_def_topics.isChecked(),
         }
+        # 日志保留策略在设置页可改；页面未暴露 keep_sessions/max_mb 时沿用文件里的值。
+        prev_log = cfg.get("logging") or {}
+        prev_mb = prev_log.get("max_mb")
+        cfg["logging"] = {
+            "keep_sessions": int(getattr(self, "sp_log_keep", None).value())
+            if getattr(self, "sp_log_keep", None) is not None
+            else int(prev_log.get("keep_sessions") or DEFAULT_KEEP_SESSIONS),
+            "max_mb": int(getattr(self, "sp_log_mb", None).value())
+            if getattr(self, "sp_log_mb", None) is not None
+            else (DEFAULT_MAX_MB if (prev_mb is None or prev_mb == "") else max(0, int(prev_mb))),
+        }
+        prev_as = cfg.get("auto_sync") or {}
+        if hasattr(self, "chk_auto_sync"):
+            cfg["auto_sync"] = {
+                "enabled": self.chk_auto_sync.isChecked(),
+                "interval_minutes": max(15, min(1440, int(self.sp_auto_sync_min.value()))),
+                "pause_when_recording": self.chk_auto_sync_pause_rec.isChecked(),
+                "notify_on_new": self.chk_auto_sync_notify.isChecked(),
+            }
+        else:
+            cfg["auto_sync"] = dict(prev_as)
         cfg["_root"] = self.root
         cfg["_config_path"] = self.cfg_path
         # keep session next to root by default
@@ -1107,6 +682,9 @@ class MainWindow(QMainWindow):
             self.chk_tl_voice,
         ):
             c.setEnabled(bool(checked))
+
+    def _on_webhook_mode_toggled(self, checked: bool) -> None:
+        self.ed_webhook_chat.setEnabled(bool(checked))
 
     def _persist_cfg(self) -> dict[str, Any]:
         cfg = self._ui_to_cfg()
@@ -1168,13 +746,33 @@ class MainWindow(QMainWindow):
             by_id[lid]["synced_at"] = info.get("synced_at")
 
         self._communities = sorted(by_id.values(), key=lambda x: (x.get("name") or "").lower())
+        # Remember what the user had ticked before the table is rebuilt; the
+        # refresh used to reset every row to Checked, silently discarding the
+        # selection that limits which communities get synced.
+        prev: dict[int, bool] = {}
+        for r in range(self.tbl.rowCount()):
+            it = self.tbl.item(r, 0)
+            id_it = self.tbl.item(r, 1)
+            if it is not None and id_it is not None:
+                try:
+                    prev[int(id_it.text())] = it.checkState() == Qt.Checked
+                except ValueError:
+                    pass
+        saved = {int(x) for x in (self.cfg.get("fanclub_ids") or [])}
         self.tbl.setRowCount(0)
         for r in self._communities:
             row = self.tbl.rowCount()
             self.tbl.insertRow(row)
             chk = QTableWidgetItem()
             chk.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled)
-            chk.setCheckState(Qt.Checked)
+            rid = int(r["id"])
+            if rid in prev:
+                state = Qt.Checked if prev[rid] else Qt.Unchecked
+            elif saved:
+                state = Qt.Checked if rid in saved else Qt.Unchecked
+            else:
+                state = Qt.Checked
+            chk.setCheckState(state)
             self.tbl.setItem(row, 0, chk)
             self.tbl.setItem(row, 1, QTableWidgetItem(str(r["id"])))
             self.tbl.setItem(row, 2, QTableWidgetItem(str(r.get("name") or "")))
@@ -1206,10 +804,24 @@ class MainWindow(QMainWindow):
                 it.setCheckState(state)
 
     # ------------------------------------------------------------------ busy
+    def _focus_tab(self, title: str) -> bool:
+        """Switch to a tab by label, so inserting a tab cannot misroute the user.
+
+        The "no credentials" prompt used a hardcoded index 1, which pointed at
+        「直播录制」 while telling the user to go fill in an account.
+        """
+        for i in range(self.tabs.count()):
+            if self.tabs.tabText(i) == title:
+                self.tabs.setCurrentIndex(i)
+                return True
+        self.tabs.setCurrentIndex(0)
+        return False
+
     def _set_status(self, text: str) -> None:
         self.statusBar().showMessage(text)
 
     def _set_busy(self, busy: bool, label: str = "") -> None:
+        was_busy = self._busy
         self._busy = busy
         self.progress.setVisible(busy)
         self.lbl_progress.setVisible(busy)
@@ -1237,6 +849,19 @@ class MainWindow(QMainWindow):
         ):
             b.setEnabled(not busy)
         self.btn_stop.setEnabled(busy)
+        if hasattr(self, "recent_tab"):
+            self.recent_tab.set_busy(busy)
+        if hasattr(self, "live_tab"):
+            self.live_tab._sync_merge_btn()
+        if hasattr(self, "archive_tab"):
+            self.archive_tab.set_busy(busy)
+        # Leaving the busy state is the only moment a deferred refresh may run:
+        # during the job every call was swallowed by the guard above.
+        if was_busy and not busy and self._refresh_pending:
+            self._refresh_pending = False
+            QTimer.singleShot(0, self.refresh_local_status)
+        self._refresh_tray_state()
+        self._on_scheduler_state_changed()
 
     def _worker_running(self) -> bool:
         w = self._worker
@@ -1258,6 +883,7 @@ class MainWindow(QMainWindow):
             worker.deleteLater()
             return
         self._worker = worker
+        self._next_after_worker = None
         self._set_busy(True, busy_label)
         worker.status.connect(lambda s: self._set_status(s))
         worker.progress.connect(self._on_worker_progress)
@@ -1268,6 +894,10 @@ class MainWindow(QMainWindow):
             self._set_busy(False)
             self._clear_worker(worker)
             worker.deleteLater()
+            nxt = self._next_after_worker
+            if nxt is not None:
+                self._next_after_worker = None
+                QTimer.singleShot(0, nxt)
 
         worker.finished.connect(_done)
         worker.start()
@@ -1292,12 +922,30 @@ class MainWindow(QMainWindow):
         if message:
             self.lbl_progress.setText(message + detail if detail and detail.strip() not in message else message)
             self.lbl_busy.setText(message)
+        self._last_progress_pct = pct
+        if self._busy:
+            self._refresh_tray_state()
 
     @Slot(str)
     def _on_worker_fail(self, msg: str) -> None:
+        was_auto = self._current_sync_auto
+        self._current_sync_auto = False
+        self._sync_before_media_ok = None
         self._set_status(f"失败: {msg}")
         log.error("%s", msg)
         self._refresh_session_labels()
+        if was_auto:
+            low = msg.lower()
+            if is_auth_error(ApiError(msg)) or "401" in low or "unauthorized" in low:
+                if hasattr(self, "scheduler") and self.scheduler.pause_for_auth():
+                    if hasattr(self, "tray"):
+                        self.tray.notify(
+                            "定时同步已暂停",
+                            "登录会话已过期，请打开主窗口重新登录。",
+                            warning=True,
+                        )
+            self._refresh_tray_state()
+            return
         QMessageBox.warning(self, "任务失败", msg)
 
     def _update_stats(self, stats: dict[str, Any]) -> None:
@@ -1312,7 +960,10 @@ class MainWindow(QMainWindow):
             t = dt.datetime.fromtimestamp(int(ts)).strftime("%Y-%m-%d %H:%M:%S")
         except Exception:
             t = str(ts)
-        m = f" · {mode}" if mode else ""
+        # Syncer stores the raw mode token ("full"/"incremental"); showing it
+        # as-is put an English word inside an otherwise Chinese line.
+        label = {"full": "全量", "incremental": "增量"}.get(str(mode or "").lower(), str(mode or ""))
+        m = f" · {label}" if label else ""
         return f"上次同步: {t}{m}"
 
     # ------------------------------------------------------------------ actions
@@ -1325,6 +976,7 @@ class MainWindow(QMainWindow):
     def on_save_settings(self) -> None:
         try:
             self._persist_cfg()
+            self._save_tray_prefs()
             self._load_cfg_into_ui()
             self._set_status(f"设置已保存: {self.cfg_path}")
             log.info("settings saved: %s", self.cfg_path)
@@ -1351,7 +1003,7 @@ class MainWindow(QMainWindow):
                 "请填写账号密码，或导入/粘贴 Cookie 后再登录。\n"
                 "（也可先保留已有 session.json 点「登录 / 刷新会话」。）",
             )
-            self.tabs.setCurrentIndex(1)
+            self._focus_tab("账号登录")
             return
         w = LoginWorker(cfg, force=force)
         self._bind_worker(
@@ -1434,7 +1086,13 @@ class MainWindow(QMainWindow):
         self.lbl_user_meta.setText(f"id={uid}" + (f" · {email}" if email else ""))
         self._refresh_session_labels()
         self._set_status(f"登录成功: {name}")
-        self.on_refresh_communities()
+        if hasattr(self, "scheduler"):
+            self.scheduler.note_auth_recovered()
+        self._refresh_tray_state()
+        # LoginWorker.ok fires before LoginWorker.finished; wait until the
+        # worker has fully exited before starting CommunitiesWorker so
+        # _bind_worker never hits a spurious "busy" race.
+        self._next_after_worker = self.on_refresh_communities
 
     @Slot()
     def on_refresh_communities(self) -> None:
@@ -1465,6 +1123,9 @@ class MainWindow(QMainWindow):
     @Slot()
     def refresh_local_status(self) -> None:
         if self._busy:
+            # A job is running, but its own ok handler asked for a refresh (a
+            # sync just wrote last_sync_at). Remember it and run it on finish.
+            self._refresh_pending = True
             return
         sw = self._status_worker
         if sw is not None:
@@ -1526,9 +1187,49 @@ class MainWindow(QMainWindow):
                         text = str(ts)
                     self.tbl.setItem(row, 3, QTableWidgetItem(text))
         self._refresh_session_labels()
+        if hasattr(self, "archive_tab"):
+            self.archive_tab.refresh_fanclubs()
 
     @Slot()
-    def on_sync(self, full: bool = False) -> None:
+    def on_sync(self, full: bool = False, *, auto: bool = False) -> None:
+        if auto:
+            if self._worker_running():
+                return
+            try:
+                cfg = load_config(self.cfg_path, root=self.root)
+            except Exception as e:  # noqa: BLE001
+                log.warning("auto sync skipped (invalid config): %s", e)
+                return
+            fids = (
+                self._selected_fanclub_ids()
+                if self.tbl.rowCount() > 0
+                else [int(x) for x in (cfg.get("fanclub_ids") or [])]
+            )
+            if not fids:
+                log.warning("auto sync skipped: no fanclub selected")
+                return
+            cookies = cfg.get("cookies_path")
+            has_cookie = bool(cookies and Path(cookies).exists())
+            has_pw = bool(cfg.get("fanicon_id") and cfg.get("password"))
+            has_session = Path(cfg["session_path"]).exists()
+            if not (has_cookie or has_pw or has_session):
+                log.warning("auto sync skipped: missing login credentials/session")
+                return
+            cfg["fanclub_ids"] = fids
+            try:
+                raw_ok = self.stat_labels["media_ok"].text().strip()
+                self._sync_before_media_ok = int(raw_ok) if raw_ok.isdigit() else None
+            except Exception:  # noqa: BLE001
+                self._sync_before_media_ok = None
+            self._current_sync_auto = True
+            self._last_progress_pct = 0
+            w = SyncWorker(cfg, full=False, fanclub_ids=fids)
+            self._bind_worker(w, on_ok=self._on_sync_ok, busy_label="定时增量同步中…")
+            return
+
+        self._current_sync_auto = False
+        self._sync_before_media_ok = None
+        self._last_progress_pct = 0
         try:
             cfg = self._persist_cfg()
             cfg["sync"] = self._cfg_for_job()["sync"]
@@ -1549,6 +1250,13 @@ class MainWindow(QMainWindow):
             )
             return
         cfg["fanclub_ids"] = fids
+        try:
+            persisted = dict(self.cfg)
+            persisted["fanclub_ids"] = fids
+            save_config(persisted, self.cfg_path)
+            self.cfg["fanclub_ids"] = fids
+        except Exception as e:  # noqa: BLE001
+            log.debug("persist fanclub_ids failed: %s", e)
 
         mode = "全量" if full else "增量"
         if full:
@@ -1567,19 +1275,226 @@ class MainWindow(QMainWindow):
 
     @Slot(object)
     def _on_sync_ok(self, stats: object) -> None:
+        was_auto = self._current_sync_auto
+        before_ok = self._sync_before_media_ok
+        self._current_sync_auto = False
+        self._sync_before_media_ok = None
         if isinstance(stats, dict) and stats.get("cancelled"):
             self.progress.setValue(0)
             self.lbl_progress.setText("已取消")
             self._set_status("已取消")
             self.refresh_local_status()
+            if hasattr(self, "recent_tab"):
+                self.recent_tab._set_scope("last")
             return
         if isinstance(stats, dict):
             self._update_stats(stats)
         self.progress.setValue(100)
-        self._set_status("同步完成")
-        log.info("sync ok: %s", stats)
+        summary = stats.get("_summary") if isinstance(stats, dict) and isinstance(stats.get("_summary"), dict) else {}
+        new_cards = int(summary.get("new_cards") or 0)
+        new_msgs = int(summary.get("new_messages") or 0)
+        new_media = int(summary.get("ok") or 0)
+        delta_parts: list[str] = []
+        if new_cards > 0:
+            delta_parts.append(f"帖子 +{new_cards}")
+        if new_msgs > 0:
+            delta_parts.append(f"消息 +{new_msgs}")
+        if new_media > 0:
+            delta_parts.append(f"媒体 +{new_media}")
+        prefix = "定时同步完成" if was_auto else "同步完成"
+        if delta_parts:
+            self._set_status(f"{prefix} · {' / '.join(delta_parts)}")
+        elif summary:
+            self._set_status(f"{prefix}（无新增内容）")
+        else:
+            self._set_status(prefix)
+        log.info("%s ok: %s", "auto sync" if was_auto else "sync", stats)
+        if hasattr(self, "scheduler"):
+            self.scheduler.note_sync_completed()
         self.refresh_local_status()
-        QMessageBox.information(self, "完成", "同步已完成。详情见日志。")
+        if was_auto:
+            if hasattr(self, "recent_tab"):
+                self.recent_tab.refresh(force=True)
+            if (
+                isinstance(stats, dict)
+                and hasattr(self, "scheduler")
+                and self.scheduler.notify_on_new
+                and hasattr(self, "tray")
+            ):
+                try:
+                    after_ok = int(stats.get("media_ok") or 0)
+                    media_delta = new_media if new_media > 0 else (
+                        (after_ok - before_ok) if before_ok is not None else 0
+                    )
+                    if delta_parts:
+                        self.tray.notify("定时同步完成", f"新增 {' / '.join(delta_parts)}")
+                    elif media_delta > 0:
+                        self.tray.notify("定时同步完成", f"新增 {media_delta} 个媒体文件")
+                except (TypeError, ValueError):
+                    pass
+            return
+        if hasattr(self, "recent_tab"):
+            self._focus_tab("最近同步")
+            self.recent_tab._set_scope("last")
+
+    @Slot()
+    def on_retry_failed(self, media_ids: list[int] | None = None) -> None:
+        if self._worker_running():
+            QMessageBox.warning(self, "忙碌中", "已有任务在运行，请等待结束或请求停止。")
+            return
+        try:
+            cfg = self._persist_cfg()
+        except Exception as e:
+            QMessageBox.warning(self, "配置", str(e))
+            return
+        w = RetryFailedWorker(cfg, media_ids=media_ids)
+        label = "重试单条失败媒体…" if media_ids else "重试全部失败媒体…"
+        self._bind_worker(w, on_ok=self._on_retry_failed_ok, busy_label=label)
+
+    @Slot(object)
+    def _on_retry_failed_ok(self, payload: object) -> None:
+        if isinstance(payload, dict) and payload.get("cancelled"):
+            self.progress.setValue(0)
+            self.lbl_progress.setText("已取消")
+            self._set_status("已取消")
+            self.refresh_local_status()
+            if hasattr(self, "recent_tab"):
+                self.recent_tab.refresh(force=True)
+            return
+        if isinstance(payload, dict):
+            st = payload.get("stats")
+            if isinstance(st, dict):
+                self._update_stats(st)
+            rs = payload.get("retry") or {}
+            self._set_status(
+                f"失败重试完成：成功 {rs.get('ok', 0)} / 仍失败 {rs.get('fail', 0)}"
+            )
+        self.progress.setValue(100)
+        self.refresh_local_status()
+        if hasattr(self, "recent_tab"):
+            self.recent_tab.refresh(force=True)
+
+    @Slot(object)
+    def on_merge_live_partial(self, rec_row: dict[str, Any]) -> None:
+        if self._worker_running():
+            QMessageBox.warning(self, "忙碌中", "已有任务在运行，请等待结束或请求停止。")
+            return
+        try:
+            cfg = self._persist_cfg()
+        except Exception as e:
+            QMessageBox.warning(self, "配置", str(e))
+            return
+        w = MergeLiveWorker(cfg, rec_row)
+        self._bind_worker(w, on_ok=self._on_merge_live_ok, busy_label="合并直播分片…")
+
+    @Slot(object)
+    def _on_merge_live_ok(self, payload: object) -> None:
+        data = payload if isinstance(payload, dict) else {}
+        if data.get("cancelled"):
+            self._set_status("分片合并已取消")
+            if hasattr(self, "live_tab"):
+                self.live_tab.refresh_table(force=True)
+            return
+        name = data.get("name") or "MP4"
+        self._set_status(f"分片已合并：{name}")
+        if hasattr(self, "live_tab"):
+            self.live_tab.refresh_table(force=True)
+        QMessageBox.information(self, "合并完成", f"分片已合并为：\n{data.get('path') or name}")
+
+    @Slot(object)
+    def on_export_archive(self, opts: dict[str, Any]) -> None:
+        if self._worker_running():
+            QMessageBox.warning(self, "忙碌中", "已有任务在运行，请等待结束或请求停止。")
+            return
+        try:
+            cfg = load_config(self.cfg_path, root=self.root)
+        except Exception as e:
+            QMessageBox.warning(self, "配置", str(e))
+            return
+        w = ExportArchiveWorker(cfg, opts)
+        self._bind_worker(w, on_ok=self._on_export_ok, busy_label="导出离线归档中…")
+
+    @Slot(object)
+    def _on_export_ok(self, payload: object) -> None:
+        data = payload if isinstance(payload, dict) else {}
+        if data.get("cancelled"):
+            self.progress.setValue(0)
+            self.lbl_progress.setText("已取消")
+            self._set_status("导出已取消")
+            return
+        self.progress.setValue(100)
+        entry = str(data.get("entry") or data.get("out_dir") or "")
+        self._set_status(f"归档导出完成：{entry}")
+        if hasattr(self, "archive_tab"):
+            self.archive_tab._sync_open_export_btn()
+        QMessageBox.information(
+            self,
+            "导出完成",
+            f"已生成离线归档（{data.get('format', 'html')}）：\n"
+            f"社区 {data.get('fanclubs', 0)} 个 · 帖子 {data.get('cards', 0)} 条 · "
+            f"消息 {data.get('messages', 0)} 条 · 直播 {data.get('live', 0)} 场\n\n"
+            f"入口文件：\n{entry}",
+        )
+
+    @Slot()
+    def on_test_proxy(self) -> None:
+        pw = self._proxy_worker
+        if pw is not None:
+            try:
+                if pw.isRunning():
+                    return
+            except RuntimeError:
+                self._proxy_worker = None
+        try:
+            cfg = self._ui_to_cfg()
+        except Exception as e:
+            self.lbl_proxy_probe.setText(f"配置无效：{e}")
+            self.lbl_proxy_probe.setVisible(True)
+            return
+        self.btn_test_proxy.setEnabled(False)
+        self.lbl_proxy_probe.setText("正在探测 fanicon.net 连通性…")
+        self.lbl_proxy_probe.setVisible(True)
+        w = ProxyTestWorker(cfg)
+        self._proxy_worker = w
+        _ACTIVE_PROBE_WORKERS.add(w)
+        w.done.connect(self._on_proxy_probe_done)
+        w.failed.connect(self._on_proxy_probe_fail)
+
+        def _done() -> None:
+            _ACTIVE_PROBE_WORKERS.discard(w)
+            try:
+                if self._proxy_worker is w:
+                    self._proxy_worker = None
+                self.btn_test_proxy.setEnabled(True)
+            except RuntimeError:
+                pass
+            w.deleteLater()
+
+        w.finished.connect(_done)
+        w.start()
+
+    @Slot(object)
+    def _on_proxy_probe_done(self, res: object) -> None:
+        data = res if isinstance(res, dict) else {}
+        route = "经代理" if data.get("route") == "proxy" else "直连"
+        ms = data.get("ms", 0)
+        if data.get("ok"):
+            msg = f"✓ API（{route}）可达 · HTTP {data.get('status')} · {ms} ms"
+        else:
+            msg = f"✗ API（{route}）不可达 · {data.get('error') or '连接失败'}（{ms} ms）"
+        if data.get("direct_ok") is not None:
+            if data["direct_ok"]:
+                msg += f"  |  直连对比：可达（{data.get('direct_ms')} ms）"
+            else:
+                msg += "  |  直连对比：不可达（需保持开启代理）"
+        self.lbl_proxy_probe.setText(msg)
+        self.lbl_proxy_probe.setVisible(True)
+        self._set_status(msg)
+
+    @Slot(str)
+    def _on_proxy_probe_fail(self, msg: str) -> None:
+        self.lbl_proxy_probe.setText(f"✗ 测试异常：{msg}")
+        self.lbl_proxy_probe.setVisible(True)
 
     @Slot()
     def on_fix_live(self) -> None:
@@ -1607,6 +1522,7 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def on_stop(self) -> None:
+        self._next_after_worker = None
         if not self._worker_running():
             return
         w = self._worker
@@ -1739,8 +1655,180 @@ class MainWindow(QMainWindow):
                 "PATH 中未找到 ffmpeg。\n请安装后重试，或点浏览选择 ffmpeg.exe。",
             )
 
+    # ------------------------------------------------------------------ tray & auto-sync
+    def _load_prefs_into_ui(self) -> None:
+        self.prefs = load_prefs(self.root)
+        avail = TrayController.is_available()
+        if hasattr(self, "chk_tray_enabled"):
+            self.chk_tray_enabled.setChecked(bool(self.prefs.get("tray_enabled", True)))
+            self.chk_close_to_tray.setChecked(bool(self.prefs.get("close_to_tray", False)))
+            self.chk_minimize_to_tray.setChecked(bool(self.prefs.get("minimize_to_tray", False)))
+            sub_on = self.chk_tray_enabled.isChecked() and avail
+            self.chk_close_to_tray.setEnabled(sub_on)
+            self.chk_minimize_to_tray.setEnabled(sub_on)
+            if not avail and hasattr(self, "lbl_tray_hint"):
+                self.lbl_tray_hint.setText("当前系统环境不支持系统托盘图标；托盘功能已自动禁用。")
+        self._apply_tray_prefs()
+
+    def _save_tray_prefs(self) -> None:
+        if not hasattr(self, "chk_tray_enabled"):
+            return
+        patch = {
+            "tray_enabled": self.chk_tray_enabled.isChecked(),
+            "close_to_tray": self.chk_close_to_tray.isChecked(),
+            "minimize_to_tray": self.chk_minimize_to_tray.isChecked(),
+        }
+        save_prefs(self.root, patch)
+        self.prefs.update(patch)
+        self._apply_tray_prefs()
+
+    def _apply_tray_prefs(self) -> None:
+        if not hasattr(self, "tray"):
+            return
+        enabled = bool(self.prefs.get("tray_enabled", True))
+        visible = self.tray.setup(enabled)
+        stay_in_bg = bool(
+            visible
+            and (self.prefs.get("close_to_tray", False) or self.prefs.get("minimize_to_tray", False))
+        )
+        app = QApplication.instance()
+        if app is not None:
+            app.setQuitOnLastWindowClosed(not stay_in_bg)
+        self._refresh_tray_state()
+
+    def _apply_auto_sync_cfg(self) -> None:
+        if not hasattr(self, "scheduler"):
+            return
+        asyn = (self.cfg or {}).get("auto_sync") or {}
+        self.scheduler.configure(
+            enabled=bool(asyn.get("enabled", False)),
+            interval_minutes=int(asyn.get("interval_minutes") or 120),
+            pause_when_recording=bool(asyn.get("pause_when_recording", True)),
+            notify_on_new=bool(asyn.get("notify_on_new", True)),
+        )
+        self._on_scheduler_state_changed()
+
+    @Slot()
+    def _on_scheduler_state_changed(self) -> None:
+        if not hasattr(self, "scheduler"):
+            return
+        if hasattr(self, "lbl_next_auto_sync"):
+            compact = self.scheduler.status_text(compact=True)
+            self.lbl_next_auto_sync.setText(compact)
+            self.lbl_next_auto_sync.setVisible(bool(compact))
+        if hasattr(self, "lbl_auto_sync_status"):
+            self.lbl_auto_sync_status.setText("状态：" + self.scheduler.status_text(compact=False))
+        self._refresh_tray_state()
+
+    def _refresh_tray_state(self) -> None:
+        if not hasattr(self, "tray"):
+            return
+        lt = getattr(self, "live_tab", None)
+        sched = getattr(self, "scheduler", None)
+        auth_alert = bool(
+            (lt is not None and lt.is_auth_expired())
+            or (sched is not None and sched.state == "paused_auth")
+        )
+        if auth_alert:
+            state = "alert"
+            status_line = "状态：告警（登录会话已过期）"
+        elif lt is not None and lt.has_active_recording():
+            state = "recording"
+            status_line = "状态：正在录制直播"
+        elif self._busy:
+            state = "syncing"
+            pct = int(getattr(self, "_last_progress_pct", 0) or 0)
+            status_line = f"状态：同步中（{pct}%）" if pct > 0 else "状态：任务进行中…"
+        elif lt is not None and lt.is_watching():
+            state = "watching"
+            status_line = "状态：直播守望中"
+        else:
+            state = "idle"
+            status_line = "状态：空闲"
+
+        next_line = sched.status_text(compact=True) if sched is not None else ""
+        self.tray.update_state(state, status_line, next_line)
+
+    @Slot(bool)
+    def toggle_auto_sync_from_tray(self, enabled: bool) -> None:
+        try:
+            disk_cfg = load_config(self.cfg_path, root=self.root)
+        except Exception as e:  # noqa: BLE001
+            log.warning("toggle auto_sync load config failed: %s", e)
+            return
+        asyn = dict(disk_cfg.get("auto_sync") or {})
+        asyn["enabled"] = bool(enabled)
+        disk_cfg["auto_sync"] = asyn
+        try:
+            save_config(disk_cfg, self.cfg_path)
+            self.cfg = load_config(self.cfg_path, root=self.root)
+        except Exception as e:  # noqa: BLE001
+            log.warning("toggle auto_sync save config failed: %s", e)
+            return
+        if hasattr(self, "chk_auto_sync"):
+            self.chk_auto_sync.setChecked(bool(enabled))
+        self._apply_auto_sync_cfg()
+
+    @Slot()
+    def hide_to_tray(self, *, show_tip: bool = True) -> None:
+        self._was_maximized = self.isMaximized()
+        self.hide()
+        if show_tip and not self.prefs.get("tray_hide_tip_shown"):
+            if hasattr(self, "tray") and self.tray.notify(
+                "Fanicon Archive",
+                "程序已最小化到系统托盘继续运行；右键托盘图标可彻底退出。",
+            ):
+                self.prefs["tray_hide_tip_shown"] = True
+                save_prefs(self.root, {"tray_hide_tip_shown": True})
+
+    @Slot()
+    def restore_from_tray(self) -> None:
+        if self.isMinimized():
+            self.setWindowState((self.windowState() & ~Qt.WindowMinimized) | Qt.WindowActive)
+        if self._was_maximized:
+            self.showMaximized()
+        else:
+            self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    @Slot()
+    def request_quit(self) -> None:
+        self._force_quit = True
+        live_busy = bool(getattr(getattr(self, "live_tab", None), "watcher", None)) or bool(
+            getattr(getattr(self, "live_tab", None), "recorder", None)
+        )
+        if (self._worker_running() or live_busy) and not self.isVisible():
+            self.restore_from_tray()
+        self.close()
+
+    def changeEvent(self, event) -> None:  # noqa: N802
+        super().changeEvent(event)
+        if (
+            event.type() == QEvent.WindowStateChange
+            and self.isMinimized()
+            and bool(self.prefs.get("minimize_to_tray", False))
+            and hasattr(self, "tray")
+            and self.tray.is_visible()
+        ):
+            QTimer.singleShot(0, lambda: self.hide_to_tray(show_tip=True))
+
     def closeEvent(self, event) -> None:  # noqa: N802
-        if self._worker_running():
+        if (
+            not self._force_quit
+            and bool(self.prefs.get("close_to_tray", False))
+            and hasattr(self, "tray")
+            and self.tray.is_visible()
+        ):
+            event.ignore()
+            self.hide_to_tray(show_tip=True)
+            return
+
+        self._next_after_worker = None
+        live_busy = bool(getattr(getattr(self, "live_tab", None), "watcher", None)) or bool(
+            getattr(getattr(self, "live_tab", None), "recorder", None)
+        )
+        if self._worker_running() or live_busy:
             r = QMessageBox.question(
                 self,
                 "任务进行中",
@@ -1749,8 +1837,16 @@ class MainWindow(QMainWindow):
                 QMessageBox.No,
             )
             if r != QMessageBox.Yes:
+                self._force_quit = False
                 event.ignore()
                 return
+            # 先收直播（会 terminate ffmpeg 子进程），再收普通任务
+            lt = getattr(self, "live_tab", None)
+            if lt is not None:
+                try:
+                    lt.shutdown()
+                except Exception:  # noqa: BLE001
+                    pass
             w = self._worker
             if w is not None:
                 try:
@@ -1759,4 +1855,72 @@ class MainWindow(QMainWindow):
                 except RuntimeError:
                     pass
             self._worker = None
+        else:
+            lt = getattr(self, "live_tab", None)
+            if lt is not None:
+                try:
+                    lt.shutdown()
+                except Exception:  # noqa: BLE001
+                    pass
+        if hasattr(self, "scheduler"):
+            try:
+                self.scheduler.stop()
+            except Exception:  # noqa: BLE001
+                pass
+        if hasattr(self, "_wake_server"):
+            try:
+                self._wake_server.stop()
+            except Exception:  # noqa: BLE001
+                pass
+        rt = getattr(self, "recent_tab", None)
+        if rt is not None:
+            try:
+                rt.shutdown()
+            except Exception:  # noqa: BLE001
+                pass
+        at = getattr(self, "archive_tab", None)
+        if at is not None:
+            try:
+                at.shutdown()
+            except Exception:  # noqa: BLE001
+                pass
+        pw = self._proxy_worker
+        if pw is not None:
+            for sig in (pw.done, pw.failed):
+                try:
+                    sig.disconnect()
+                except Exception:  # noqa: BLE001
+                    pass
+            try:
+                pw.request_cancel()
+                if pw.isRunning():
+                    pw.wait(3000)
+                if not pw.isRunning():
+                    self._proxy_worker = None
+            except RuntimeError:
+                self._proxy_worker = None
+        sw = self._status_worker
+        if sw is not None:
+            try:
+                if sw.isRunning():
+                    sw.wait(1000)
+            except RuntimeError:
+                pass
+            self._status_worker = None
+        if hasattr(self, "tray"):
+            try:
+                self.tray.shutdown()
+            except Exception:  # noqa: BLE001
+                pass
+        app = QApplication.instance()
+        if app is not None:
+            app.setQuitOnLastWindowClosed(True)
+        # 退出时刷新并关闭文件 handler：install_qt_logging 只在「重装」时关旧
+        # handler，正常退出路径此前没人关，缓冲里最后几行可能丢失。
+        try:
+            logging.shutdown()
+        except Exception:  # noqa: BLE001
+            pass
         event.accept()
+        if self._force_quit and app is not None:
+            QTimer.singleShot(0, app.quit)

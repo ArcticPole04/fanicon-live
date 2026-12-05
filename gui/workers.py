@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import logging
+import time
 import traceback
 from pathlib import Path
 from typing import Any
@@ -260,6 +261,7 @@ class SyncWorker(BaseWorker):
                     return
                 self._check_cancel()
                 st = db.stats()
+                st["_summary"] = db.get_meta("last_sync_summary") or {}
                 self.progress.emit(100, f"同步完成（{mode}）", {})
                 self.status.emit(f"同步完成（{mode}）")
                 self.ok.emit(st)
@@ -274,6 +276,210 @@ class SyncWorker(BaseWorker):
         except Exception as e:
             log.error("sync failed: %s\n%s", e, traceback.format_exc())
             self.fail.emit(str(e))
+
+
+class WatcherWorker(QThread):
+    """Long-running live watcher (poll -> notify -> auto record).
+
+    Unlike BaseWorker this is a *service*, not a job: it is meant to run for
+    hours, so it never drives the global busy/progress bar. It emits events
+    and only finishes when the user stops it.
+    """
+
+    event = Signal(str, object)  # kind, payload
+    done = Signal(object)  # final summary
+    failed = Signal(str)
+
+    def __init__(self, cfg: dict[str, Any], *, fanclub_ids: list[Any] | None = None, parent=None):
+        super().__init__(parent)
+        self.cfg = copy.deepcopy(cfg)
+        if fanclub_ids:
+            self.cfg["fanclub_ids"] = list(fanclub_ids)
+        self._token = CancelToken()
+        self._watcher: Any = None
+
+    def request_cancel(self) -> None:
+        try:
+            self._token.cancel()
+        except Exception:
+            pass
+
+    def _on_event(self, payload: dict[str, Any]) -> None:
+        """Called from the watch thread; Qt queues the signal for the GUI."""
+        if not isinstance(payload, dict):
+            return
+        kind = str(payload.get("type") or "info")
+        try:
+            self.event.emit(kind, payload)
+        except RuntimeError:
+            pass
+
+    def run(self) -> None:
+        try:
+            from fanicon_archive.client import ApiError, FaniconClient
+            from fanicon_archive.db import Database
+            from fanicon_archive.live import LiveWatcher
+
+            client = FaniconClient(self.cfg)
+            try:
+                me = client.ensure_login()
+            except ApiError as e:
+                self.failed.emit(f"登录失败：{e}")
+                return
+            self.event.emit("login", {"user": me.get("name") or me.get("id")})
+
+            db = Database(Path(self.cfg["db_path"]), tool_root=Path(self.cfg["_root"]))
+            try:
+                watcher = LiveWatcher(
+                    self.cfg,
+                    client,
+                    db,
+                    cancel=self._token,
+                    on_event=self._on_event,
+                )
+                self._watcher = watcher
+                try:
+                    watcher.run()
+                finally:
+                    self._watcher = None
+                summary = {"cancelled": self._token.is_cancelled()}
+                try:
+                    summary["live_stats"] = db.live_stats()
+                except Exception:
+                    pass
+                if not self._token.is_cancelled():
+                    self.done.emit(summary)
+                    return
+                self.done.emit(summary)
+            finally:
+                db.close()
+                try:
+                    client.save_session(Path(self.cfg["session_path"]))
+                except Exception:
+                    pass
+        except InterruptedError:
+            self.done.emit({"cancelled": True})
+        except Exception as e:
+            log.error("watch failed: %s\n%s", e, traceback.format_exc())
+            self.failed.emit(str(e))
+
+
+class RecordNowWorker(QThread):
+    """Scan the selected communities once, record every stream on air, hold it
+    until the user stops. One-shot (not a service) but still long-running.
+    """
+
+    event = Signal(str, object)
+    done = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, cfg: dict[str, Any], *, fanclub_ids: list[Any] | None = None, parent=None):
+        super().__init__(parent)
+        self.cfg = copy.deepcopy(cfg)
+        if fanclub_ids:
+            self.cfg["fanclub_ids"] = list(fanclub_ids)
+        self._token = CancelToken()
+        self._recorders: list[Any] = []
+
+    def request_cancel(self) -> None:
+        try:
+            self._token.cancel()
+        except Exception:
+            pass
+
+    def run(self) -> None:
+        try:
+            from fanicon_archive.client import ApiError, FaniconClient
+            from fanicon_archive.db import Database
+            from fanicon_archive.live import LiveRecorder, live_title_of, live_url_from_detail, live_url_of
+
+            client = FaniconClient(self.cfg)
+            try:
+                me = client.ensure_login()
+            except ApiError as e:
+                self.failed.emit(f"登录失败：{e}")
+                return
+            self.event.emit("login", {"user": me.get("name") or me.get("id")})
+
+            ids = self.cfg.get("fanclub_ids") or []
+            want = {int(x) for x in ids} if ids else set()
+            db = Database(Path(self.cfg["db_path"]), tool_root=Path(self.cfg["_root"]))
+            try:
+                targets: list[dict[str, Any]] = []
+                for it in client.list_my_fanclubs():
+                    fc = it.get("fanclub") if isinstance(it, dict) else None
+                    fc = fc if isinstance(fc, dict) else (it if isinstance(it, dict) else {})
+                    fid = fc.get("id")
+                    if fid is None:
+                        continue
+                    if want and int(fid) not in want:
+                        continue
+                    for card in client.iter_cards(int(fid), page_limit=2):
+                        url = live_url_of(card)
+                        if not url:
+                            media = card.get("media")
+                            if isinstance(media, dict) and media.get("isOnLive"):
+                                url = live_url_from_detail(client, card, int(fid))
+                        if url:
+                            targets.append(
+                                {
+                                    "fanclub_id": int(fid),
+                                    "card_id": str(card.get("id")),
+                                    "title": live_title_of(card),
+                                    "url": url,
+                                }
+                            )
+                    self._token.check()
+                if not targets:
+                    self.done.emit({"empty": True})
+                    return
+                for t in targets:
+                    self._token.check()
+                    rec = LiveRecorder(
+                        self.cfg,
+                        db,
+                        fanclub_id=t["fanclub_id"],
+                        card_id=t["card_id"],
+                        title=t["title"],
+                        url=t["url"],
+                        cancel=self._token,
+                    )
+                    try:
+                        rec.start()
+                    except Exception as e:  # noqa: BLE001
+                        log.warning("record start failed %s: %s", t["card_id"], e)
+                        continue
+                    self._recorders.append(rec)
+                    self.event.emit("record_start", t)
+                # hold: live streams have no natural end for us to detect here
+                while not self._token.is_cancelled():
+                    if not any(r.is_alive() for r in self._recorders):
+                        break
+                    self._token_wait(1.0)
+                for rec in self._recorders:
+                    try:
+                        rec.stop()
+                    except Exception:
+                        pass
+                self.done.emit({"cancelled": self._token.is_cancelled(), "n": len(targets)})
+            finally:
+                db.close()
+                try:
+                    client.save_session(Path(self.cfg["session_path"]))
+                except Exception:
+                    pass
+        except InterruptedError:
+            self.done.emit({"cancelled": True})
+        except Exception as e:
+            log.error("record failed: %s\n%s", e, traceback.format_exc())
+            self.failed.emit(str(e))
+
+    def _token_wait(self, seconds: float) -> None:
+        """Sleep in small slices so cancel is felt quickly."""
+        waited = 0.0
+        while waited < seconds and not self._token.is_cancelled():
+            time.sleep(0.1)
+            waited += 0.1
 
 
 class FixLiveWorker(BaseWorker):
@@ -338,3 +544,278 @@ class FixLiveWorker(BaseWorker):
         except Exception as e:
             log.error("fix-live failed: %s\n%s", e, traceback.format_exc())
             self.fail.emit(str(e))
+
+
+class RetryFailedWorker(BaseWorker):
+    """Retry failed media_files rows (all or specific IDs)."""
+
+    def __init__(
+        self,
+        cfg: dict[str, Any],
+        *,
+        media_ids: list[int] | None = None,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self.cfg = copy.deepcopy(cfg)
+        self.media_ids = list(media_ids) if media_ids is not None else None
+
+    def run(self) -> None:
+        try:
+            from fanicon_archive.client import ApiError, FaniconClient
+            from fanicon_archive.db import Database
+            from fanicon_archive.media import MediaStore
+            from fanicon_archive.sync import Syncer
+
+            self.status.emit("正在重试失败媒体…")
+            self.progress.emit(0, "准备重试…", {})
+            import requests as _requests
+
+            client = FaniconClient(self.cfg)
+            try:
+                client.ensure_login()
+            except (ApiError, _requests.RequestException) as e:
+                log.warning("login optional for retry-failed CDN: %s", e)
+
+            self._check_cancel()
+            db = Database(Path(self.cfg["db_path"]), tool_root=Path(self.cfg["_root"]))
+            store = MediaStore(
+                self.cfg,
+                db,
+                client.session,
+                cancel=self.token,
+                on_progress=self._on_progress,
+            )
+            try:
+                try:
+                    summary = Syncer(
+                        self.cfg,
+                        client,
+                        db,
+                        store,
+                        cancel=self.token,
+                        on_progress=self._on_progress,
+                    ).retry_failed_media(media_ids=self.media_ids)
+                except InterruptedError:
+                    self._finish_cancelled(store)
+                    return
+                self._check_cancel()
+                st = db.stats()
+                self.progress.emit(100, "重试完成", {})
+                self.status.emit(
+                    f"重试完成：成功 {summary.get('ok', 0)} / 仍失败 {summary.get('fail', 0)}"
+                )
+                self.ok.emit({"stats": st, "retry": summary})
+            finally:
+                db.close()
+                try:
+                    client.save_session(Path(self.cfg["session_path"]))
+                except Exception:
+                    pass
+        except InterruptedError:
+            self._finish_cancelled()
+        except Exception as e:
+            log.error("retry-failed error: %s\n%s", e, traceback.format_exc())
+            self.fail.emit(str(e))
+
+
+class MergeLiveWorker(BaseWorker):
+    """Merge a partial live recording's TS segments into an MP4 in background."""
+
+    def __init__(self, cfg: dict[str, Any], rec_row: dict[str, Any], parent=None):
+        super().__init__(parent)
+        self.cfg = copy.deepcopy(cfg)
+        self.rec_row = dict(rec_row)
+
+    def run(self) -> None:
+        try:
+            from fanicon_archive.db import Database
+            from fanicon_archive.live import merge_live_parts
+
+            title = str(self.rec_row.get("title") or self.rec_row.get("card_id") or "")
+            self.status.emit(f"正在合并分片：{title}…")
+            self.progress.emit(20, f"合并中：{title}", {})
+            db = Database(Path(self.cfg["db_path"]), tool_root=Path(self.cfg["_root"]))
+            try:
+                out = merge_live_parts(self.cfg, db, self.rec_row, cancel=self.token)
+                self.progress.emit(100, f"合并完成：{out.name}", {})
+                self.status.emit(f"分片已合并：{out.name}")
+                self.ok.emit({"path": str(out), "name": out.name, "rec_id": self.rec_row.get("id")})
+            finally:
+                db.close()
+        except InterruptedError:
+            self._finish_cancelled()
+        except Exception as e:
+            log.error("merge live parts failed: %s\n%s", e, traceback.format_exc())
+            self.fail.emit(str(e))
+
+
+class ProxyTestWorker(QThread):
+    """Lightweight cancellable connectivity probe for Settings tab."""
+
+    done = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, cfg: dict[str, Any], parent=None):
+        super().__init__(parent)
+        import threading
+
+        self.cfg = copy.deepcopy(cfg)
+        self._cancel_ev = threading.Event()
+        self._lock = threading.Lock()
+        self._active_session: Any = None
+
+    def request_cancel(self) -> None:
+        self._cancel_ev.set()
+        with self._lock:
+            s = self._active_session
+        if s is not None:
+            try:
+                s.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _set_session(self, session: Any) -> None:
+        close_now = False
+        with self._lock:
+            if session is not None and self._cancel_ev.is_set():
+                self._active_session = None
+                close_now = True
+            else:
+                self._active_session = session
+        if close_now:
+            try:
+                session.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def run(self) -> None:
+        try:
+            from fanicon_archive.client import probe_connectivity
+
+            res = probe_connectivity(
+                self.cfg,
+                timeout=8.0,
+                cancel_ev=self._cancel_ev,
+                on_session=self._set_session,
+            )
+            if not self._cancel_ev.is_set():
+                self.done.emit(res)
+        except Exception as e:  # noqa: BLE001
+            if not self._cancel_ev.is_set():
+                self.failed.emit(str(e))
+
+
+class ExportArchiveWorker(BaseWorker):
+    """Export offline HTML / Markdown archive from local SQLite database."""
+
+    def __init__(self, cfg: dict[str, Any], opts: dict[str, Any], parent=None):
+        super().__init__(parent)
+        self.cfg = copy.deepcopy(cfg)
+        self.opts = dict(opts)
+
+    def run(self) -> None:
+        try:
+            from fanicon_archive.db import Database
+            from fanicon_archive.exporter import ArchiveExporter, ExportOptions
+
+            root = Path(self.cfg["_root"])
+            db_path = Path(self.cfg["db_path"])
+            if not db_path.exists():
+                raise FileNotFoundError("尚无本地数据库，请先执行一次同步。")
+            out_raw = str(self.opts.get("out_dir") or "exports").strip() or "exports"
+            out_dir = Path(out_raw)
+            if not out_dir.is_absolute():
+                out_dir = (root / out_dir).resolve()
+
+            fids_raw = self.opts.get("fanclub_ids")
+            fids = [int(x) for x in fids_raw] if fids_raw else None
+            options = ExportOptions(
+                out_dir=out_dir,
+                fmt=str(self.opts.get("fmt") or "html"),
+                fanclub_ids=fids,
+                include_timeline=bool(self.opts.get("include_timeline", True)),
+                include_group_chat=bool(self.opts.get("include_group_chat", True)),
+                include_talk=bool(self.opts.get("include_talk", True)),
+                include_topic=bool(self.opts.get("include_topic", True)),
+                include_live=bool(self.opts.get("include_live", True)),
+                icon_only=bool(self.opts.get("icon_only", False)),
+                page_size=int(self.opts.get("page_size") or 2000),
+            )
+            db = Database(db_path, tool_root=root)
+            try:
+                exporter = ArchiveExporter(
+                    db,
+                    root,
+                    cancel=self.token,
+                    on_progress=self._on_progress,
+                )
+                summary = exporter.export(options)
+            finally:
+                db.close()
+            self.ok.emit(summary)
+        except InterruptedError:
+            self._finish_cancelled()
+        except Exception as e:  # noqa: BLE001
+            log.debug("export archive error\n%s", traceback.format_exc())
+            self.fail.emit(str(e))
+
+
+class ArchiveSearchWorker(QThread):
+    """Background local archive search worker (no Qt parent)."""
+
+    done = Signal(int, object, bool)
+    failed = Signal(int, str)
+
+    def __init__(self, db_path: Path, tool_root: Path, query: Any, seq_id: int, parent=None):
+        super().__init__(parent)
+        self.db_path = Path(db_path)
+        self.tool_root = Path(tool_root)
+        self.query = query
+        self.seq_id = int(seq_id)
+
+    def run(self) -> None:
+        try:
+            from fanicon_archive.db import Database
+            from fanicon_archive.search import search_archive
+
+            if not self.db_path.exists():
+                self.done.emit(self.seq_id, [], False)
+                return
+            db = Database(self.db_path, tool_root=self.tool_root)
+            try:
+                hits, truncated = search_archive(db, self.query, tool_root=self.tool_root)
+            finally:
+                db.close()
+            self.done.emit(self.seq_id, hits, truncated)
+        except Exception as e:  # noqa: BLE001
+            self.failed.emit(self.seq_id, str(e))
+
+
+class DoctorScanWorker(QThread):
+    """Background archive health & storage scan worker (no Qt parent)."""
+
+    done = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, cfg: dict[str, Any], parent=None):
+        super().__init__(parent)
+        self.cfg = copy.deepcopy(cfg)
+
+    def run(self) -> None:
+        try:
+            from fanicon_archive.db import Database
+            from fanicon_archive.doctor import scan_archive_health
+
+            root = Path(self.cfg.get("_root") or ".")
+            db_path = Path(self.cfg.get("db_path") or (root / "sqlite.db"))
+            if not db_path.exists():
+                raise FileNotFoundError("尚无本地数据库，请先执行一次同步。")
+            db = Database(db_path, tool_root=root)
+            try:
+                report = scan_archive_health(db, self.cfg)
+            finally:
+                db.close()
+            self.done.emit(report)
+        except Exception as e:  # noqa: BLE001
+            self.failed.emit(str(e))

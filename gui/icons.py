@@ -19,6 +19,22 @@ def ensure_theme_icons(cache_dir: Path, *, theme: str = "dark") -> dict[str, str
     cache_dir = Path(cache_dir) / theme
     cache_dir.mkdir(parents=True, exist_ok=True)
 
+    names = ("uncheck", "check", "up", "down")
+    cached: dict[str, str] = {}
+    all_present = True
+    for name in names:
+        p = cache_dir / f"{name}.png"
+        try:
+            if p.exists() and p.stat().st_size > 0:
+                cached[name] = p.resolve().as_posix()
+                continue
+        except OSError:
+            pass
+        all_present = False
+        break
+    if all_present:
+        return cached
+
     if theme == "light":
         fg = QColor("#1a1f2b")
         accent = QColor("#3d6df0")

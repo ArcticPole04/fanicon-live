@@ -37,3 +37,13 @@ desktop.ini
 *.log
 *.part
 *.part.mp4
+
+# runtime lock / exports / test artifacts
+exports/
+.testout/
+.live_src/
+fanicon-archive.lock
+*.lock
+
+# local audit reports
+问题报告-代码审查*.md

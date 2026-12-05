@@ -34,6 +34,10 @@ class CancelToken:
         if self._ev.is_set():
             raise InterruptedError("用户取消")
 
+    def kill_child(self, proc: Any) -> None:
+        """Public wrapper so other modules need not reach into ``_kill_proc``."""
+        self._kill_proc(proc)
+
     def register(self, proc: Any) -> None:
         with self._lock:
             if self._ev.is_set():

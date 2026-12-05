@@ -91,7 +91,6 @@ for %%P in (
   "%ProgramFiles%\ffmpeg\bin\ffmpeg.exe"
   "%ProgramFiles(x86)%\ffmpeg\bin\ffmpeg.exe"
   "C:\ffmpeg\bin\ffmpeg.exe"
-  "C:\驱动\ffmpeg-master-latest-win64-gpl-shared\bin\ffmpeg.exe"
   "C:\tools\ffmpeg\bin\ffmpeg.exe"
 ) do (
   if exist %%~P (

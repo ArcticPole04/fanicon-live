@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import logging
 import sys
+import time
 from pathlib import Path
 
 from fanicon_archive.client import ApiError, FaniconClient
@@ -141,6 +142,201 @@ def cmd_fix_live(cfg: dict, args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_watch(cfg: dict, args: argparse.Namespace) -> int:
+    """常驻守望：轮询社区，直播一开就通知 + 录制。"""
+    from fanicon_archive.live import LiveWatcher
+
+    if getattr(args, "interval", None):
+        cfg.setdefault("live", {})["poll_seconds"] = int(args.interval)
+    if getattr(args, "no_record", False):
+        cfg.setdefault("live", {})["auto_record"] = False
+    if getattr(args, "fanclub_id", None):
+        cfg["fanclub_ids"] = list(args.fanclub_id)
+
+    client = FaniconClient(cfg)
+    me = client.ensure_login()
+    logging.getLogger("fanicon").info("watch as id=%s name=%s", me.get("id"), me.get("name"))
+
+    db = Database(Path(cfg["db_path"]), tool_root=Path(cfg["_root"]))
+    # A previous run that was killed mid-recording leaves rows stuck on
+    # 'recording', which makes live_already_recorded() refuse the card forever.
+    fixed = db.mark_live_interrupted()
+    if fixed:
+        logging.getLogger("fanicon").info("reconciled %s stale recording row(s)", fixed)
+    watcher = LiveWatcher(cfg, client, db)
+    try:
+        watcher.run()
+    except KeyboardInterrupt:
+        logging.getLogger("fanicon").info("watch interrupted")
+    finally:
+        db.close()
+        try:
+            client.save_session(Path(cfg["session_path"]))
+        except Exception:
+            pass
+    return 0
+
+
+def cmd_record(cfg: dict, args: argparse.Namespace) -> int:
+    """手动录制：给定卡片 id，或 --on-air 自动找当前在播的流。"""
+    from fanicon_archive.live import LiveRecorder, live_title_of, live_url_from_detail, live_url_of
+
+    client = FaniconClient(cfg)
+    me = client.ensure_login()
+    logging.getLogger("fanicon").info("record as id=%s name=%s", me.get("id"), me.get("name"))
+
+    db = Database(Path(cfg["db_path"]), tool_root=Path(cfg["_root"]))
+    fixed = db.mark_live_interrupted()
+    if fixed:
+        logging.getLogger("fanicon").info("reconciled %s stale recording row(s)", fixed)
+    targets: list[dict] = []
+    try:
+        if getattr(args, "on_air", False):
+            ids = cfg.get("fanclub_ids") or []
+            items = client.list_my_fanclubs()
+            for it in items:
+                fc = it.get("fanclub") if isinstance(it, dict) else None
+                fc = fc if isinstance(fc, dict) else (it if isinstance(it, dict) else {})
+                fid = fc.get("id")
+                if fid is None:
+                    continue
+                if ids and int(fid) not in {int(x) for x in ids}:
+                    continue
+                for card in client.iter_cards(int(fid), page_limit=2):
+                    url = live_url_of(card)
+                    if not url:
+                        media = card.get("media")
+                        if isinstance(media, dict) and media.get("isOnLive"):
+                            url = live_url_from_detail(client, card, int(fid))
+                    if url:
+                        targets.append(
+                            {
+                                "fanclub_id": int(fid),
+                                "card_id": str(card.get("id")),
+                                "title": live_title_of(card),
+                                "url": url,
+                            }
+                        )
+            if not targets:
+                print("当前没有正在直播的流。")
+                return 0
+        else:
+            if not (args.card_id and args.fanclub_id):
+                print("需要 --card-id 与 --fanclub-id，或使用 --on-air", file=sys.stderr)
+                return 2
+            card = client.get_card(int(args.card_id), int(args.fanclub_id))
+            # Same gate the watcher uses: a playbackUrl on a card that is not on
+            # air points at an IVS channel that has already been torn down.
+            url = live_url_of(card)
+            if not url:
+                print("该卡片当前不在直播中（isOnLive 为假或无播放地址）。", file=sys.stderr)
+                return 1
+            targets.append(
+                {
+                    "fanclub_id": int(args.fanclub_id),
+                    "card_id": str(args.card_id),
+                    "title": live_title_of(card),
+                    "url": url,
+                }
+            )
+
+        recs = []
+        for t in targets:
+            print(f"录制中: {t['title']} (card {t['card_id']}) – Ctrl+C 停止")
+            r = LiveRecorder(
+                cfg,
+                db,
+                fanclub_id=t["fanclub_id"],
+                card_id=t["card_id"],
+                title=t["title"],
+                url=t["url"],
+            )
+            r.start()
+            recs.append(r)
+        try:
+            while any(r.is_alive() for r in recs):
+                for _ in range(5):
+                    if not any(r.is_alive() for r in recs):
+                        break
+                    time.sleep(1)
+        except KeyboardInterrupt:
+            print("停止录制...", file=sys.stderr)
+            for r in recs:
+                r.stop()
+    finally:
+        db.close()
+        try:
+            client.save_session(Path(cfg["session_path"]))
+        except Exception:
+            pass
+    return 0
+
+
+def cmd_export(cfg: dict, args: argparse.Namespace) -> int:
+    """导出离线 HTML 或 Markdown 归档。"""
+    from fanicon_archive.exporter import ArchiveExporter, ExportOptions
+
+    db_path = Path(cfg["db_path"])
+    if not db_path.exists():
+        print("尚无数据库，先运行: python main.py sync", file=sys.stderr)
+        return 1
+    root = Path(cfg["_root"])
+    out_raw = Path(args.out)
+    out_dir = out_raw if out_raw.is_absolute() else (root / out_raw).resolve()
+    fids = [int(x) for x in args.fanclub_id] if getattr(args, "fanclub_id", None) else None
+    opts = ExportOptions(
+        out_dir=out_dir,
+        fmt=args.format,
+        fanclub_ids=fids,
+        include_timeline=not getattr(args, "no_timeline", False),
+        include_group_chat=not getattr(args, "no_chat", False),
+        include_talk=not getattr(args, "no_chat", False),
+        include_topic=not getattr(args, "no_chat", False),
+        include_live=not getattr(args, "no_live", False),
+        icon_only=bool(getattr(args, "icon_only", False)),
+    )
+    db = Database(db_path, tool_root=root)
+    try:
+        res = ArchiveExporter(db, root).export(opts)
+    finally:
+        db.close()
+    print(
+        f"导出完成 ({res['format']}): 社区={res['fanclubs']} 帖子={res['cards']} "
+        f"消息={res['messages']} 直播={res['live']} 入口={res['entry']}"
+    )
+    return 0
+
+
+def cmd_doctor(cfg: dict, args: argparse.Namespace) -> int:
+    """扫描本地归档空间占用、残留临时文件与缺失记录。"""
+    from fanicon_archive.doctor import clean_residuals, mark_missing_for_retry, scan_archive_health
+
+    db_path = Path(cfg["db_path"])
+    if not db_path.exists():
+        print("尚无数据库，先运行: python main.py sync", file=sys.stderr)
+        return 1
+    db = Database(db_path, tool_root=Path(cfg["_root"]))
+    try:
+        rep = scan_archive_health(db, cfg)
+        print(f"空间统计: {len(rep.storage)} 个社区, {rep.total_files} 个文件, 总计 {rep.total_bytes} bytes")
+        for st in rep.storage:
+            print(
+                f"  - {st.name}: files={st.file_count} total={st.total_bytes} "
+                f"(img={st.image_bytes} vid={st.video_bytes} live={st.live_bytes} voice={st.voice_bytes})"
+            )
+        print(f"残留项: {len(rep.residuals)} ({rep.residual_bytes} bytes)")
+        print(f"缺失项: {len(rep.missing)}")
+        if getattr(args, "clean", False) and rep.residuals:
+            c_res = clean_residuals(rep.residuals, rep.media_root)
+            print(f"已清理: files={c_res['removed_files']} dirs={c_res['removed_dirs']} freed={c_res['freed_bytes']}")
+        if getattr(args, "mark_missing", False) and rep.missing:
+            n = mark_missing_for_retry(db, [m.id for m in rep.missing])
+            print(f"已标记待补拉: {n}")
+    finally:
+        db.close()
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="fanicon-archive",
@@ -176,6 +372,31 @@ def build_parser() -> argparse.ArgumentParser:
     fl.add_argument("--force", action="store_true", help="已有 mp4 也重新下载")
     fl.add_argument("--workers", type=int, default=None, help="ffmpeg 并发数（同 --live-workers）")
     fl.add_argument("--live-workers", type=int, default=None, help="ffmpeg 并发数")
+
+    w = sub.add_parser("watch", help="常驻守望：直播一开就通知并录制")
+    w.add_argument("--interval", type=int, default=None, help="轮询间隔秒（默认 config live.poll_seconds）")
+    w.add_argument("--no-record", action="store_true", help="只通知不录制")
+    w.add_argument(
+        "--fanclub-id", action="append", dest="fanclub_id", help="只看指定 fanclubId，可重复"
+    )
+
+    r = sub.add_parser("record", help="手动录制指定卡片 / 当前在播流")
+    r.add_argument("--card-id", default=None, help="卡片 id")
+    r.add_argument("--fanclub-id", dest="fanclub_id", type=int, default=None, help="社区 id")
+    r.add_argument("--on-air", action="store_true", dest="on_air", help="自动找当前正在直播的流")
+
+    ex = sub.add_parser("export", help="导出离线 HTML 或 Markdown 归档")
+    ex.add_argument("--format", choices=("html", "md"), default="html", help="导出格式（默认 html）")
+    ex.add_argument("--out", default="./exports", help="输出目录（默认 ./exports）")
+    ex.add_argument("--fanclub-id", action="append", dest="fanclub_id", help="只导出指定 fanclubId，可重复")
+    ex.add_argument("--icon-only", action="store_true", help="群聊/话题板仅导出艺人或运营发言")
+    ex.add_argument("--no-chat", action="store_true", help="不导出群聊/Talk/话题板")
+    ex.add_argument("--no-timeline", action="store_true", help="不导出时间线")
+    ex.add_argument("--no-live", action="store_true", help="不导出直播录播")
+
+    doc = sub.add_parser("doctor", help="归档体检与空间占用分析")
+    doc.add_argument("--clean", action="store_true", help="清理残留 .part/.tmp 文件与空分片目录")
+    doc.add_argument("--mark-missing", action="store_true", help="将本地缺失的 ok 记录标记为待补拉")
     return p
 
 
@@ -200,6 +421,14 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_sync(cfg, args)
         if args.cmd == "fix-live":
             return cmd_fix_live(cfg, args)
+        if args.cmd == "watch":
+            return cmd_watch(cfg, args)
+        if args.cmd == "record":
+            return cmd_record(cfg, args)
+        if args.cmd == "export":
+            return cmd_export(cfg, args)
+        if args.cmd == "doctor":
+            return cmd_doctor(cfg, args)
         parser.error(f"unknown cmd {args.cmd}")
         return 2
     except ApiError as e:

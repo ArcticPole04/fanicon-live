@@ -8,7 +8,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from .util import to_rel_under_root
+from .util import MIN_MP4_BYTES, to_rel_under_root
 
 log = logging.getLogger("fanicon.db")
 
@@ -62,9 +62,26 @@ CREATE TABLE IF NOT EXISTS media_files (
     UNIQUE(url_fp, source, ref_id)
 );
 
+CREATE TABLE IF NOT EXISTS live_recordings (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    fanclub_id INTEGER NOT NULL,
+    card_id TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL DEFAULT '',
+    url TEXT NOT NULL DEFAULT '',
+    url_fp TEXT NOT NULL DEFAULT '',
+    local_path TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'recording',
+    error TEXT NOT NULL DEFAULT '',
+    bytes INTEGER NOT NULL DEFAULT 0,
+    started_at INTEGER NOT NULL DEFAULT 0,
+    finished_at INTEGER NOT NULL DEFAULT 0
+);
+
 CREATE INDEX IF NOT EXISTS idx_cards_fc ON cards(fanclub_id);
 CREATE INDEX IF NOT EXISTS idx_messages_fc ON messages(fanclub_id, source);
 CREATE INDEX IF NOT EXISTS idx_media_status ON media_files(status);
+CREATE INDEX IF NOT EXISTS idx_media_updated ON media_files(updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_live_card ON live_recordings(card_id, status);
 """
 
 
@@ -80,11 +97,26 @@ class Database:
         self.conn.execute("PRAGMA synchronous=NORMAL")
         self.conn.executescript(SCHEMA)
         self.conn.commit()
-        self.migrate_local_paths_to_relative()
+        # The path migration is a full-table scan; running it on every open was
+        # multiplied by each component that opens the DB (LiveTab, StatusWorker,
+        # SyncWorker), so record completion in meta and skip it afterwards.
+        # get_meta() runs the value through json.loads, so store a non-numeric
+        # marker: "1" would come back as int 1 and never match.
+        if self.get_meta("local_paths_relative") != "done":
+            try:
+                self.migrate_local_paths_to_relative()
+            except Exception as e:  # noqa: BLE001
+                log.warning("local path migration failed: %s", e)
+            else:
+                self.set_meta("local_paths_relative", "done")
 
     def close(self) -> None:
         with self._lock:
             self.conn.close()
+
+    def commit(self) -> None:
+        with self._lock:
+            self.conn.commit()
 
     def migrate_local_paths_to_relative(self) -> int:
         """Rewrite absolute local_path rows to paths relative to tool_root (portable across drives)."""
@@ -163,7 +195,7 @@ class Database:
             )
             self.conn.commit()
 
-    def upsert_card(self, card: dict, fanclub_id: int) -> None:
+    def upsert_card(self, card: dict, fanclub_id: int, *, commit: bool = True) -> None:
         cid = int(card.get("id"))
         locked = 1 if (
             card.get("isLocked") is True
@@ -192,9 +224,20 @@ class Database:
                     int(time.time()),
                 ),
             )
-            self.conn.commit()
+            if commit:
+                self.conn.commit()
 
-    def upsert_message(self, msg_id: str, source: str, fanclub_id: int, thread_id: str, msg_type, raw: dict) -> None:
+    def upsert_message(
+        self,
+        msg_id: str,
+        source: str,
+        fanclub_id: int,
+        thread_id: str,
+        msg_type,
+        raw: dict,
+        *,
+        commit: bool = True,
+    ) -> None:
         with self._lock:
             self.conn.execute(
                 """
@@ -217,7 +260,8 @@ class Database:
                     int(time.time()),
                 ),
             )
-            self.conn.commit()
+            if commit:
+                self.conn.commit()
 
     def upsert_media(
         self,
@@ -299,7 +343,7 @@ class Database:
             return False
         if p.suffix.lower() == ".m3u8" and p.stat().st_size < 20_000:
             return False
-        if p.suffix.lower() == ".mp4" and p.stat().st_size < 50_000:
+        if p.suffix.lower() == ".mp4" and p.stat().st_size < MIN_MP4_BYTES:
             return False
         return True
 
@@ -307,15 +351,201 @@ class Database:
         with self._lock:
             return self.conn.execute(sql, params).fetchall()
 
+    def list_recent_media(
+        self,
+        *,
+        since_ts: int | None = None,
+        limit: int = 200,
+        include_skipped: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Newest-first media rows joined with fanclub name for the GUI recent-sync tab."""
+        status_clause = "" if include_skipped else "m.status IN ('ok', 'fail')"
+        with self._lock:
+            if since_ts is not None and int(since_ts) > 0:
+                where = f"m.updated_at >= ? AND {status_clause}" if status_clause else "m.updated_at >= ?"
+                rows = self.conn.execute(
+                    f"""
+                    SELECT m.id, m.source, m.fanclub_id,
+                           COALESCE(f.name, '') AS fanclub_name,
+                           m.ref_id, m.url, m.local_path, m.media_kind,
+                           m.status, m.error, m.updated_at
+                    FROM media_files m
+                    LEFT JOIN fanclubs f ON f.fanclub_id = m.fanclub_id
+                    WHERE {where}
+                    ORDER BY m.updated_at DESC, m.id DESC
+                    LIMIT ?
+                    """,
+                    (int(since_ts), int(limit)),
+                ).fetchall()
+            else:
+                where = f"WHERE {status_clause}" if status_clause else ""
+                rows = self.conn.execute(
+                    f"""
+                    SELECT m.id, m.source, m.fanclub_id,
+                           COALESCE(f.name, '') AS fanclub_name,
+                           m.ref_id, m.url, m.local_path, m.media_kind,
+                           m.status, m.error, m.updated_at
+                    FROM media_files m
+                    LEFT JOIN fanclubs f ON f.fanclub_id = m.fanclub_id
+                    {where}
+                    ORDER BY m.updated_at DESC, m.id DESC
+                    LIMIT ?
+                    """,
+                    (int(limit),),
+                ).fetchall()
+        return [dict(r) for r in rows]
+
+    def list_failed_media(
+        self,
+        *,
+        media_ids: list[int] | None = None,
+        limit: int = 500,
+    ) -> list[dict[str, Any]]:
+        """Return failed media rows joined with fanclub name and original created_at."""
+        if media_ids is not None:
+            ids = [int(x) for x in media_ids]
+            if not ids:
+                return []
+            placeholders = ",".join("?" for _ in ids)
+            sql = f"""
+                SELECT m.id, m.source, m.fanclub_id,
+                       COALESCE(f.name, '') AS fanclub_name,
+                       m.ref_id, m.url, m.url_fp, m.local_path, m.media_kind,
+                       m.status, m.error, m.updated_at,
+                       COALESCE(c.created_at, msg.created_at, '') AS ref_created_at
+                FROM media_files m
+                LEFT JOIN fanclubs f ON f.fanclub_id = m.fanclub_id
+                LEFT JOIN cards c ON m.source = 'timeline' AND m.ref_id GLOB '[0-9]*' AND c.id = CAST(m.ref_id AS INTEGER)
+                LEFT JOIN messages msg ON m.source IN ('group_chat', 'talk', 'topic') AND msg.id = m.ref_id
+                WHERE m.status = 'fail' AND m.id IN ({placeholders})
+                ORDER BY m.updated_at DESC, m.id DESC
+                LIMIT ?
+            """
+            params: tuple[Any, ...] = (*ids, int(limit))
+        else:
+            sql = """
+                SELECT m.id, m.source, m.fanclub_id,
+                       COALESCE(f.name, '') AS fanclub_name,
+                       m.ref_id, m.url, m.url_fp, m.local_path, m.media_kind,
+                       m.status, m.error, m.updated_at,
+                       COALESCE(c.created_at, msg.created_at, '') AS ref_created_at
+                FROM media_files m
+                LEFT JOIN fanclubs f ON f.fanclub_id = m.fanclub_id
+                LEFT JOIN cards c ON m.source = 'timeline' AND m.ref_id GLOB '[0-9]*' AND c.id = CAST(m.ref_id AS INTEGER)
+                LEFT JOIN messages msg ON m.source IN ('group_chat', 'talk', 'topic') AND msg.id = m.ref_id
+                WHERE m.status = 'fail'
+                ORDER BY m.updated_at DESC, m.id DESC
+                LIMIT ?
+            """
+            params = (int(limit),)
+        with self._lock:
+            rows = self.conn.execute(sql, params).fetchall()
+        return [dict(r) for r in rows]
+
+    # ---------------------------------------------------------- live records
+    def start_live_recording(
+        self,
+        *,
+        fanclub_id: int,
+        card_id: str,
+        title: str,
+        url: str,
+        url_fp: str,
+        local_path: str = "",
+    ) -> int:
+        with self._lock:
+            cur = self.conn.execute(
+                "INSERT INTO live_recordings"
+                " (fanclub_id, card_id, title, url, url_fp, local_path, status, started_at)"
+                " VALUES (?,?,?,?,?,?,'recording',?)",
+                (int(fanclub_id), str(card_id), title, url, url_fp, str(local_path or ""), int(time.time())),
+            )
+            self.conn.commit()
+            return int(cur.lastrowid or 0)
+
+    def finish_live_recording(
+        self,
+        rec_id: int,
+        *,
+        status: str,
+        local_path: str = "",
+        bytes: int = 0,
+        error: str = "",
+        finished_at: int | None = None,
+    ) -> None:
+        fin = int(time.time()) if finished_at is None else int(finished_at)
+        with self._lock:
+            self.conn.execute(
+                "UPDATE live_recordings SET status=?, local_path=?, bytes=?, error=?,"
+                " finished_at=? WHERE id=?",
+                (status, local_path, int(bytes), error[:500], fin, int(rec_id)),
+            )
+            self.conn.commit()
+
+    def live_already_recorded(self, card_id: str) -> bool:
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT 1 FROM live_recordings WHERE card_id=?"
+                " AND status IN ('completed','recording') LIMIT 1",
+                (str(card_id),),
+            ).fetchone()
+        return row is not None
+
+    def live_stats(self) -> dict[str, int]:
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT status, COUNT(*) AS n, COALESCE(SUM(bytes),0) AS b"
+                " FROM live_recordings GROUP BY status"
+            ).fetchall()
+        out: dict[str, int] = {}
+        for r in rows:
+            out[str(r["status"])] = int(r["n"])
+            out["bytes"] = out.get("bytes", 0) + int(r["b"] or 0)
+        return out
+
+    def list_live_recordings(self, limit: int = 200) -> list[dict[str, Any]]:
+        """Newest-first list for the GUI live table."""
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT id, fanclub_id, card_id, title, url, local_path, status, error,"
+                " bytes, started_at, finished_at"
+                " FROM live_recordings ORDER BY id DESC LIMIT ?",
+                (int(limit),),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def mark_live_interrupted(self) -> int:
+        """Rows left as 'recording' by a killed process become 'partial'.
+
+        Called on GUI start: if the app died mid-recording, the DB would keep
+        claiming the stream is still recording forever, which also makes
+        ``live_already_recorded`` refuse to retry that card.
+        """
+        with self._lock:
+            cur = self.conn.execute(
+                "UPDATE live_recordings SET status='partial', error=?,"
+                " finished_at=? WHERE status='recording'",
+                ("interrupted (app closed mid-recording)", int(time.time())),
+            )
+            self.conn.commit()
+            return int(cur.rowcount or 0)
+
     def fetchone(self, sql: str, params=()):
         with self._lock:
             return self.conn.execute(sql, params).fetchone()
 
+    # The retired /fan/cards route answered with one hardcoded placeholder card
+    # (id 999999999, body "update the app"). A sync that ran while the route was
+    # gated stored that id, which then became max_card_id() -> the incremental
+    # watermark -- and every real card is smaller, so "incremental" sync would
+    # return nothing forever. Skip the sentinel when computing the watermark.
+    SENTINEL_CARD_ID = 999999999
+
     def max_card_id(self, fanclub_id: int) -> int | None:
         with self._lock:
             row = self.conn.execute(
-                "SELECT MAX(id) AS m FROM cards WHERE fanclub_id=?",
-                (int(fanclub_id),),
+                "SELECT MAX(id) AS m FROM cards WHERE fanclub_id=? AND id<?",
+                (int(fanclub_id), self.SENTINEL_CARD_ID),
             ).fetchone()
         if not row or row["m"] is None:
             return None
