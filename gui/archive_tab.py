@@ -34,7 +34,7 @@ from PySide6.QtWidgets import (
 )
 
 from fanicon_archive.db import Database
-from fanicon_archive.search import SearchHit, SearchMedia, SearchQuery
+from fanicon_archive.search import SearchHit, SearchQuery
 
 from .doctor_panel import DoctorPanel
 from .widgets import make_card, make_hint, make_section_title, open_path as _open_path
