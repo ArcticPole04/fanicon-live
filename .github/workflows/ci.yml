@@ -9,6 +9,8 @@ on:
 jobs:
   test:
     runs-on: windows-latest
+    env:
+      PYTHONUTF8: "1"
     defaults:
       run:
         shell: pwsh
@@ -57,5 +59,4 @@ jobs:
       - name: Run offline test suite
         env:
           QT_QPA_PLATFORM: offscreen
-          PYTHONUTF8: "1"
         run: python run_tests.py
