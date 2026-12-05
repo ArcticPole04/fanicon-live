@@ -29,6 +29,7 @@ import requests
 from .cancel import CancelToken
 from .client import ApiError, FaniconClient, is_auth_error
 from .db import Database
+from .lock import PROCESS_OWNER_TOKEN
 from .media import find_ffmpeg
 from .util import ensure_dir, redact_url, resolve_under_root, safe_name, to_rel_under_root, url_fingerprint
 
@@ -265,6 +266,8 @@ class LiveRecorder:
             url=self.url,
             url_fp=url_fingerprint(self.url),
             local_path=rel_parts,
+            owner_pid=os.getpid(),
+            owner_token=PROCESS_OWNER_TOKEN,
         )
         rec = Recording(
             rec_id=rec_id,
@@ -1063,27 +1066,30 @@ class LiveWatcher:
         # watcher is running used to stay invisible until a restart.
         refresh_every = max(1, int(600 / max(1, self.poll_seconds)))
         cycle = 0
-        while not self.cancel.is_cancelled():
-            try:
-                self.poll_once(fanclubs)
-                self.stop_finished()
-            except InterruptedError:
-                break
-            except Exception as e:  # noqa: BLE001
-                log.warning("poll cycle error: %s", e)
-            cycle += 1
-            if cycle % refresh_every == 0:
-                fresh = self.fanclubs()
-                if fresh and [f["id"] for f in fresh] != [f["id"] for f in fanclubs]:
-                    log.info("community list changed: %s -> %s", len(fanclubs), len(fresh))
-                    fanclubs = fresh
-                    self._emit(type="watch_start", fanclubs=[f["name"] for f in fanclubs])
-            for _ in range(self.poll_seconds):
-                if self.cancel.is_cancelled():
+        try:
+            while not self.cancel.is_cancelled():
+                try:
+                    self.poll_once(fanclubs)
+                    self.stop_finished()
+                except InterruptedError:
                     break
-                time.sleep(1)
-        with self._lock:
-            active = list(self.recorders.values())
-        for rec in active:
-            rec.stop()
-        log.info("watch stopped")
+                except Exception as e:  # noqa: BLE001
+                    log.warning("poll cycle error: %s", e)
+                cycle += 1
+                if cycle % refresh_every == 0:
+                    fresh = self.fanclubs()
+                    if fresh and [f["id"] for f in fresh] != [f["id"] for f in fanclubs]:
+                        log.info("community list changed: %s -> %s", len(fanclubs), len(fresh))
+                        fanclubs = fresh
+                        self._emit(type="watch_start", fanclubs=[f["name"] for f in fanclubs])
+                if self.cancel.wait(self.poll_seconds):
+                    break
+        finally:
+            with self._lock:
+                active = list(self.recorders.values())
+            for rec in active:
+                try:
+                    rec.stop()
+                except Exception:  # noqa: BLE001
+                    pass
+            log.info("watch stopped")

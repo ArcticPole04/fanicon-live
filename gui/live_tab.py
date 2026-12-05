@@ -565,6 +565,7 @@ class LiveTab(QWidget):
         w.event.connect(self._on_event)
         w.done.connect(self._on_watch_done)
         w.failed.connect(self._on_failed)
+        w.finished.connect(lambda w_ref=w: self._clear_worker("watcher", w_ref))
         w.finished.connect(w.deleteLater)
         self.watcher = w
         self._auth_expired_flag = False
@@ -592,6 +593,7 @@ class LiveTab(QWidget):
         w.event.connect(self._on_event)
         w.done.connect(self._on_record_done)
         w.failed.connect(self._on_failed)
+        w.finished.connect(lambda w_ref=w: self._clear_worker("recorder", w_ref))
         w.finished.connect(w.deleteLater)
         self.recorder = w
         self._active_rec_flag = True
@@ -722,21 +724,30 @@ class LiveTab(QWidget):
         except Exception as e:  # noqa: BLE001
             QMessageBox.warning(self, "打开失败", str(e))
 
+    def _clear_worker(self, attr: str, worker: object) -> None:
+        if getattr(self, attr, None) is worker:
+            setattr(self, attr, None)
+
     # ------------------------------------------------------------------ lifecycle
     def shutdown(self) -> None:
         """Called from MainWindow.closeEvent so ffmpeg children are not orphaned."""
+        from .workers import retain_orphan_worker
+
         try:
             self._timer.stop()
         except Exception:  # noqa: BLE001
             pass
-        for w in (self.watcher, self.recorder):
+        for attr in ("watcher", "recorder"):
+            w = getattr(self, attr, None)
             if w is None:
                 continue
             try:
                 w.request_cancel()
-                w.wait(8000)
+                if w.isRunning() and not w.wait(5000):
+                    retain_orphan_worker(w)
             except Exception:  # noqa: BLE001
                 pass
+            setattr(self, attr, None)
         if self._db is not None:
             try:
                 self._db.close()

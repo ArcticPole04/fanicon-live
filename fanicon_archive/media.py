@@ -362,21 +362,17 @@ class MediaStore:
             self._partials.discard(Path(path))
 
     def cleanup_incomplete(self) -> int:
-        """Delete in-progress .part / .part.mp4 files (cancel or crash mid-download)."""
+        """Delete only tracked non-live .part / .part.mp4 files on cancel."""
         removed = 0
         with self._partials_lock:
             tracked = list(self._partials)
             self._partials.clear()
-        candidates = set(tracked)
-        try:
-            if self.root.exists():
-                for pat in ("**/*.part", "**/*.part.mp4", "**/*.part.tmp"):
-                    for p in self.root.glob(pat):
-                        candidates.add(p)
-        except Exception:
-            pass
-        for p in candidates:
+        live_root = (self.root / "_live").resolve()
+        for p in tracked:
             try:
+                rp = Path(p).resolve()
+                if rp == live_root or live_root in rp.parents:
+                    continue
                 if p.exists():
                     p.unlink()
                     removed += 1
@@ -554,11 +550,10 @@ class MediaStore:
                     break
                 if attempt < self.retries:
                     delay = min(1.5 * attempt, 5.0)
-                    waited = 0.0
-                    while waited < delay and not self.cancel.is_cancelled():
-                        step = min(0.2, delay - waited)
-                        time.sleep(step)
-                        waited += step
+                    if self.cancel.wait(delay):
+                        self.db.mark_media(fp, source, str(ref_id), status=cancel_status, error="用户取消")
+                        self._thread_state.last_outcome = "cancelled"
+                        self.cancel.check()
         self.db.mark_media(fp, source, str(ref_id), status="fail", error=last_err[:500])
         log.error("download give up: %s (%s)", url, last_err)
         self._thread_state.last_outcome = "fail"
@@ -650,9 +645,9 @@ class MediaStore:
                         log.warning("%s worker error: %s", tag, e)
             finally:
                 try:
-                    ex.shutdown(wait=False, cancel_futures=True)
+                    ex.shutdown(wait=True, cancel_futures=True)
                 except TypeError:
-                    ex.shutdown(wait=False)
+                    ex.shutdown(wait=True)
 
         http_n = self.http_workers if workers is None else max(1, int(workers))
         live_n = self.live_workers if workers is None else max(1, int(workers))
@@ -698,7 +693,9 @@ class MediaStore:
             headers: dict[str, str] = {}
             if offset > 0:
                 headers["Range"] = f"bytes={offset}-"
-            with session.get(url, stream=True, timeout=self.timeout, headers=headers) as r:
+            self.cancel.check()
+            req_timeout = (min(15.0, float(self.timeout)), float(self.timeout))
+            with session.get(url, stream=True, timeout=req_timeout, headers=headers) as r:
                 if offset > 0 and r.status_code == 206:
                     crange = r.headers.get("Content-Range") or ""
                     cm = re.match(r"bytes\s+(\d+)-(\d+)/(\d+|\*)", crange, re.IGNORECASE)

@@ -33,8 +33,9 @@ class ApiError(RuntimeError):
 
 
 class FaniconClient:
-    def __init__(self, cfg: dict):
+    def __init__(self, cfg: dict, *, cancel: Any = None):
         self.cfg = cfg
+        self.cancel = cancel
         self.session = requests.Session()
         self.session.headers.update(
             {
@@ -139,7 +140,11 @@ class FaniconClient:
             now = time.monotonic()
             wait = self.rate - (now - self._last_req)
             if wait > 0:
-                time.sleep(wait)
+                if self.cancel is not None and hasattr(self.cancel, "wait"):
+                    if self.cancel.wait(wait):
+                        self.cancel.check()
+                else:
+                    time.sleep(wait)
             self._last_req = time.monotonic()
 
     def refresh_csrf(self) -> str:
@@ -195,7 +200,12 @@ class FaniconClient:
                             attempt,
                             retries,
                         )
-                        sleep_rate(min(2.0 * attempt, 6.0))
+                        backoff = min(2.0 * attempt, 6.0)
+                        if self.cancel is not None and hasattr(self.cancel, "wait"):
+                            if self.cancel.wait(backoff):
+                                self.cancel.check()
+                        else:
+                            sleep_rate(backoff)
                         continue
                     raise ApiError(f"HTTP {r.status_code}: {r.text[:200]}", code=r.status_code)
                 # some endpoints return 401 json

@@ -30,6 +30,10 @@ class CancelToken:
     def is_cancelled(self) -> bool:
         return self._ev.is_set()
 
+    def wait(self, timeout: float) -> bool:
+        """Sleep up to ``timeout`` seconds, waking immediately on cancel."""
+        return self._ev.wait(timeout=max(0.0, float(timeout)))
+
     def check(self) -> None:
         if self._ev.is_set():
             raise InterruptedError("用户取消")

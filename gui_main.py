@@ -15,6 +15,7 @@ def main() -> int:
     # Two windows used to be allowed, and both wrote the same sqlite.db /
     # config.yaml / gui_prefs.json. Acquire before importing gui.app: the lock
     # needs no QApplication, so a second launch fails fast and silently.
+    from fanicon_archive.lock import DataDirWriteLock, WriteLockError
     from gui.paths import app_root
     from gui.single_instance import acquire, show_conflict, try_activate_existing
 
@@ -31,11 +32,20 @@ def main() -> int:
         show_conflict(info)
         return 0
 
+    write_lock = DataDirWriteLock(root, role="gui")
+    try:
+        write_lock.acquire()
+    except WriteLockError as e:
+        lock.unlock()
+        show_conflict({"pid": e.holder_pid, "host": e.holder_role, "path": str(e.lock_path)})
+        return 0
+
     try:
         from gui.app import run
 
         return run()
     finally:
+        write_lock.release()
         lock.unlock()
 
 

@@ -9,6 +9,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from .lock import PROCESS_OWNER_TOKEN, is_pid_alive
 from .util import MIN_MP4_BYTES, to_rel_under_root
 
 log = logging.getLogger("fanicon.db")
@@ -551,13 +552,25 @@ class Database:
         url: str,
         url_fp: str,
         local_path: str = "",
+        owner_pid: int = 0,
+        owner_token: str = "",
     ) -> int:
         with self._lock:
             cur = self.conn.execute(
                 "INSERT INTO live_recordings"
-                " (fanclub_id, card_id, title, url, url_fp, local_path, status, started_at)"
-                " VALUES (?,?,?,?,?,?,'recording',?)",
-                (int(fanclub_id), str(card_id), title, url, url_fp, str(local_path or ""), int(time.time())),
+                " (fanclub_id, card_id, title, url, url_fp, local_path, status, started_at, owner_pid, owner_token)"
+                " VALUES (?,?,?,?,?,?,'recording',?,?,?)",
+                (
+                    int(fanclub_id),
+                    str(card_id),
+                    title,
+                    url,
+                    url_fp,
+                    str(local_path or ""),
+                    int(time.time()),
+                    int(owner_pid or 0),
+                    str(owner_token or ""),
+                ),
             )
             self.conn.commit()
             return int(cur.lastrowid or 0)
@@ -613,18 +626,43 @@ class Database:
             ).fetchall()
         return [dict(r) for r in rows]
 
-    def mark_live_interrupted(self) -> int:
-        """Rows left as 'recording' by a killed process become 'partial'.
+    def mark_live_interrupted(self, *, current_token: str | None = None, force: bool = False) -> int:
+        """Rows left as 'recording' by a dead process become 'partial'.
 
-        Called on GUI start: if the app died mid-recording, the DB would keep
-        claiming the stream is still recording forever, which also makes
-        ``live_already_recorded`` refuse to retry that card.
+        Respects active owners: rows belonging to ``current_token`` or to an
+        alive ``owner_pid`` are left untouched unless ``force=True``.
         """
+        now = int(time.time())
         with self._lock:
+            if force:
+                cur = self.conn.execute(
+                    "UPDATE live_recordings SET status='partial', error=?,"
+                    " finished_at=? WHERE status='recording'",
+                    ("interrupted (app closed mid-recording)", now),
+                )
+                self.conn.commit()
+                return int(cur.rowcount or 0)
+
+            rows = self.conn.execute(
+                "SELECT id, owner_pid, owner_token FROM live_recordings WHERE status='recording'"
+            ).fetchall()
+            tok = current_token or PROCESS_OWNER_TOKEN
+            to_fix: list[int] = []
+            for r in rows:
+                row_tok = str(r["owner_token"] or "")
+                row_pid = int(r["owner_pid"] or 0)
+                if row_tok and row_tok == tok:
+                    continue
+                if row_pid > 0 and is_pid_alive(row_pid):
+                    continue
+                to_fix.append(int(r["id"]))
+            if not to_fix:
+                return 0
+            placeholders = ",".join("?" for _ in to_fix)
             cur = self.conn.execute(
-                "UPDATE live_recordings SET status='partial', error=?,"
-                " finished_at=? WHERE status='recording'",
-                ("interrupted (app closed mid-recording)", int(time.time())),
+                f"UPDATE live_recordings SET status='partial', error=?, finished_at=? "
+                f"WHERE id IN ({placeholders}) AND status='recording'",
+                ("interrupted (app closed mid-recording)", now, *to_fix),
             )
             self.conn.commit()
             return int(cur.rowcount or 0)

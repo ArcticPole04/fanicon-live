@@ -529,6 +529,8 @@ class ArchiveTab(QWidget):
 
     # ------------------------------------------------------------------ lifecycle
     def shutdown(self) -> None:
+        from .workers import retain_orphan_worker
+
         if hasattr(self, "doctor_panel"):
             self.doctor_panel.shutdown()
         for w in list(self._active_search_workers):
@@ -538,8 +540,8 @@ class ArchiveTab(QWidget):
                 except Exception:  # noqa: BLE001
                     pass
             try:
-                if w.isRunning():
-                    w.wait(1500)
+                if w.isRunning() and not w.wait(1500):
+                    retain_orphan_worker(w)
             except RuntimeError:
                 pass
         self._active_search_workers.clear()

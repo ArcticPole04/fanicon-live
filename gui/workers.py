@@ -13,6 +13,32 @@ from fanicon_archive.cancel import CancelToken
 
 log = logging.getLogger("fanicon.gui")
 
+_ORPHAN_WORKERS: set[QThread] = set()
+
+
+def retain_orphan_worker(worker: QThread | None) -> None:
+    """Keep a still-running QThread alive until ``finished`` fires."""
+    if worker is None:
+        return
+    try:
+        if not worker.isRunning():
+            return
+    except RuntimeError:
+        return
+    _ORPHAN_WORKERS.add(worker)
+
+    def _release(w=worker) -> None:
+        _ORPHAN_WORKERS.discard(w)
+        try:
+            w.deleteLater()
+        except RuntimeError:
+            pass
+
+    try:
+        worker.finished.connect(_release)
+    except RuntimeError:
+        _ORPHAN_WORKERS.discard(worker)
+
 
 class BaseWorker(QThread):
     """Background job base. Emits ok/fail; never touches Qt widgets directly."""

@@ -151,6 +151,8 @@ class TestFeatures123(unittest.TestCase):
             rec_obj.parts_dir.mkdir(parents=True, exist_ok=True)
             (rec_obj.parts_dir / "part_0000.ts").write_bytes(b"T" * 15000)
             (rec_obj.parts_dir / "part_0001.ts").write_bytes(b"S" * 15000)
+            db.conn.execute("UPDATE live_recordings SET owner_pid=999999, owner_token='crashed-proc'")
+            db.conn.commit()
             db.mark_live_interrupted()
 
             partial_row = db.list_live_recordings()[0]

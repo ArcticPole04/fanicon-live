@@ -10,6 +10,7 @@ from pathlib import Path
 from fanicon_archive.client import ApiError, FaniconClient
 from fanicon_archive.config import load_config
 from fanicon_archive.db import Database
+from fanicon_archive.lock import DataDirWriteLock, WriteLockError
 from fanicon_archive.media import MediaStore
 from fanicon_archive.sync import Syncer
 
@@ -429,19 +430,30 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "status":
             return cmd_status(cfg)
         if args.cmd == "sync":
-            return cmd_sync(cfg, args)
+            with DataDirWriteLock(Path(cfg["_root"]), role="cli:sync"):
+                return cmd_sync(cfg, args)
         if args.cmd == "fix-live":
-            return cmd_fix_live(cfg, args)
+            with DataDirWriteLock(Path(cfg["_root"]), role="cli:fix-live"):
+                return cmd_fix_live(cfg, args)
         if args.cmd == "watch":
-            return cmd_watch(cfg, args)
+            with DataDirWriteLock(Path(cfg["_root"]), role="cli:watch"):
+                return cmd_watch(cfg, args)
         if args.cmd == "record":
-            return cmd_record(cfg, args)
+            with DataDirWriteLock(Path(cfg["_root"]), role="cli:record"):
+                return cmd_record(cfg, args)
         if args.cmd == "export":
             return cmd_export(cfg, args)
         if args.cmd == "doctor":
+            if getattr(args, "clean", False) or getattr(args, "mark_missing", False) or getattr(args, "recover_cancelled", False):
+                with DataDirWriteLock(Path(cfg["_root"]), role="cli:doctor"):
+                    return cmd_doctor(cfg, args)
             return cmd_doctor(cfg, args)
         parser.error(f"unknown cmd {args.cmd}")
         return 2
+    except WriteLockError as e:
+        logging.getLogger("fanicon").error("%s", e)
+        print(f"错误: {e}", file=sys.stderr)
+        return 3
     except ApiError as e:
         logging.getLogger("fanicon").error("%s", e)
         print(f"错误: {e}", file=sys.stderr)

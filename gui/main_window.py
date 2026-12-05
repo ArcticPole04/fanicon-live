@@ -53,6 +53,7 @@ from .single_instance import WakeServer
 from .styles import LOG_COLORS, stylesheet_for
 from .tabs_about import build_about_tab
 from .tabs_account import build_account_tab
+from .workers import retain_orphan_worker
 from .tabs_settings import build_settings_tab
 from .tabs_sync import build_sync_tab
 from .tray import TrayController, make_app_icon
@@ -1851,7 +1852,8 @@ class MainWindow(QMainWindow):
             if w is not None:
                 try:
                     w.request_cancel()
-                    w.wait(1500)
+                    if w.isRunning() and not w.wait(1500):
+                        retain_orphan_worker(w)
                 except RuntimeError:
                     pass
             self._worker = None
@@ -1893,17 +1895,16 @@ class MainWindow(QMainWindow):
                     pass
             try:
                 pw.request_cancel()
-                if pw.isRunning():
-                    pw.wait(3000)
-                if not pw.isRunning():
-                    self._proxy_worker = None
+                if pw.isRunning() and not pw.wait(3000):
+                    retain_orphan_worker(pw)
+                self._proxy_worker = None
             except RuntimeError:
                 self._proxy_worker = None
         sw = self._status_worker
         if sw is not None:
             try:
-                if sw.isRunning():
-                    sw.wait(1000)
+                if sw.isRunning() and not sw.wait(1000):
+                    retain_orphan_worker(sw)
             except RuntimeError:
                 pass
             self._status_worker = None
