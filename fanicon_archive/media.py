@@ -871,6 +871,8 @@ class MediaStore:
                 # while -timeout exits before opening the input.
                 "-rw_timeout",
                 "30000000",
+                "-protocol_whitelist",
+                "file,http,https,tcp,tls,crypto",
             ]
             env = os.environ.copy()
             if use_proxy and proxy_url:
@@ -906,6 +908,18 @@ class MediaStore:
             err_buf: list[str] = []
             last_log = 0.0
             last_time_pos = ""
+            hls_max_sec = max(60, int((self.cfg.get("download") or {}).get("hls_timeout_sec") or 7200))
+            timed_out = False
+
+            def _on_hls_timeout() -> None:
+                nonlocal timed_out
+                timed_out = True
+                log.warning("ffmpeg HLS wall-clock timeout after %ss: %s", hls_max_sec, url)
+                self.cancel.kill_child(proc)
+
+            timer = threading.Timer(hls_max_sec, _on_hls_timeout)
+            timer.daemon = True
+            timer.start()
             try:
                 assert proc.stderr is not None
                 # ffmpeg stats use \r; read char-buffered chunks
@@ -946,7 +960,10 @@ class MediaStore:
                             last_log = now
                 rc = proc.wait()
             finally:
+                timer.cancel()
                 self.cancel.unregister(proc)
+            if timed_out:
+                return -1, f"ffmpeg HLS wall-clock timeout after {hls_max_sec}s"
             if self.cancel.is_cancelled():
                 raise InterruptedError("用户取消")
             sz = tmp.stat().st_size if tmp.exists() else 0

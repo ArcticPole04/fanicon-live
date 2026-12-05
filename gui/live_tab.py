@@ -50,6 +50,7 @@ _STATUS_TEXT = {
     "recording": "录制中",
     "completed": "完成",
     "partial": "部分",
+    "stopped": "已停止",
     "failed": "失败",
 }
 

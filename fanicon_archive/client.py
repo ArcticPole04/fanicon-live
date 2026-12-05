@@ -354,16 +354,22 @@ class FaniconClient:
         """
         data = self.get_timeline(fanclub_id)
         cards = list(data.get("cards") or [])
-        seen = set()
+        seen: set[Any] = set()
+        seen_cursors: set[Any] = set()
         pages = 0
+        old_streak = 0
         while cards:
             pages += 1
             hit_water = False
+            page_new = 0
+            page_added = 0
+            page_old_seen = False
             for c in cards:
                 cid = c.get("id")
                 if cid in seen:
                     continue
                 seen.add(cid)
+                page_added += 1
                 # Defensive: never surface the app-upgrade placeholder as content.
                 if str(cid) == "999999999":
                     log.debug("skipping placeholder card 999999999 (app upgrade gate)")
@@ -371,18 +377,27 @@ class FaniconClient:
                 if stop_at_id is not None and cid is not None:
                     try:
                         if int(cid) <= int(stop_at_id):
-                            hit_water = True
-                            break
+                            old_streak += 1
+                            page_old_seen = True
+                            if old_streak >= 5:
+                                hit_water = True
+                                break
+                            continue
                     except (TypeError, ValueError):
                         pass
+                old_streak = 0
+                page_new += 1
                 yield c
-            if hit_water:
+            if hit_water or (stop_at_id is not None and page_old_seen and page_new == 0):
                 break
             if page_limit and pages >= page_limit:
                 break
             last_id = cards[-1].get("id")
-            if last_id is None:
+            if last_id is None or last_id in seen_cursors or page_added == 0:
+                if last_id in seen_cursors:
+                    log.warning("iter_cards fanclub=%s cursor stalled at maxId=%s, stopping", fanclub_id, last_id)
                 break
+            seen_cursors.add(last_id)
             data = self.get_timeline(fanclub_id, max_id=last_id)
             cards = list(data.get("cards") or [])
             if not cards:

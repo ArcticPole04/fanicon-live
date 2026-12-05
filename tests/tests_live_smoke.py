@@ -76,10 +76,10 @@ def test_record_and_merge() -> None:
 
         row = db.fetchone("SELECT * FROM live_recordings WHERE id=?", (rec.rec.rec_id,))
         print(f"[after stop] status={row['status']} bytes={row['bytes']} path={row['local_path']}")
-        assert row["status"] in {"completed", "partial"}, f"unexpected status {row['status']}"
+        assert row["status"] in {"completed", "partial", "stopped"}, f"unexpected status {row['status']}"
         assert int(row["bytes"]) > 0
 
-        if row["status"] == "completed":
+        if row["local_path"].endswith(".mp4"):
             out = tmp / row["local_path"]
             assert out.exists(), f"mp4 missing at {out}"
             leftovers = list(rec.parts_dir.glob("part_*.ts"))

@@ -437,10 +437,13 @@ class Syncer:
         else:
             log.info("timeline %s full scan (no watermark)", name)
         n = 0
+        seen_cids: set[str] = set()
         try:
             for card in self.client.iter_cards(fid, stop_at_id=stop_at):
                 self._check()
                 n += 1
+                if card.get("id") is not None:
+                    seen_cids.add(str(card.get("id")))
                 self.db.upsert_card(card, fid, commit=False)
                 self._download_card_media(fc, card)
                 if n % 20 == 0:
@@ -451,6 +454,24 @@ class Syncer:
                         message=f"时间线 {name}: 已扫 {n} 条",
                         cards_scanned=n,
                     )
+            if not self.full and self._want_timeline_kind("live"):
+                for pending_card in self.db.list_recent_live_cards_without_replay(fid, days=7):
+                    self._check()
+                    pcid = str(pending_card["id"])
+                    if pcid in seen_cids:
+                        continue
+                    try:
+                        detail = self.client.get_card(int(pcid), fid)
+                    except InterruptedError:
+                        raise
+                    except Exception as e:
+                        log.debug("recheck live replay %s: %s", pcid, e)
+                        continue
+                    if isinstance(detail, dict) and detail.get("id") is not None:
+                        self.db.upsert_card(detail, fid, commit=False)
+                        dmedia = detail.get("media") or {}
+                        if isinstance(dmedia, dict) and dmedia.get("fileUrl"):
+                            self._download_card_media(fc, detail)
         finally:
             self.db.commit()
         self._flush_jobs(label=f"timeline-{name}")
@@ -527,6 +548,8 @@ class Syncer:
             if not media.get("fileUrl"):
                 try:
                     detail = self.client.get_card(int(cid), fid)
+                    if isinstance(detail, dict) and detail.get("id") is not None:
+                        self.db.upsert_card(detail, fid, commit=False)
                     dmedia = (detail.get("media") if isinstance(detail, dict) else None) or detail or {}
                     if isinstance(dmedia, dict) and dmedia.get("media"):
                         dmedia = dmedia["media"]
@@ -558,6 +581,8 @@ class Syncer:
                 try:
                     detail = self.client.get_card(int(cid), fid)
                     d = detail if isinstance(detail, dict) else {}
+                    if d.get("id") is not None:
+                        self.db.upsert_card(d, fid, commit=False)
                     dmedia = d.get("media") or {}
                     pull(dmedia.get("fileUrl"), "live", "live")
                     pull(dmedia.get("playbackUrl"), "live", "live")

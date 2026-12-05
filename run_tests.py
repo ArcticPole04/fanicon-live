@@ -45,6 +45,7 @@ OFFLINE_SCRIPTS = [
     "tests_last_sync_label.py",
     "tests_bat_scripts.py",
     "tests_lifecycle_locks.py",
+    "tests_live_and_timeline_p2d.py",
 ]
 
 INTEGRATION_SCRIPTS = [

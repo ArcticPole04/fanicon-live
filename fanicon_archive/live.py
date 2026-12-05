@@ -17,6 +17,7 @@ already see, and records the URL the API already handed us.
 
 import logging
 import os
+import shutil
 import subprocess
 import threading
 import time
@@ -212,6 +213,8 @@ class Recording:
     stop_ev: threading.Event = field(default_factory=threading.Event)
     thread: threading.Thread | None = None
     error: str = ""
+    stop_reason: str = ""
+    last_rc: int | None = None
 
 
 class LiveRecorder:
@@ -240,6 +243,7 @@ class LiveRecorder:
         self.segment_seconds = max(2, int(live_cfg.get("segment_seconds") or 10))
         self.max_bytes = int(live_cfg.get("max_bytes") or 0)
         self.max_seconds = int(live_cfg.get("max_record_seconds") or 0)
+        self.stall_timeout = max(30, int(live_cfg.get("stall_timeout_sec") or 120))
         if not self.ffmpeg:
             # Popen([None, ...]) otherwise dies as a bare "spawn failed" and the
             # user has no idea that ffmpeg simply is not on PATH.
@@ -299,6 +303,10 @@ class LiveRecorder:
             "1",
             "-reconnect_delay_max",
             "15",
+            "-rw_timeout",
+            "30000000",
+            "-protocol_whitelist",
+            "file,http,https,tcp,tls,crypto",
             "-i",
             self.url,
             "-c",
@@ -338,6 +346,8 @@ class LiveRecorder:
 
     def _attempt(self, rec: Recording, *, use_proxy: bool) -> int:
         """Run ffmpeg once; return the bytes captured (0 means nothing usable)."""
+        rec.stop_reason = ""
+        rec.last_rc = None
         cmd = self._cmd(rec)
         env = os.environ.copy()
         px = self.cfg.get("proxy") or {}
@@ -392,23 +402,40 @@ class LiveRecorder:
             # Wall-clock deadline as well as ffmpeg's own -t: -t counts media time,
             # so a stalled stream (no packets arriving) would never hit the limit.
             deadline = (time.monotonic() + self.max_seconds) if self.max_seconds > 0 else 0.0
+            last_bytes = _dir_size(self.parts_dir)
+            last_growth = time.monotonic()
             while proc.poll() is None:
                 if rec.stop_ev.is_set() or self.cancel.is_cancelled():
+                    rec.stop_reason = "manual_stop"
                     _terminate(proc)
                     break
                 if deadline and time.monotonic() >= deadline:
                     log.info("max_record_seconds reached (wall clock), stopping card=%s", self.card_id)
+                    rec.stop_reason = "limit_seconds"
                     _terminate(proc)
                     break
-                if self.max_bytes > 0:
-                    try:
-                        if _dir_size(self.parts_dir) > self.max_bytes:
-                            log.info("max_bytes reached, stopping card=%s", self.card_id)
-                            _terminate(proc)
-                            break
-                    except OSError:
-                        pass
-                time.sleep(1.0)
+                try:
+                    cur_bytes = _dir_size(self.parts_dir)
+                except OSError:
+                    cur_bytes = last_bytes
+                if self.max_bytes > 0 and cur_bytes > self.max_bytes:
+                    log.info("max_bytes reached, stopping card=%s", self.card_id)
+                    rec.stop_reason = "limit_bytes"
+                    _terminate(proc)
+                    break
+                if cur_bytes > last_bytes:
+                    last_bytes = cur_bytes
+                    last_growth = time.monotonic()
+                elif time.monotonic() - last_growth >= self.stall_timeout:
+                    log.warning("stream stalled for %ss, stopping card=%s", self.stall_timeout, self.card_id)
+                    rec.stop_reason = "stall_timeout"
+                    rec.error = f"stream stalled for {self.stall_timeout}s"
+                    _terminate(proc)
+                    break
+                if rec.stop_ev.wait(timeout=0.5):
+                    rec.stop_reason = "manual_stop"
+                    _terminate(proc)
+                    break
         finally:
             try:
                 if proc.poll() is None:
@@ -422,6 +449,9 @@ class LiveRecorder:
                     pass
             except OSError:
                 pass
+            rec.last_rc = proc.returncode
+            if not rec.stop_reason:
+                rec.stop_reason = "eof" if proc.returncode == 0 else "error_exit"
             if registered:
                 self.cancel.unregister(proc)
             if proc.stderr is not None:
@@ -467,9 +497,13 @@ class LiveRecorder:
         parts = sorted(self.parts_dir.glob("part_*.ts"))
         total = sum(p.stat().st_size for p in parts if p.exists())
         if not parts or total < 200 * 1024:
-            self._status = "failed"
+            self._status = "stopped" if rec.stop_reason == "manual_stop" else "failed"
             self.db.finish_live_recording(
-                rec.rec_id, status="failed", error=rec.error or "no data", bytes=total
+                rec.rec_id,
+                status=self._status,
+                error=rec.error or ("manual stop" if self._status == "stopped" else "no data"),
+                bytes=total,
+                stop_reason=rec.stop_reason,
             )
             log.warning("live record empty card=%s (%s bytes)", self.card_id, total)
             return
@@ -491,17 +525,27 @@ class LiveRecorder:
                 self.parts_dir.rmdir()
             except OSError:
                 pass
-        self._status = "completed" if merged else "partial"
+        if rec.stop_reason == "manual_stop":
+            self._status = "stopped"
+        elif rec.stop_reason in {"limit_seconds", "limit_bytes", "error_exit", "stall_timeout"}:
+            self._status = "partial"
+        elif rec.stop_reason == "eof" and merged:
+            self._status = "completed"
+        else:
+            self._status = "completed" if (merged and not rec.stop_reason) else "partial"
         self.db.finish_live_recording(
             rec.rec_id,
             status=self._status,
             local_path=to_rel_under_root(merged or self.parts_dir, Path(self.cfg.get("_root") or ".")),
             bytes=final_bytes,
             error="" if merged else (rec.error or "merge failed, parts kept"),
+            stop_reason=rec.stop_reason,
         )
         log.info(
-            "live record done card=%s | %.1fMB | %s",
+            "live record done card=%s status=%s reason=%s | %.1fMB | %s",
             self.card_id,
+            self._status,
+            rec.stop_reason or "-",
             final_bytes / 1048576,
             "mp4" if merged else "ts parts kept",
         )
@@ -574,6 +618,47 @@ def _unique_live_out_path(live_root: Path, title: str, card_id: str) -> Path:
     return candidate
 
 
+def _probe_mp4_clean(ffmpeg: str, path: Path) -> tuple[bool, str]:
+    """Verify a merged MP4 has a valid demuxable duration via ffprobe."""
+    if not path.exists():
+        return False, "missing output file"
+    probe: str | None = None
+    try:
+        p = Path(ffmpeg)
+        cand = p.with_name("ffprobe" + p.suffix)
+        if cand.exists():
+            probe = str(cand)
+        elif p.suffix.lower() == ".exe":
+            for alt in ("ffprobe.exe", "ffprobe"):
+                c2 = p.with_name(alt)
+                if c2.exists():
+                    probe = str(c2)
+                    break
+    except OSError:
+        pass
+    if not probe:
+        probe = shutil.which("ffprobe")
+    if not probe:
+        return True, ""
+    try:
+        r = subprocess.run(
+            [probe, "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(path)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=180,
+            **_hidden_kwargs(),
+        )
+    except Exception as e:  # noqa: BLE001
+        return True, f"ffprobe unavailable: {e}"
+    dur = (r.stdout or "").strip()
+    err = (r.stderr or "").strip()
+    if r.returncode != 0 or not dur or dur.startswith("N/A"):
+        return False, err[:300] or f"ffprobe rc={r.returncode} no duration"
+    return True, err[:300]
+
+
 def _concat_ts_to_mp4(
     ffmpeg: str,
     parts: list[Path],
@@ -599,123 +684,120 @@ def _concat_ts_to_mp4(
         log.warning("concat list failed: %s", e)
         return None
     tmp = out.with_suffix(".part.mp4")
-    if tmp.exists():
-        tmp.unlink()
-    cmd = [
-        ffmpeg,
-        "-y",
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-f",
-        "concat",
-        "-safe",
-        "0",
-        "-i",
-        str(lst),
-        "-c",
-        "copy",
-        "-bsf:a",
-        "aac_adtstoasc",
-        "-movflags",
-        "+faststart",
-        str(tmp),
+
+    codec_modes = [
+        ["-c", "copy", "-bsf:a", "aac_adtstoasc", "-movflags", "+faststart"],
+        ["-c:v", "copy", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart"],
     ]
-    try:
-        proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            **_hidden_kwargs(),
-        )
-    except Exception as e:  # noqa: BLE001
-        log.warning("merge spawn failed: %s", e)
-        return None
 
-    registered = False
-    err_chunks: list[bytes] = []
-
-    def _drain_stderr() -> None:
-        if proc.stderr is None:
-            return
+    for extra_args in codec_modes:
+        if tmp.exists():
+            tmp.unlink()
+        cmd = [
+            ffmpeg,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-protocol_whitelist",
+            "file,concat",
+            "-f",
+            "concat",
+            "-safe",
+            "0",
+            "-i",
+            str(lst),
+            *extra_args,
+            str(tmp),
+        ]
         try:
-            err_chunks.append(proc.stderr.read() or b"")
-        except Exception:  # noqa: BLE001
-            pass
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                **_hidden_kwargs(),
+            )
+        except Exception as e:  # noqa: BLE001
+            log.warning("merge spawn failed: %s", e)
+            return None
 
-    t_err = threading.Thread(target=_drain_stderr, daemon=True)
-    t_err.start()
-    cleanup_tmp = False
-    try:
-        if cancel is not None:
-            cancel.register(proc)
-            registered = True
-        deadline = time.monotonic() + 3600.0
-        while proc.poll() is None:
-            if cancel is not None and cancel.is_cancelled():
-                cleanup_tmp = True
-                _terminate(proc)
-                raise InterruptedError("用户取消")
-            if time.monotonic() >= deadline:
-                cleanup_tmp = True
-                _terminate(proc)
-                log.warning("merge timed out after 3600s")
-                return None
-            time.sleep(0.2)
-        rc = proc.returncode
-    except InterruptedError:
-        cleanup_tmp = True
-        raise
-    finally:
-        if registered and cancel is not None:
-            cancel.unregister(proc)
-        try:
-            if proc.poll() is None:
-                _terminate(proc)
-            proc.wait(timeout=5)
-        except (subprocess.TimeoutExpired, OSError):
+        registered = False
+        err_chunks: list[bytes] = []
+
+        def _drain_stderr() -> None:
+            if proc.stderr is None:
+                return
             try:
-                proc.kill()
-                proc.wait(timeout=3)
+                err_chunks.append(proc.stderr.read() or b"")
+            except Exception:  # noqa: BLE001
+                pass
+
+        t_err = threading.Thread(target=_drain_stderr, daemon=True)
+        t_err.start()
+        cleanup_tmp = False
+        try:
+            if cancel is not None:
+                cancel.register(proc)
+                registered = True
+            deadline = time.monotonic() + 3600.0
+            while proc.poll() is None:
+                if cancel is not None and cancel.is_cancelled():
+                    cleanup_tmp = True
+                    _terminate(proc)
+                    raise InterruptedError("用户取消")
+                if time.monotonic() >= deadline:
+                    cleanup_tmp = True
+                    _terminate(proc)
+                    log.warning("merge timed out after 3600s")
+                    return None
+                time.sleep(0.2)
+            rc = proc.returncode
+        except InterruptedError:
+            cleanup_tmp = True
+            raise
+        finally:
+            if registered and cancel is not None:
+                cancel.unregister(proc)
+            try:
+                if proc.poll() is None:
+                    _terminate(proc)
+                proc.wait(timeout=5)
             except (subprocess.TimeoutExpired, OSError):
-                pass
-        if proc.stderr is not None:
-            try:
-                proc.stderr.close()
-            except OSError:
-                pass
-        t_err.join(timeout=2.0)
-        if cleanup_tmp:
-            try:
-                tmp.unlink(missing_ok=True)
-            except OSError:
-                pass
+                try:
+                    proc.kill()
+                    proc.wait(timeout=3)
+                except (subprocess.TimeoutExpired, OSError):
+                    pass
+            if proc.stderr is not None:
+                try:
+                    proc.stderr.close()
+                except OSError:
+                    pass
+            t_err.join(timeout=2.0)
+            if cleanup_tmp:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
-    stderr_bytes = b"".join(err_chunks)
-    if rc != 0:
-        log.warning("merge failed rc=%s: %s", rc, stderr_bytes[-400:])
-        try:
+        stderr_bytes = b"".join(err_chunks)
+        if rc != 0 or not tmp.exists() or tmp.stat().st_size < min_bytes:
+            log.warning("merge attempt rc=%s size=%s: %s", rc, tmp.stat().st_size if tmp.exists() else 0, stderr_bytes[-400:])
             tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
-        return None
-    if not tmp.exists():
-        log.warning("merge produced no output (rc=0): %s", stderr_bytes[-400:])
-        return None
-    if tmp.stat().st_size < min_bytes:
-        log.warning(
-            "merge output too small (%s bytes, rc=0); keeping ts parts",
-            tmp.stat().st_size,
-        )
-        tmp.unlink(missing_ok=True)
-        return None
-    try:
-        tmp.replace(out)
-    except OSError as e:
-        log.warning("merge rename failed: %s", e)
-        tmp.unlink(missing_ok=True)
-        return None
-    return out
+            continue
+        ok_probe, why_probe = _probe_mp4_clean(ffmpeg, tmp)
+        if not ok_probe:
+            log.warning("merge ffprobe rejected output: %s", why_probe)
+            tmp.unlink(missing_ok=True)
+            continue
+        try:
+            tmp.replace(out)
+        except OSError as e:
+            log.warning("merge rename failed: %s", e)
+            tmp.unlink(missing_ok=True)
+            return None
+        return out
+    return None
 
 
 def find_parts_dir_for_recording(
@@ -901,6 +983,10 @@ class LiveWatcher:
         self.auto_record = bool(live_cfg.get("auto_record", True))
         self.recorders: dict[str, LiveRecorder] = {}
         self._seen_live: set[str] = set()
+        self._manually_stopped: set[str] = set()
+        self._limit_reached: set[str] = set()
+        self._retry_counts: dict[str, int] = {}
+        self._max_reconnect_attempts = max(0, int(live_cfg.get("max_reconnect_attempts") or 5))
         self._lock = threading.RLock()
         self._consec_auth_errors: int = 0
         self._auth_alerted: bool = False
@@ -1045,12 +1131,26 @@ class LiveWatcher:
             for cid, rec in list(self.recorders.items()):
                 if not rec.is_alive():
                     self.recorders.pop(cid, None)
-                    # Only forget the card if its recording did not finish
-                    # cleanly; a completed one should still be skipped.
-                    if rec.status_of_last_run != "completed":
-                        self._seen_live.discard(cid)
-                    else:
+                    st = rec.status_of_last_run
+                    rec_inner = getattr(rec, "rec", None)
+                    reason = getattr(rec_inner, "stop_reason", "") if rec_inner is not None else ""
+                    if st == "completed":
                         self._seen_live.add(cid)
+                        self._retry_counts.pop(cid, None)
+                    elif st == "stopped":
+                        self._manually_stopped.add(cid)
+                        self._seen_live.add(cid)
+                    elif reason in {"limit_seconds", "limit_bytes"}:
+                        self._limit_reached.add(cid)
+                        self._seen_live.add(cid)
+                    else:
+                        n_retry = self._retry_counts.get(cid, 0) + 1
+                        self._retry_counts[cid] = n_retry
+                        if n_retry <= self._max_reconnect_attempts:
+                            self._seen_live.discard(cid)
+                        else:
+                            log.warning("max reconnect attempts (%s) reached for card=%s", self._max_reconnect_attempts, cid)
+                            self._seen_live.add(cid)
 
     def run(self) -> None:
         log.info("watch start | poll=%ss auto_record=%s", self.poll_seconds, self.auto_record)

@@ -554,12 +554,22 @@ class Database:
         local_path: str = "",
         owner_pid: int = 0,
         owner_token: str = "",
+        attempt_seq: int | None = None,
     ) -> int:
         with self._lock:
+            if attempt_seq is None:
+                row = self.conn.execute(
+                    "SELECT COALESCE(MAX(attempt_seq), 0) AS m FROM live_recordings WHERE card_id=?",
+                    (str(card_id),),
+                ).fetchone()
+                seq = int((row["m"] if row else 0) or 0) + 1
+            else:
+                seq = int(attempt_seq)
             cur = self.conn.execute(
                 "INSERT INTO live_recordings"
-                " (fanclub_id, card_id, title, url, url_fp, local_path, status, started_at, owner_pid, owner_token)"
-                " VALUES (?,?,?,?,?,?,'recording',?,?,?)",
+                " (fanclub_id, card_id, title, url, url_fp, local_path, status, started_at,"
+                " owner_pid, owner_token, attempt_seq)"
+                " VALUES (?,?,?,?,?,?,'recording',?,?,?,?)",
                 (
                     int(fanclub_id),
                     str(card_id),
@@ -570,6 +580,7 @@ class Database:
                     int(time.time()),
                     int(owner_pid or 0),
                     str(owner_token or ""),
+                    seq,
                 ),
             )
             self.conn.commit()
@@ -584,15 +595,48 @@ class Database:
         bytes: int = 0,
         error: str = "",
         finished_at: int | None = None,
+        stop_reason: str = "",
     ) -> None:
         fin = int(time.time()) if finished_at is None else int(finished_at)
         with self._lock:
             self.conn.execute(
                 "UPDATE live_recordings SET status=?, local_path=?, bytes=?, error=?,"
-                " finished_at=? WHERE id=?",
-                (status, local_path, int(bytes), error[:500], fin, int(rec_id)),
+                " finished_at=?, stop_reason=? WHERE id=?",
+                (status, local_path, int(bytes), error[:500], fin, str(stop_reason or ""), int(rec_id)),
             )
             self.conn.commit()
+
+    def list_recent_live_cards_without_replay(
+        self, fanclub_id: int, *, days: int = 7
+    ) -> list[dict[str, Any]]:
+        """Return recent live cards that lack a replay fileUrl and completed live media."""
+        cutoff = int(time.time()) - max(1, int(days)) * 86400
+        with self._lock:
+            rows = self.conn.execute(
+                """
+                SELECT c.id, c.fanclub_id, c.media_type, c.created_at, c.raw_json, c.synced_at
+                FROM cards c
+                WHERE c.fanclub_id=?
+                  AND c.media_type IN (10, 14, 15, 16)
+                  AND c.synced_at >= ?
+                  AND (
+                      c.raw_json NOT LIKE '%"fileUrl"%'
+                      OR c.raw_json LIKE '%"fileUrl": null%'
+                      OR c.raw_json LIKE '%"fileUrl": ""%'
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM media_files m
+                      WHERE m.source='timeline'
+                        AND m.fanclub_id=c.fanclub_id
+                        AND m.ref_id=CAST(c.id AS TEXT)
+                        AND m.media_kind='live'
+                        AND m.status='ok'
+                  )
+                ORDER BY c.id DESC
+                """,
+                (int(fanclub_id), cutoff),
+            ).fetchall()
+        return [dict(r) for r in rows]
 
     def live_already_recorded(self, card_id: str) -> bool:
         with self._lock:
