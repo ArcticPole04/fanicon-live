@@ -363,6 +363,7 @@ class Database:
         local_path: str = "",
         status: str = "pending",
         error: str = "",
+        commit: bool = True,
     ) -> int:
         with self._lock:
             cur = self.conn.execute(
@@ -375,10 +376,17 @@ class Database:
                   local_path=CASE WHEN excluded.local_path!='' THEN excluded.local_path ELSE media_files.local_path END,
                   status=CASE
                     WHEN media_files.status='ok' AND excluded.status IN ('pending','skip') THEN media_files.status
+                    WHEN media_files.status='skip' AND excluded.status='pending' THEN media_files.status
                     ELSE excluded.status
                   END,
-                  error=excluded.error,
-                  updated_at=excluded.updated_at
+                  error=CASE
+                    WHEN media_files.status IN ('ok','skip') AND excluded.status='pending' THEN media_files.error
+                    ELSE excluded.error
+                  END,
+                  updated_at=CASE
+                    WHEN media_files.status IN ('ok','skip') AND excluded.status='pending' THEN media_files.updated_at
+                    ELSE excluded.updated_at
+                  END
                 """,
                 (
                     source,
@@ -393,7 +401,8 @@ class Database:
                     int(time.time()),
                 ),
             )
-            self.conn.commit()
+            if commit:
+                self.conn.commit()
             return int(cur.lastrowid or 0)
 
     def mark_media(self, url_fp: str, source: str, ref_id: str, *, status: str, local_path: str = "", error: str = "") -> None:
@@ -447,7 +456,7 @@ class Database:
         include_skipped: bool = False,
     ) -> list[dict[str, Any]]:
         """Newest-first media rows joined with fanclub name for the GUI recent-sync tab."""
-        status_clause = "" if include_skipped else "m.status IN ('ok', 'fail')"
+        status_clause = "" if include_skipped else "m.status IN ('ok', 'fail', 'cancelled')"
         with self._lock:
             if since_ts is not None and int(since_ts) > 0:
                 where = f"m.updated_at >= ? AND {status_clause}" if status_clause else "m.updated_at >= ?"
@@ -504,8 +513,9 @@ class Database:
                 FROM media_files m
                 LEFT JOIN fanclubs f ON f.fanclub_id = m.fanclub_id
                 LEFT JOIN cards c ON m.source = 'timeline' AND m.ref_id GLOB '[0-9]*' AND c.id = CAST(m.ref_id AS INTEGER)
-                LEFT JOIN messages msg ON m.source IN ('group_chat', 'talk', 'topic') AND msg.id = m.ref_id
-                WHERE m.status = 'fail' AND m.id IN ({placeholders})
+                LEFT JOIN messages msg ON m.source IN ('group_chat', 'talk', 'topic')
+                    AND msg.source = m.source AND msg.fanclub_id = m.fanclub_id AND msg.id = m.ref_id
+                WHERE m.status IN ('fail', 'cancelled', 'pending') AND m.id IN ({placeholders})
                 ORDER BY m.updated_at DESC, m.id DESC
                 LIMIT ?
             """
@@ -520,8 +530,9 @@ class Database:
                 FROM media_files m
                 LEFT JOIN fanclubs f ON f.fanclub_id = m.fanclub_id
                 LEFT JOIN cards c ON m.source = 'timeline' AND m.ref_id GLOB '[0-9]*' AND c.id = CAST(m.ref_id AS INTEGER)
-                LEFT JOIN messages msg ON m.source IN ('group_chat', 'talk', 'topic') AND msg.id = m.ref_id
-                WHERE m.status = 'fail'
+                LEFT JOIN messages msg ON m.source IN ('group_chat', 'talk', 'topic')
+                    AND msg.source = m.source AND msg.fanclub_id = m.fanclub_id AND msg.id = m.ref_id
+                WHERE m.status IN ('fail', 'cancelled', 'pending')
                 ORDER BY m.updated_at DESC, m.id DESC
                 LIMIT ?
             """
@@ -686,7 +697,7 @@ class Database:
                 "media_ok": cnt("SELECT COUNT(*) FROM media_files WHERE status='ok'"),
                 "media_fail": cnt("SELECT COUNT(*) FROM media_files WHERE status='fail'"),
                 "media_skip": cnt("SELECT COUNT(*) FROM media_files WHERE status='skip'"),
-                "media_pending": cnt("SELECT COUNT(*) FROM media_files WHERE status='pending'"),
+                "media_pending": cnt("SELECT COUNT(*) FROM media_files WHERE status IN ('pending', 'cancelled')"),
                 "live_mp4": cnt(
                     "SELECT COUNT(*) FROM media_files WHERE media_kind='live' AND status='ok' "
                     "AND local_path LIKE '%.mp4'"

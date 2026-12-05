@@ -10,7 +10,7 @@ from .cancel import CancelToken
 from .client import FaniconClient
 from .db import Database
 from .media import MediaStore, is_hls_url, is_realtime_playback_url
-from .util import dig, resolve_under_root, safe_name
+from .util import dig, resolve_under_root, safe_name, url_fingerprint
 
 log = logging.getLogger("fanicon.sync")
 
@@ -141,6 +141,18 @@ class Syncer:
             return
         self._enqueued.add(key)
         self._job_q.append(job)
+        u = key[0]
+        if u.startswith("http") and not is_realtime_playback_url(u):
+            self.db.upsert_media(
+                source=key[1],
+                fanclub_id=int(job.get("fanclub_id") or 0),
+                ref_id=key[2],
+                url=u,
+                url_fp=url_fingerprint(u),
+                media_kind=str(job.get("media_kind") or ""),
+                status="pending",
+                commit=False,
+            )
 
     def _flush_jobs(self, label: str = "media") -> None:
         """No-op while deferring; real download is run() phase-2."""

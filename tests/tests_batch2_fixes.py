@@ -259,7 +259,7 @@ class TestBatch2Fixes(unittest.TestCase):
                     )
             row = db.fetchone("SELECT status, error FROM media_files WHERE ref_id='2'")
             self.assertIsNotNone(row)
-            self.assertEqual(row["status"], "skip")
+            self.assertEqual(row["status"], "cancelled")
         finally:
             db.close()
 

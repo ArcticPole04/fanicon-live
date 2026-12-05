@@ -803,6 +803,121 @@ class TestFeatures67(unittest.TestCase):
         out = _unique_live_out_path(live_root, "Show", "../../bad:id")
         self.assertTrue(out.resolve().is_relative_to(live_root.resolve()))
 
+    def test_sync_cancel_persists_pending_and_cancelled_not_skipped(self) -> None:
+        from unittest import mock
+        import requests
+        from fanicon_archive.cancel import CancelToken
+        from fanicon_archive.doctor import recover_cancelled_skips
+        from fanicon_archive.media import MediaStore
+        from fanicon_archive.sync import Syncer
+
+        db = Database(self._tmp / "sqlite.db", tool_root=self._tmp)
+        try:
+            db.upsert_fanclub(1, "FC", {"id": 1, "name": "FC"})
+            cfg = {
+                "_root": str(self._tmp),
+                "media_dir": str(self._tmp / "media"),
+                "download": {"workers": 1, "max_retries": 1},
+                "proxy": {},
+            }
+            tok = CancelToken()
+            store = MediaStore(cfg, db, requests.Session(), cancel=tok)
+            syncer = Syncer(cfg, client=None, db=db, store=store)  # type: ignore[arg-type]
+
+            u1 = "http://example.invalid/item1.jpg"
+            u2 = "http://example.invalid/item2.jpg"
+            syncer._enqueue(
+                url=u1,
+                fanclub_id=1,
+                fanclub_name="FC",
+                source="timeline",
+                ref_id="101",
+                media_kind="image",
+                bucket="timeline",
+            )
+            syncer._enqueue(
+                url=u2,
+                fanclub_id=1,
+                fanclub_name="FC",
+                source="timeline",
+                ref_id="102",
+                media_kind="image",
+                bucket="timeline",
+            )
+            db.commit()
+
+            # 1. Both enqueued jobs are persisted as pending
+            pending_rows = db.fetchall("SELECT ref_id, status FROM media_files ORDER BY ref_id")
+            self.assertEqual([(r["ref_id"], r["status"]) for r in pending_rows], [("101", "pending"), ("102", "pending")])
+
+            # 2. Cancelling mid-download writes status='cancelled' (NOT 'skip') and media_done stays False
+            def cancel_http(*_a, **_kw):
+                tok.cancel()
+                raise InterruptedError("cancelled")
+
+            with mock.patch.object(store, "_download_http", side_effect=cancel_http):
+                with self.assertRaises(InterruptedError):
+                    store.download(
+                        url=u1,
+                        fanclub_id=1,
+                        fanclub_name="FC",
+                        source="timeline",
+                        ref_id="101",
+                        media_kind="image",
+                        bucket="timeline",
+                    )
+
+            row101 = db.fetchone("SELECT status FROM media_files WHERE ref_id='101'")
+            self.assertEqual(row101["status"], "cancelled")
+            self.assertFalse(db.media_done(url_fingerprint(u1), "timeline", "101"))
+
+            # 3. list_failed_media returns both cancelled and pending
+            retry_refs = {r["ref_id"] for r in db.list_failed_media()}
+            self.assertEqual(retry_refs, {"101", "102"})
+
+            # 4. download_many counts a failing download as fail=1, skip=0
+            store2 = MediaStore(cfg, db, requests.Session())
+            with mock.patch.object(store2, "_download_http", side_effect=RuntimeError("boom")):
+                st = store2.download_many(
+                    [
+                        {
+                            "url": u2,
+                            "fanclub_id": 1,
+                            "fanclub_name": "FC",
+                            "source": "timeline",
+                            "ref_id": "102",
+                            "media_kind": "image",
+                            "bucket": "timeline",
+                        }
+                    ]
+                )
+            self.assertEqual(st["fail"], 1)
+            self.assertEqual(st["skip"], 0)
+
+            # 5. Legacy cancelled-skip dry-run & recovery leaves expired live skip untouched
+            u_old_cancel = "http://example.invalid/old_cancel.jpg"
+            u_live_exp = "https://playback.live-video.net/expired.m3u8"
+            db.upsert_media(
+                source="timeline", fanclub_id=1, ref_id="201",
+                url=u_old_cancel, url_fp=url_fingerprint(u_old_cancel),
+                media_kind="image", status="skip", error="用户取消",
+            )
+            db.upsert_media(
+                source="timeline", fanclub_id=1, ref_id="202",
+                url=u_live_exp, url_fp=url_fingerprint(u_live_exp),
+                media_kind="live", status="skip", error="realtime IVS playbackUrl (expired after live)",
+            )
+            dry = recover_cancelled_skips(db, dry_run=True)
+            self.assertEqual(dry, {"candidates": 1, "updated": 0})
+            self.assertEqual(db.fetchone("SELECT status FROM media_files WHERE ref_id='201'")["status"], "skip")
+
+            applied = recover_cancelled_skips(db, dry_run=False)
+            self.assertEqual(applied, {"candidates": 1, "updated": 1})
+            self.assertEqual(db.fetchone("SELECT status FROM media_files WHERE ref_id='201'")["status"], "fail")
+            self.assertEqual(db.fetchone("SELECT status FROM media_files WHERE ref_id='202'")["status"], "skip")
+        finally:
+            db.close()
+
 
 if __name__ == "__main__":
     unittest.main()

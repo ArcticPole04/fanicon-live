@@ -259,3 +259,30 @@ def mark_missing_for_retry(db: Database, media_ids: list[int]) -> int:
         updated += int(cur.rowcount or 0)
     db.commit()
     return updated
+
+
+def find_recoverable_cancelled_skips(db: Database) -> list[dict[str, Any]]:
+    """Locate legacy 'skip' rows caused by user cancellation (never expired live URLs)."""
+    rows = db.fetchall(
+        """
+        SELECT id, source, fanclub_id, ref_id, url, media_kind, error, updated_at
+        FROM media_files
+        WHERE status='skip' AND error LIKE '%取消%'
+        ORDER BY updated_at DESC, id DESC
+        """
+    )
+    return [dict(r) for r in rows]
+
+
+def recover_cancelled_skips(db: Database, *, dry_run: bool = True) -> dict[str, int]:
+    """Re-mark legacy cancelled-skip rows as 'fail' so they can be retried; no-op in dry_run."""
+    rows = find_recoverable_cancelled_skips(db)
+    candidates = len(rows)
+    if dry_run or candidates == 0:
+        return {"candidates": candidates, "updated": 0}
+    cur = db.execute(
+        "UPDATE media_files SET status='fail', error='历史取消记录（体检恢复待补拉）' "
+        "WHERE status='skip' AND error LIKE '%取消%'"
+    )
+    db.commit()
+    return {"candidates": candidates, "updated": int(cur.rowcount or 0)}

@@ -136,6 +136,7 @@ class MediaStore:
         self.on_progress = on_progress
         self._partials: set[Path] = set()
         self._partials_lock = threading.Lock()
+        self._thread_state = threading.local()
         # Fixed-size striped locks keyed by destination path. Two workers that
         # resolve to the same .part.mp4 used to run two ffmpeg muxers into one
         # file ("Invalid NAL unit size"); striping keeps memory O(1) even on
@@ -399,10 +400,11 @@ class MediaStore:
         created_at=None,
         index: int | None = None,
         force: bool = False,
-        cancel_status: str = "skip",
+        cancel_status: str = "cancelled",
     ) -> Path | None:
         self.cancel.check()
         if not url or not str(url).startswith("http"):
+            self._thread_state.last_outcome = "skip"
             return None
         url = str(url)
 
@@ -421,6 +423,7 @@ class MediaStore:
                 error="realtime IVS playbackUrl (expired after live)",
             )
             log.info("skip expired live playbackUrl: %s", url[:120])
+            self._thread_state.last_outcome = "skip"
             return None
 
         fp = url_fingerprint(url)
@@ -428,6 +431,7 @@ class MediaStore:
 
         if not force and self.skip_existing and self.db.media_done(fp, source, str(ref_id)):
             log.info("skip existing media: %s", url)
+            self._thread_state.last_outcome = "skip"
             return None
 
         dest = self.target_path(
@@ -453,6 +457,7 @@ class MediaStore:
                 status="ok",
             )
             log.info("skip existing file: %s", dest)
+            self._thread_state.last_outcome = "ok"
             return dest
 
         # also accept already-converted mp4 next to old m3u8
@@ -470,6 +475,7 @@ class MediaStore:
                     status="ok",
                 )
                 log.info("skip existing mp4: %s", mp4_alt)
+                self._thread_state.last_outcome = "ok"
                 return mp4_alt
 
         self.db.upsert_media(
@@ -499,6 +505,7 @@ class MediaStore:
                     local_path=self._store_path(dest),
                     status="ok",
                 )
+                self._thread_state.last_outcome = "ok"
                 return dest
             modes = self._http_modes() if not hls else [None]
             permanent_err = False
@@ -515,9 +522,11 @@ class MediaStore:
                             out = self._download_http(url, dest, use_proxy=use_proxy)
                         self.db.mark_media(fp, source, str(ref_id), status="ok", local_path=self._store_path(out))
                         log.info("download media: %s -> %s (%s bytes)", url, out, out.stat().st_size)
+                        self._thread_state.last_outcome = "ok"
                         return out
                     except InterruptedError:
                         self.db.mark_media(fp, source, str(ref_id), status=cancel_status, error="用户取消")
+                        self._thread_state.last_outcome = "cancelled"
                         raise
                     except requests.HTTPError as e:
                         last_err = str(e)
@@ -552,6 +561,7 @@ class MediaStore:
                         waited += step
         self.db.mark_media(fp, source, str(ref_id), status="fail", error=last_err[:500])
         log.error("download give up: %s (%s)", url, last_err)
+        self._thread_state.last_outcome = "fail"
         return None
 
     def download_many(self, jobs: list[dict[str, Any]], *, workers: int | None = None, label: str = "download") -> dict[str, int]:
@@ -606,23 +616,33 @@ class MediaStore:
                 return
             n_workers = max(1, min(n_workers, len(batch)))
             log.info("%s %s jobs with %s workers", tag, len(batch), n_workers)
+            def _run_one(job_kw: dict[str, Any]) -> tuple[str, Path | None]:
+                self._thread_state.last_outcome = None
+                res_path = self.download(**job_kw)
+                outcome = getattr(self._thread_state, "last_outcome", None) or ("ok" if res_path is not None else "fail")
+                return outcome, res_path
+
             ex = ThreadPoolExecutor(max_workers=n_workers, thread_name_prefix=tag)
             try:
                 futs = []
                 for job in batch:
                     if self.cancel.is_cancelled():
                         break
-                    futs.append(ex.submit(self.download, **job))
+                    futs.append(ex.submit(_run_one, job))
                 for fut in as_completed(futs):
                     if self.cancel.is_cancelled():
                         # drop remaining quickly
                         break
                     try:
-                        path = fut.result()
-                        if path is None:
-                            _bump("skip")
-                        else:
+                        outcome, _path = fut.result()
+                        if outcome == "ok":
                             _bump("ok")
+                        elif outcome == "skip":
+                            _bump("skip")
+                        elif outcome == "cancelled":
+                            _bump("cancel")
+                        else:
+                            _bump("fail")
                     except InterruptedError:
                         _bump("cancel")
                     except Exception as e:

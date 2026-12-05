@@ -309,7 +309,12 @@ def cmd_export(cfg: dict, args: argparse.Namespace) -> int:
 
 def cmd_doctor(cfg: dict, args: argparse.Namespace) -> int:
     """扫描本地归档空间占用、残留临时文件与缺失记录。"""
-    from fanicon_archive.doctor import clean_residuals, mark_missing_for_retry, scan_archive_health
+    from fanicon_archive.doctor import (
+        clean_residuals,
+        mark_missing_for_retry,
+        recover_cancelled_skips,
+        scan_archive_health,
+    )
 
     db_path = Path(cfg["db_path"])
     if not db_path.exists():
@@ -332,6 +337,11 @@ def cmd_doctor(cfg: dict, args: argparse.Namespace) -> int:
         if getattr(args, "mark_missing", False) and rep.missing:
             n = mark_missing_for_retry(db, [m.id for m in rep.missing])
             print(f"已标记待补拉: {n}")
+        rec_dry = recover_cancelled_skips(db, dry_run=True)
+        print(f"历史取消可恢复项: {rec_dry['candidates']}")
+        if getattr(args, "recover_cancelled", False) and rec_dry["candidates"] > 0:
+            rec_res = recover_cancelled_skips(db, dry_run=False)
+            print(f"已恢复历史取消记录为待补拉: {rec_res['updated']}")
     finally:
         db.close()
     return 0
@@ -397,6 +407,7 @@ def build_parser() -> argparse.ArgumentParser:
     doc = sub.add_parser("doctor", help="归档体检与空间占用分析")
     doc.add_argument("--clean", action="store_true", help="清理残留 .part/.tmp 文件与空分片目录")
     doc.add_argument("--mark-missing", action="store_true", help="将本地缺失的 ok 记录标记为待补拉")
+    doc.add_argument("--recover-cancelled", action="store_true", help="将历史误标 skip 的取消记录恢复为待补拉")
     return p
 
 
