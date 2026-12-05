@@ -174,3 +174,4 @@ py -3 run_tests.py --all
 
 - **隐私提醒**：切勿分享或提交 `config.yaml`、`session.json`、`cookies.txt`、`sqlite.db`、`media/`、`exports/` 与 `logs/`。
 - **上游致谢**：本项目 Fork 自 [xingruo72-jpg/fanicon-archive](https://github.com/xingruo72-jpg/fanicon-archive) 并保留其完整 Git 提交历史；原仓库未声明开源协议（License），二次分发或使用请遵循原仓库及 Fanicon 平台的相关规定。
+- **AI 辅助开发**：本项目在扩展功能开发、测试编写与文档整理过程中使用了 AI 编程助手（Agent：DeepSeek Harness、Codex、Antigravity；模型：DeepSeek-V4.1-Flash、GPT-5.6 sol、GPT-6.1 sol、Gemini 4 Neon、Gemini 4 Hydrogen 等），所有改动均经维护者审核与测试验证。
