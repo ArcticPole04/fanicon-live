@@ -3,6 +3,7 @@
 > 面向已加入 Fanicon 社区的本地媒体归档与直播实时录制工具，提供 PySide6 桌面端（GUI）与命令行（CLI）。
 
 [![CI](https://github.com/ArcticPole04/fanicon-live/actions/workflows/ci.yml/badge.svg)](https://github.com/ArcticPole04/fanicon-live/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/ArcticPole04/fanicon-live)](https://github.com/ArcticPole04/fanicon-live/releases/latest)
 
 本项目基于 [xingruo72-jpg/fanicon-archive](https://github.com/xingruo72-jpg/fanicon-archive) 派生并持续扩展，补全了直播实时守望与分片录制、离线 HTML/Markdown 导出、本地全文检索、归档体检及桌面端托盘/定时同步等能力。
 
@@ -42,16 +43,26 @@
 
 ## 🚀 安装与快速开始
 
-### 1. 克隆仓库
+### 方式一：下载预编译版本（Windows 开箱即用）
+
+前往 [GitHub Releases](https://github.com/ArcticPole04/fanicon-live/releases/latest) 下载压缩包，解压后直接运行 `FaniconArchive.exe`（无需安装 Python）：
+
+- **完整版（新手推荐）**：`FaniconArchive-v*-win64-with-ffmpeg.zip` — 已内置 `bin/ffmpeg.exe` 与 `bin/ffprobe.exe`，程序会自动识别同目录 `bin/` 下的 `ffmpeg`，解压即可同步与录播。
+- **精简版**：`FaniconArchive-v*-win64.zip` — 不含 `ffmpeg`，适合本机已配置 `ffmpeg` 或仅需覆盖升级的用户。
+- 随附 `SHA256SUMS.txt` 可用于校验压缩包完整性。
+
+### 方式二：从源码运行
+
+#### 1. 克隆仓库
 
 ```powershell
 git clone https://github.com/ArcticPole04/fanicon-live.git
 cd fanicon-live
 ```
 
-### 2. 安装依赖并启动 GUI
+#### 2. 安装依赖并启动 GUI
 
-**方式 A：Windows 一键脚本**
+**Windows 一键脚本**
 
 ```bat
 install.bat
@@ -60,7 +71,7 @@ run_gui.bat
 
 `install.bat` 会自动安装依赖、从 `config.example.yaml` 生成 `config.yaml` 并检测本机 `ffmpeg`。
 
-**方式 B：手动执行**
+**手动执行**
 
 ```powershell
 py -3 -m pip install -r requirements.txt
@@ -70,13 +81,13 @@ py -3 gui_main.py
 
 在桌面端 **账号登录** 页完成登录（密码或导入 `cookies.txt`）并拉取社区列表后，即可在 **同步** 或 **直播录制** 页使用。
 
-### 3. 打包独立 exe（可选）
+#### 3. 打包独立 exe（可选）
 
 ```bat
 build_exe.bat
 ```
 
-打包产物位于 `dist\FaniconArchive\FaniconArchive.exe`（不包含 `ffmpeg`，需本机安装或在设置中填写 `ffmpeg_path`）。
+打包产物位于 `dist\FaniconArchive\FaniconArchive.exe`（不包含 `ffmpeg`，可本机安装、在设置中填写 `ffmpeg_path`，或将 `ffmpeg.exe`/`ffprobe.exe` 放入同目录 `bin/` 文件夹）。
 
 ---
 
