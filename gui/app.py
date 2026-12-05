@@ -10,6 +10,7 @@ from .main_window import MainWindow
 from .paths import app_root
 from .prefs import load_prefs
 from .styles import stylesheet_for
+from .tray import make_app_icon
 
 
 def run() -> int:
@@ -20,6 +21,7 @@ def run() -> int:
     app = QApplication(sys.argv)
     app.setApplicationName("Fanicon Archive")
     app.setOrganizationName("FaniconArchive")
+    app.setWindowIcon(make_app_icon("idle"))
     app.setStyle("Fusion")
 
     root = app_root()

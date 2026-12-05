@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import QObject, QRectF, Qt
 from PySide6.QtGui import QAction, QColor, QFont, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import QMenu, QSystemTrayIcon
+
+from .paths import app_root, bundle_root
 
 log = logging.getLogger("fanicon.gui")
 
@@ -19,6 +22,31 @@ _STATE_BADGE_COLORS = {
     "alert": "#dc2626",      # alert red
 }
 _ICON_CACHE: dict[str, QIcon] = {}
+_BASE_PIXMAP: QPixmap | None = None
+
+
+def _find_app_icon_path() -> Path | None:
+    rel = Path("gui") / "assets" / "fanicon_app.png"
+    for base in (bundle_root(), app_root()):
+        cand = base / rel
+        if cand.is_file():
+            return cand
+    local = Path(__file__).resolve().parent / "assets" / "fanicon_app.png"
+    return local if local.is_file() else None
+
+
+def _base_app_pixmap() -> QPixmap | None:
+    global _BASE_PIXMAP
+    if _BASE_PIXMAP is not None and not _BASE_PIXMAP.isNull():
+        return _BASE_PIXMAP
+    path = _find_app_icon_path()
+    if path is None:
+        return None
+    pm = QPixmap(str(path))
+    if pm.isNull():
+        return None
+    _BASE_PIXMAP = pm
+    return pm
 
 
 def _render_pixmap(size: int, state: str) -> QPixmap:
@@ -26,20 +54,24 @@ def _render_pixmap(size: int, state: str) -> QPixmap:
     pm.fill(Qt.transparent)
     p = QPainter(pm)
     p.setRenderHint(QPainter.Antialiasing)
+    p.setRenderHint(QPainter.SmoothPixmapTransform)
 
     pad = max(1.0, size * 0.06)
     rect = QRectF(pad, pad, size - 2 * pad, size - 2 * pad)
-    radius = size * 0.22
 
-    p.setPen(Qt.NoPen)
-    p.setBrush(QColor("#2b64e8"))
-    p.drawRoundedRect(rect, radius, radius)
+    base = _base_app_pixmap()
+    if base is not None:
+        p.drawPixmap(rect.toRect(), base)
+    else:
+        radius = size * 0.22
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor("#2b64e8"))
+        p.drawRoundedRect(rect, radius, radius)
 
-    # Bold 'F' monogram
-    font = QFont("Segoe UI", max(8, int(size * 0.56)), QFont.Bold)
-    p.setFont(font)
-    p.setPen(QColor("#ffffff"))
-    p.drawText(rect.adjusted(0, -size * 0.02, 0, 0), Qt.AlignCenter, "F")
+        font = QFont("Segoe UI", max(8, int(size * 0.56)), QFont.Bold)
+        p.setFont(font)
+        p.setPen(QColor("#ffffff"))
+        p.drawText(rect.adjusted(0, -size * 0.02, 0, 0), Qt.AlignCenter, "F")
 
     dot_hex = _STATE_BADGE_COLORS.get(state)
     if dot_hex:
@@ -67,7 +99,7 @@ def make_app_icon(state: str = "idle") -> QIcon:
     if cached is not None and not cached.isNull():
         return cached
     icon = QIcon()
-    for sz in (16, 24, 32, 48, 64):
+    for sz in (16, 24, 32, 48, 64, 128, 256):
         icon.addPixmap(_render_pixmap(sz, key))
     _ICON_CACHE[key] = icon
     return icon
