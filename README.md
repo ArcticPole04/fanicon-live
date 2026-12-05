@@ -1,194 +1,176 @@
-# Fanicon Archive
+# fanicon-live
 
-# 都是g老师和g老师的功劳
+> 面向已加入 Fanicon 社区的本地媒体归档与直播实时录制工具，提供 PySide6 桌面端（GUI）与命令行（CLI）。
 
-[中文文档 (Chinese)](./README_zh.md)
+[![CI](https://github.com/ArcticPole04/fanicon-live/actions/workflows/ci.yml/badge.svg)](https://github.com/ArcticPole04/fanicon-live/actions/workflows/ci.yml)
 
-Archive **images / videos / group-chat media / live replays** from Fanicon communities **you have joined** to your local disk.
+本项目基于 [xingruo72-jpg/fanicon-archive](https://github.com/xingruo72-jpg/fanicon-archive) 派生并持续扩展，补全了直播实时守望与分片录制、离线 HTML/Markdown 导出、本地全文检索、归档体检及桌面端托盘/定时同步等能力。
 
-Includes a **desktop GUI** and a **CLI**, sharing the same core package `fanicon_archive`.
-
-> Personal backup only. **Unofficial**. Does not bypass paywalls. Do not redistribute other people’s content.
+> **免责声明**：本工具为非官方个人备份工具，仅用于备份自己已加入/已购买的 Fanicon 社区内容，不提供也不支持绕过付费墙；请勿公开传播他人内容，并遵守 Fanicon 服务条款及当地法律法规。
 
 ---
 
-## Features
+## ✨ 核心功能
 
-- Login with Fanicon ID/password or browser cookies (all inside the app)
-- Incremental / full sync; optional timeline · group chat · Talk · profiles · topics
-- Timeline filters: image / video / live archive / voice
-- Live HLS → playable mp4 via ffmpeg during sync
-- Proxy split: API may use proxy; large media defaults to direct
-- GUI: community checkboxes, progress, logs, dark/light theme
-- Portable paths relative to the tool / exe folder
+- **直播实时守望与分片录制**（`fanicon_archive/live.py`）
+  - `watch` 常驻轮询已加入社区（单社区每轮仅请求第 1 页），开播自动桌面通知并触发录制。
+  - `record` 支持指定卡片或 `--on-air` 自动捕获当前在播流。
+  - 采用 `mpegts` 分片录制（`part_0000.ts`），录制结束自动通过 `ffmpeg -c copy` 无损合并为 `mp4`；异常中断后下次启动自动将残留 `recording` 状态修复为 `partial`，避免重复拒绝录制。
+  - 支持 Windows 系统托盘气泡通知与通用 Webhook（Telegram / Discord / Slack）。更多实现细节见 [README_LIVE.md](./README_LIVE.md)。
+- **增量 / 全量媒体归档**（`fanicon_archive/sync.py`、`media.py`、`db.py`）
+  - 支持时间线（图片 / 视频 / 直播回放 / 语音）、群聊、Talk、资料图与话题板归档，本地记录持久化至 `sqlite.db`。
+  - 支持 HTTP Range 断点续传、连接池复用、每目标文件单写者锁，以及 `proxy.for_api` / `for_media` / `for_live` 代理分流。
+- **PySide6 桌面端（GUI）**（`gui/`）
+  - 内置 7 个标签页：**同步**、**最近同步**（含缩略图与灯箱预览）、**直播录制**、**归档与导出**、**账号登录**、**设置**、**关于**。
+  - 支持定时自动增量同步（直播录制期间自动顺延）、系统托盘常驻、单实例唤醒、深色/浅色主题与会话日志轮转。
+- **离线导出、全文检索与归档体检**（`exporter.py`、`search.py`、`doctor.py`）
+  - 导出可离线浏览的 HTML 或 Markdown 归档（支持 `--icon-only` 仅导出艺人/运营发言）。
+  - 支持本地媒体与消息全文检索、按社区统计空间占用、清理残留 `.part`/空分片目录及将缺失文件重标为待补拉。
 
-```text
-Login
-  → Joined communities (selectable)
-  → Scan & queue → parallel download
-  → media/ + sqlite.db
+---
+
+## 📦 环境要求
+
+| 组件 | 必须 | 说明 |
+| --- | --- | --- |
+| Windows 10 / 11 | 推荐 | 根目录提供 `.bat` 快捷脚本（CI 在 `windows-latest` 运行） |
+| Python 3.10+ | 是 | 推荐 Python 3.12，安装时勾选加入 `PATH` |
+| Python 依赖 | 是 | 见 [requirements.txt](./requirements.txt)：`requests`、`PyYAML`、`PySide6-Essentials` |
+| `ffmpeg` | 直播必需 | 直播录制与 HLS 回放转 `mp4` 必需；仅同步图文可不装 |
+
+---
+
+## 🚀 安装与快速开始
+
+### 1. 克隆仓库
+
+```powershell
+git clone https://github.com/ArcticPole04/fanicon-live.git
+cd fanicon-live
 ```
 
----
+### 2. 安装依赖并启动 GUI
 
-## Requirements
-
-| Component | Required | Notes |
-|-----------|----------|--------|
-| Windows 10/11 | Recommended | `.bat` helpers included |
-| Python 3.10+ | Yes | [python.org](https://www.python.org/downloads/) — enable PATH |
-| `requests`, `PySide6-Essentials` | Yes | `install.bat` / `requirements.txt` |
-| ffmpeg | For live | Optional if you only need images; set path in Settings |
-
----
-
-## Quick start (GUI)
+**方式 A：Windows 一键脚本**
 
 ```bat
-install.bat      :: deps, config.yaml, ffmpeg check
-run_gui.bat      :: start desktop app
+install.bat
+run_gui.bat
 ```
 
-In **Account**:
+`install.bat` 会自动安装依赖、从 `config.example.yaml` 生成 `config.yaml` 并检测本机 `ffmpeg`。
 
-1. Sign in / refresh session  
-2. Fetch community list (check communities to sync)  
-3. Incremental sync (use full sync for the first deep history pass)
+**方式 B：手动执行**
 
-### Build exe (optional)
+```powershell
+py -3 -m pip install -r requirements.txt
+Copy-Item config.example.yaml config.yaml
+py -3 gui_main.py
+```
+
+在桌面端 **账号登录** 页完成登录（密码或导入 `cookies.txt`）并拉取社区列表后，即可在 **同步** 或 **直播录制** 页使用。
+
+### 3. 打包独立 exe（可选）
 
 ```bat
 build_exe.bat
 ```
 
-Output: `dist\FaniconArchive\FaniconArchive.exe`  
-First launch creates `config.yaml` next to the exe.  
-**ffmpeg is not bundled** — install system-wide or set path in Settings.
+打包产物位于 `dist\FaniconArchive\FaniconArchive.exe`（不包含 `ffmpeg`，需本机安装或在设置中填写 `ffmpeg_path`）。
 
 ---
 
-## CLI
+## 🧭 命令行（CLI）速查
 
-```bat
-login.bat
-sync.bat              :: incremental
-sync.bat --full       :: full rescan
-fix-live.bat         :: re-fetch live HLS → mp4
-```
-
-Or:
+所有 CLI 功能均通过 [main.py](./main.py) 提供（支持全局参数 `-c/--config` 与 `-v/--verbose`）：
 
 ```powershell
+# 账号与状态
 py -3 main.py login
+py -3 main.py whoami
+py -3 main.py status
+
+# 媒体同步（默认增量）
 py -3 main.py sync
 py -3 main.py sync --full
 py -3 main.py sync --timeline-only
+py -3 main.py sync --no-chat --with-topics --fanclub-id 12345 --workers 4 --live-workers 2
+
+# 补拉历史直播 HLS 回放为 mp4
 py -3 main.py fix-live --live-workers 2
-py -3 main.py status
-py -3 main.py whoami
+py -3 main.py fix-live --force
+
+# 直播常驻守望与手动录制
+py -3 main.py watch --interval 30
+py -3 main.py watch --no-record --fanclub-id 12345
+py -3 main.py record --on-air
+py -3 main.py record --card-id 67890 --fanclub-id 12345
+
+# 离线导出（HTML / Markdown）
+py -3 main.py export --format html --out ./exports
+py -3 main.py export --format md --icon-only --no-live
+
+# 归档体检与清理
+py -3 main.py doctor
+py -3 main.py doctor --clean --mark-missing
 ```
+
+Windows 下也可直接使用根目录批处理脚本：`login.bat`、`sync.bat`、`fix-live.bat`、`watch.bat`、`record.bat`。
 
 ---
 
-## Configuration
+## ⚙️ 配置说明
 
-Copy `config.example.yaml` → `config.yaml` (`install.bat` / GUI can do this).
+复制 [config.example.yaml](./config.example.yaml) 为 `config.yaml` 后按需修改（GUI 的 **设置** 页也可直接读写配置）：
 
-**Never commit or share `config.yaml`.**
-
-### Login (pick one)
-
-**A. Password**
-
-```yaml
-fanicon_id: "your_id_or_email"
-password: "your_password"
-```
-
-**B. Cookies (recommended)**
-
-1. Sign in at https://fanicon.net/web/signin  
-2. Export `fanicon.net` cookies as `cookies.txt`  
-3. Import in the GUI, or set `cookies_path: "./cookies.txt"`
-
-### Proxy split (optional)
-
-```yaml
-proxy:
-  enabled: true
-  url: "http://127.0.0.1:7890"
-  for_api: true       # API
-  for_media: false    # images direct
-  for_live: false     # live direct
-```
+- **登录凭据**：支持 `fanicon_id` + `password`，或推荐使用浏览器导出的 `cookies_path: "./cookies.txt"`。
+- **代理分流（`proxy`）**：通过 `enabled`、`url` 以及 `for_api` / `for_media` / `for_live` 分别控制接口、图片媒体与直播流是否走代理。
+- **直播与通知（`live` / `notify`）**：配置轮询间隔 `poll_seconds`、单轮页数 `page_limit`、自动录制 `auto_record`、分片时长 `segment_seconds`、气泡通知 `toast` 及 Webhook（`webhook_url` / `webhook_token` / `webhook_chat_id`）。
+- **定时同步与日志（`auto_sync` / `logging`）**：配置后台定时增量同步周期 `interval_minutes`（15–1440 分钟）、录播时顺延 `pause_when_recording`，以及会话日志保留数量 `keep_sessions` 与单文件轮转上限 `max_mb`。
+- **外部工具**：若 `ffmpeg` 不在系统 `PATH` 中，可设置 `ffmpeg_path`（例如 `C:\ffmpeg\bin\ffmpeg.exe`）。
 
 ---
 
-## Layout
+## 📁 项目结构
 
 ```text
-fanicon/
-  install.bat / run_gui.bat / build_exe.bat
-  login.bat / sync.bat / fix-live.bat
-  main.py                 # CLI
-  gui_main.py             # GUI entry
-  gui/                    # PySide6 UI
-  fanicon_archive/        # core library
-  config.example.yaml
-  requirements.txt
-  # Local only — do not upload:
-  config.yaml  session.json  cookies.txt
-  media/  sqlite.db  logs/
+fanicon-live/
+├── fanicon_archive/        # 核心包：API 客户端、数据库、下载器、同步、直播录制、导出、检索、体检
+├── gui/                    # PySide6 桌面界面、主题样式、托盘控制、定时调度、日志桥接
+├── tests/                  # 单元测试与回归测试套件（含本地滑动窗口 HLS 测试服务）
+├── tools/                  # 辅助脚本（如 write_ffmpeg_path.py）
+├── .github/workflows/      # GitHub Actions CI 配置（ci.yml）
+├── main.py                 # CLI 入口
+├── gui_main.py             # GUI 入口
+├── run_tests.py            # 统一测试运行器
+├── config.example.yaml     # 配置模板
+├── requirements.txt        # Python 依赖清单
+├── fanicon_archive.spec    # PyInstaller 打包配置
+├── *.bat                   # Windows 安装、启动、CLI 快捷脚本
+└── README_LIVE.md          # 直播录制层设计与优化说明
 ```
 
-Media example:
+运行过程中会在本地生成 `config.yaml`、`session.json`、`cookies.txt`、`sqlite.db`、`media/`、`exports/`、`logs/`、`gui_prefs.json` 等个人数据与状态文件，均已在 [.gitignore](./.gitignore) 中忽略，请勿提交或外传。
 
-```text
-media/<community>/
-  timeline/yyyy/mm/
-  video/
-  group_chat/
-  talk/
-  live/          # *_archive.mp4
-  profile/
+---
+
+## 🛠️ 开发与验证
+
+运行全部离线单元测试与回归脚本（自动配置 `QT_QPA_PLATFORM=offscreen`）：
+
+```powershell
+py -3 run_tests.py
+```
+
+如需同时运行依赖本地合成流与 `ffmpeg` 的集成测试：
+
+```powershell
+py -3 run_tests.py --all
 ```
 
 ---
 
-## Privacy
+## 🔒 隐私、上游致谢与许可
 
-Do **not** share or commit:
-
-| Path | Why |
-|------|-----|
-| `config.yaml` | May contain password |
-| `session.json` / `cookies.txt` | Login session |
-| `sqlite.db` / `media/` | Personal backup |
-| `logs/` | Paths / account traces |
-
-This repository should contain **source + example config only**.
-
----
-
-## FAQ
-
-**Login failed**  
-Can you sign in on the web? Try cookies; check `proxy.for_api`.
-
-**Live is only m3u8 / won’t play**  
-Install ffmpeg, then sync (or `fix-live.bat`). Set `ffmpeg_path` if needed.
-
-**Sync is slow**  
-Avoid full mode for daily use. Slowness is usually new media or live.
-
-**Moving the folder**  
-Copy the whole directory (relative paths).
-
----
-
-## Disclaimer
-
-- Not an official Fanicon product  
-- For personal backup of content you already have access to  
-- You accept account and copyright risk  
-- Follow Fanicon ToS and local law  
+- **隐私提醒**：切勿分享或提交 `config.yaml`、`session.json`、`cookies.txt`、`sqlite.db`、`media/`、`exports/` 与 `logs/`。
+- **上游致谢**：本项目 Fork 自 [xingruo72-jpg/fanicon-archive](https://github.com/xingruo72-jpg/fanicon-archive) 并保留其完整 Git 提交历史；原仓库未声明开源协议（License），二次分发或使用请遵循原仓库及 Fanicon 平台的相关规定。
