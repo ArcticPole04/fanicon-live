@@ -513,6 +513,48 @@ class TestFeatures67(unittest.TestCase):
             gp.app_root = orig_gp
             mw.app_root = orig_mw
 
+    def test_find_ffmpeg_bundled_search_paths(self) -> None:
+        from unittest import mock
+        from fanicon_archive.media import find_ffmpeg
+
+        exe_name = "ffmpeg.exe" if sys.platform.startswith("win") else "ffmpeg"
+        bundled_root = self._tmp / exe_name
+        bundled_bin = self._tmp / "bin" / exe_name
+        explicit = self._tmp / "custom" / exe_name
+        bundled_bin.parent.mkdir(parents=True, exist_ok=True)
+        explicit.parent.mkdir(parents=True, exist_ok=True)
+        bundled_root.write_bytes(b"")
+        bundled_bin.write_bytes(b"")
+        explicit.write_bytes(b"")
+
+        # 1. Explicit ffmpeg_path overrides bundled root
+        got_explicit = find_ffmpeg({"_root": str(self._tmp), "ffmpeg_path": str(explicit)})
+        self.assertEqual(Path(got_explicit), explicit)  # type: ignore[arg-type]
+
+        # 2. Bundled root beats shutil.which("ffmpeg")
+        with mock.patch("fanicon_archive.media.shutil.which", return_value=r"C:\system\ffmpeg.exe"):
+            got_root = find_ffmpeg({"_root": str(self._tmp), "ffmpeg_path": ""})
+            self.assertEqual(Path(got_root), bundled_root)  # type: ignore[arg-type]
+
+            # 3. Directory named ffmpeg is ignored; falls through to bin/ffmpeg.exe
+            bundled_root.unlink()
+            (self._tmp / "ffmpeg").mkdir(exist_ok=True)
+            got_bin = find_ffmpeg({"_root": str(self._tmp), "ffmpeg_path": ""})
+            self.assertEqual(Path(got_bin), bundled_bin)  # type: ignore[arg-type]
+
+        # 4. Frozen exe mode checks <exe_dir>/bin/ffmpeg.exe ahead of PATH
+        frozen_dir = self._tmp / "frozen_dist"
+        frozen_ff = frozen_dir / "bin" / exe_name
+        frozen_ff.parent.mkdir(parents=True, exist_ok=True)
+        frozen_ff.write_bytes(b"")
+        with (
+            mock.patch.object(sys, "frozen", True, create=True),
+            mock.patch.object(sys, "executable", str(frozen_dir / "FaniconArchive.exe")),
+            mock.patch("fanicon_archive.media.shutil.which", return_value=None),
+        ):
+            got_frozen = find_ffmpeg({"ffmpeg_path": ""})
+            self.assertEqual(Path(got_frozen), frozen_ff)  # type: ignore[arg-type]
+
 
 if __name__ == "__main__":
     unittest.main()

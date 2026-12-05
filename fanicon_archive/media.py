@@ -75,7 +75,32 @@ def find_ffmpeg(cfg: dict) -> str | None:
     raw = (cfg.get("ffmpeg_path") or "").strip()
     candidates: list[Path] = []
     if raw:
-        candidates.append(Path(raw))
+        p_raw = Path(raw)
+        if not p_raw.is_absolute() and cfg.get("_root"):
+            p_raw = Path(str(cfg["_root"])) / p_raw
+        candidates.append(p_raw)
+
+    base_dirs: list[Path] = []
+    if cfg.get("_root"):
+        base_dirs.append(Path(str(cfg["_root"])))
+    if getattr(sys, "frozen", False):
+        base_dirs.append(Path(sys.executable).resolve().parent)
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            base_dirs.append(Path(str(meipass)))
+    else:
+        base_dirs.append(Path(__file__).resolve().parent.parent)
+
+    exe_names = ("ffmpeg.exe", "ffmpeg") if sys.platform.startswith("win") else ("ffmpeg",)
+    seen_bases: set[Path] = set()
+    for base in base_dirs:
+        if base in seen_bases:
+            continue
+        seen_bases.add(base)
+        for name in exe_names:
+            candidates.append(base / name)
+            candidates.append(base / "bin" / name)
+
     which = shutil.which("ffmpeg")
     if which:
         candidates.append(Path(which))
@@ -87,7 +112,7 @@ def find_ffmpeg(cfg: dict) -> str | None:
     )
     for p in candidates:
         try:
-            if p and p.exists():
+            if p and p.is_file():
                 return str(p)
         except OSError:
             continue
