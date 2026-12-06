@@ -43,7 +43,7 @@ def test_record_and_merge() -> None:
     srv = None
     db = None
     try:
-        srv, live_url = live_srv_helper.start(tmp / "hls_src", seconds=40, initial_published=6)
+        srv, live_url = live_srv_helper.start(tmp / "hls_src", seconds=60, initial_published=8)
         db = Database(tmp / "test.db", tool_root=tmp)
         cfg = fresh_cfg(tmp)
 
@@ -57,11 +57,11 @@ def test_record_and_merge() -> None:
         )
         rec.start()
         try:
-            deadline = time.time() + 40
+            deadline = time.time() + 45
             parts_mid = 0
             while time.time() < deadline:
                 parts_mid = len(list(rec.parts_dir.glob("part_*.ts")))
-                if parts_mid >= 2 and _dir_size(rec.parts_dir) >= 100 * 1024:
+                if parts_mid >= 2 and _dir_size(rec.parts_dir) >= 220 * 1024:
                     break
                 time.sleep(0.5)
             mid_size = _dir_size(rec.parts_dir)
@@ -98,8 +98,10 @@ def test_empty_stream_fails_gracefully() -> None:
     """A dead URL must end as failed, not hang or crash."""
     tmp = Path(tempfile.mkdtemp(prefix="fanicon_live_dead_"))
     db = Database(tmp / "test2.db", tool_root=tmp)
+    rec = None
     try:
         cfg = fresh_cfg(tmp)
+        cfg["live"]["startup_timeout_sec"] = 8
         rec = LiveRecorder(
             cfg,
             db,
@@ -109,13 +111,15 @@ def test_empty_stream_fails_gracefully() -> None:
             url="http://127.0.0.1:1/nope.m3u8",
         )
         rec.start()
-        deadline = time.time() + 30
+        deadline = time.time() + 25
         while time.time() < deadline and rec.is_alive():
             time.sleep(0.5)
         row = db.fetchone("SELECT * FROM live_recordings WHERE id=?", (rec.rec.rec_id,))
         print(f"[dead url] status={row['status']} error={row['error'][:80]!r}")
         assert row["status"] == "failed", f"expected failed, got {row['status']}"
     finally:
+        if rec is not None:
+            rec.stop(timeout=10)
         db.close()
         shutil.rmtree(tmp, ignore_errors=True)
 

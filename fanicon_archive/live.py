@@ -244,6 +244,7 @@ class LiveRecorder:
         self.max_bytes = int(live_cfg.get("max_bytes") or 0)
         self.max_seconds = int(live_cfg.get("max_record_seconds") or 0)
         self.stall_timeout = max(30, int(live_cfg.get("stall_timeout_sec") or 120))
+        self.startup_timeout = max(5, int(live_cfg.get("startup_timeout_sec") or 25))
         if not self.ffmpeg:
             # Popen([None, ...]) otherwise dies as a bare "spawn failed" and the
             # user has no idea that ffmpeg simply is not on PATH.
@@ -402,8 +403,9 @@ class LiveRecorder:
             # Wall-clock deadline as well as ffmpeg's own -t: -t counts media time,
             # so a stalled stream (no packets arriving) would never hit the limit.
             deadline = (time.monotonic() + self.max_seconds) if self.max_seconds > 0 else 0.0
+            started_mono = time.monotonic()
             last_bytes = _dir_size(self.parts_dir)
-            last_growth = time.monotonic()
+            last_growth = started_mono
             while proc.poll() is None:
                 if rec.stop_ev.is_set() or self.cancel.is_cancelled():
                     rec.stop_reason = "manual_stop"
@@ -426,6 +428,12 @@ class LiveRecorder:
                 if cur_bytes > last_bytes:
                     last_bytes = cur_bytes
                     last_growth = time.monotonic()
+                elif last_bytes == 0 and cur_bytes == 0 and (time.monotonic() - started_mono >= self.startup_timeout):
+                    log.warning("stream produced no data within %ss, stopping card=%s", self.startup_timeout, self.card_id)
+                    rec.stop_reason = "startup_timeout"
+                    rec.error = f"no data within {self.startup_timeout}s"
+                    _terminate(proc)
+                    break
                 elif time.monotonic() - last_growth >= self.stall_timeout:
                     log.warning("stream stalled for %ss, stopping card=%s", self.stall_timeout, self.card_id)
                     rec.stop_reason = "stall_timeout"

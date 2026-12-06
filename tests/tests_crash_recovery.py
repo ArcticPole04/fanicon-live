@@ -29,7 +29,7 @@ def main() -> int:
     srv = None
     db = None
     try:
-        srv, live_url = live_srv_helper.start(tmp / "hls_src", seconds=40, initial_published=6)
+        srv, live_url = live_srv_helper.start(tmp / "hls_src", seconds=60, initial_published=8)
         db = Database(tmp / "crash.db", tool_root=tmp)
         cfg = {
             "_root": str(tmp),
@@ -42,16 +42,16 @@ def main() -> int:
             cfg, db, fanclub_id=1, card_id="crash-1", title="crash test", url=live_url
         )
         rec.start()
-        deadline = time.time() + 40
+        deadline = time.time() + 45
         while time.time() < deadline:
-            if len(list(rec.parts_dir.glob("part_*.ts"))) >= 3:
+            if len(list(rec.parts_dir.glob("part_*.ts"))) >= 3 and _dir_size(rec.parts_dir) >= 220 * 1024:
                 break
             time.sleep(0.5)
         before = len(list(rec.parts_dir.glob("part_*.ts")))
         before_bytes = _dir_size(rec.parts_dir)
         print(f"parts before kill: {before}  bytes={before_bytes}")
-        if before < 3:
-            print("FAIL: never got 3 parts")
+        if before < 3 or before_bytes < 220 * 1024:
+            print("FAIL: never got enough parts/bytes before kill")
             return 1
 
         proc = rec.rec.proc

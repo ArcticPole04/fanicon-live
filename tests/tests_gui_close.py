@@ -88,6 +88,7 @@ def main() -> int:
     win = mw.MainWindow()
     win.cfg["db_path"] = work / "sqlite.db"
     win.live_tab.chk_toast.setChecked(False)
+    pre_pids = set(_pids())
     win.live_tab.on_record_now()
 
     result: dict = {}
@@ -96,14 +97,17 @@ def main() -> int:
         result["before"] = _pids()
         print("ffmpeg before close:", result["before"])
         print("recorder alive:", win.live_tab.recorder is not None)
-        # Only track PIDs this test actually started. A global before/after diff
-        # blamed unrelated ffmpeg processes (another test, a manual run) on us.
-        rec = win.live_tab.recorder
+        # Only track PIDs this test actually started. RecordNowWorker stores
+        # LiveRecorder instances in ``_recorders``, each holding ``r.rec.proc``.
+        rec_worker = win.live_tab.recorder
         tracked = set()
-        if rec is not None and getattr(rec, "proc", None) is not None:
-            tracked.add(str(rec.proc.pid))
-        else:
-            tracked = set(result["before"])
+        if rec_worker is not None:
+            for r in getattr(rec_worker, "_recorders", []) or []:
+                proc_obj = getattr(getattr(r, "rec", None), "proc", None)
+                if proc_obj is not None and getattr(proc_obj, "pid", None) is not None:
+                    tracked.add(str(proc_obj.pid))
+        if not tracked:
+            tracked = set(result["before"]) - pre_pids
         result["tracked"] = tracked
         print("tracked pids:", tracked)
         t0 = time.time()
