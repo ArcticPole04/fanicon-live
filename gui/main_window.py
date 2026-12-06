@@ -4,6 +4,7 @@ import datetime as dt
 import logging
 import shutil
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -35,6 +36,7 @@ from fanicon_archive.client import ApiError, is_auth_error
 from fanicon_archive.config import load_config, save_config
 
 from .archive_tab import ArchiveTab
+from .config_bridge import apply_cfg_to_window, collect_cfg_from_window, collect_job_sync_flags
 from .icons import ensure_theme_icons
 from .live_tab import LiveTab
 from .logging_bridge import (
@@ -104,6 +106,7 @@ class MainWindow(QMainWindow):
         self._current_sync_auto = False
         self._sync_before_media_ok: int | None = None
         self._last_progress_pct: int = 0
+        self._last_tray_refresh_mono: float = 0.0
         # refresh_local_status() bails out while a job is running. The job's ok
         # handler always runs *while* busy is still True (see _bind_worker), so
         # without this flag the post-sync refresh would be dropped for good and
@@ -496,77 +499,7 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "配置错误", str(e))
             return
 
-        self.ed_id.setText(str(self.cfg.get("fanicon_id") or ""))
-        self.ed_pw.setText(str(self.cfg.get("password") or ""))
-        cookies = self.cfg.get("cookies_path")
-        self.ed_cookies.setText(self._rel_display(cookies, "") if cookies else "")
-
-        px = self.cfg.get("proxy") or {}
-        self.chk_proxy.setChecked(bool(px.get("enabled")))
-        self.ed_proxy.setText(str(px.get("url") or ""))
-        self.chk_px_api.setChecked(bool(px.get("for_api", True)))
-        self.chk_px_media.setChecked(bool(px.get("for_media", False)))
-        self.chk_px_live.setChecked(bool(px.get("for_live", False)))
-
-        self.ed_media.setText(self._rel_display(self.cfg.get("media_dir"), "media"))
-        self.ed_db.setText(self._rel_display(self.cfg.get("db_path"), "sqlite.db"))
-        self.ed_ffmpeg.setText(str(self.cfg.get("ffmpeg_path") or ""))
-
-        dl = self.cfg.get("download") or {}
-        self.sp_workers.setValue(int(dl.get("workers") or 4))
-        self.sp_live_workers.setValue(int(dl.get("live_workers") or 2))
-
-        syn = self.cfg.get("sync") or {}
-        self.chk_def_timeline.setChecked(bool(syn.get("timeline", True)))
-        self.chk_def_group.setChecked(bool(syn.get("group_chat", True)))
-        self.chk_def_talk.setChecked(bool(syn.get("talk", True)))
-        self.chk_def_profiles.setChecked(bool(syn.get("profiles", True)))
-        self.chk_def_topics.setChecked(bool(syn.get("topics", False)))
-
-        self.chk_def_tl_image.setChecked(bool(syn.get("timeline_image", True)))
-        self.chk_def_tl_video.setChecked(bool(syn.get("timeline_video", True)))
-        self.chk_def_tl_live.setChecked(bool(syn.get("timeline_live", True)))
-        self.chk_def_tl_voice.setChecked(bool(syn.get("timeline_voice", True)))
-        self.chk_def_tl_other.setChecked(bool(syn.get("timeline_other", True)))
-
-        live = self.cfg.get("live") or {}
-        self.sp_live_poll.setValue(int(live.get("poll_seconds") or 30))
-        self.sp_live_pages.setValue(int(live.get("page_limit") or 1))
-        self.sp_live_seg.setValue(int(live.get("segment_seconds") or 10))
-        self.chk_live_auto.setChecked(bool(live.get("auto_record", True)))
-        ntf = self.cfg.get("notify") or {}
-        self.chk_live_toast.setChecked(bool(ntf.get("toast", True)))
-        self.ed_webhook.setText(str(ntf.get("webhook_url") or ""))
-        chat = str(ntf.get("webhook_chat_id") or "")
-        self.chk_webhook_telegram.setChecked(bool(chat))
-        self.ed_webhook_chat.setText(chat)
-        self.ed_webhook_chat.setEnabled(bool(chat))
-
-        logc = self.cfg.get("logging") or {}
-        self.sp_log_keep.setValue(int(logc.get("keep_sessions") or DEFAULT_KEEP_SESSIONS))
-        raw_mb = logc.get("max_mb")
-        self.sp_log_mb.setValue(DEFAULT_MAX_MB if (raw_mb is None or raw_mb == "") else max(0, int(raw_mb)))
-
-        asyn = self.cfg.get("auto_sync") or {}
-        if hasattr(self, "chk_auto_sync"):
-            self.chk_auto_sync.setChecked(bool(asyn.get("enabled", False)))
-            self.sp_auto_sync_min.setValue(max(15, min(1440, int(asyn.get("interval_minutes") or 120))))
-            self.chk_auto_sync_pause_rec.setChecked(bool(asyn.get("pause_when_recording", True)))
-            self.chk_auto_sync_notify.setChecked(bool(asyn.get("notify_on_new", True)))
-        self._apply_auto_sync_cfg()
-
-        self.chk_timeline.setChecked(self.chk_def_timeline.isChecked())
-        self.chk_group.setChecked(self.chk_def_group.isChecked())
-        self.chk_talk.setChecked(self.chk_def_talk.isChecked())
-        self.chk_profiles.setChecked(self.chk_def_profiles.isChecked())
-        if hasattr(self, "live_tab"):
-            self.live_tab.sync_from_cfg(self.cfg)
-        self.chk_topics.setChecked(self.chk_def_topics.isChecked())
-        self.chk_tl_image.setChecked(self.chk_def_tl_image.isChecked())
-        self.chk_tl_video.setChecked(self.chk_def_tl_video.isChecked())
-        self.chk_tl_live.setChecked(self.chk_def_tl_live.isChecked())
-        self.chk_tl_voice.setChecked(self.chk_def_tl_voice.isChecked())
-        self._on_timeline_master_toggled(self.chk_timeline.isChecked())
+        apply_cfg_to_window(self, self.cfg)
 
         self._refresh_session_labels()
         self._refresh_about_paths()
@@ -580,101 +513,14 @@ class MainWindow(QMainWindow):
         return p if p.is_absolute() else (self.root / p).resolve()
 
     def _ui_to_cfg(self) -> dict[str, Any]:
-        cfg = load_config(self.cfg_path, root=self.root)
-        cfg["fanicon_id"] = self.ed_id.text().strip()
-        cfg["password"] = self.ed_pw.text()
-
-        cookies = self.ed_cookies.text().strip()
-        if cookies:
-            cfg["cookies_path"] = self._resolve_user_path(cookies, "cookies.txt")
-        else:
-            cfg["cookies_path"] = None
-
-        cfg["proxy"] = {
-            "enabled": self.chk_proxy.isChecked(),
-            "url": self.ed_proxy.text().strip(),
-            "for_api": self.chk_px_api.isChecked(),
-            "for_media": self.chk_px_media.isChecked(),
-            "for_live": self.chk_px_live.isChecked(),
-        }
-
-        cfg["media_dir"] = self._resolve_user_path(self.ed_media.text(), "media")
-        cfg["db_path"] = self._resolve_user_path(self.ed_db.text(), "sqlite.db")
-        cfg["ffmpeg_path"] = self.ed_ffmpeg.text().strip()
-        cfg["download"]["workers"] = int(self.sp_workers.value())
-        cfg["download"]["live_workers"] = int(self.sp_live_workers.value())
-        cfg["live"] = {
-            "poll_seconds": int(self.sp_live_poll.value()),
-            "page_limit": int(self.sp_live_pages.value()),
-            "auto_record": self.chk_live_auto.isChecked(),
-            "segment_seconds": int(self.sp_live_seg.value()),
-            # 页面上不暴露；保留文件名里的既有值
-            "max_bytes": int((cfg.get("live") or {}).get("max_bytes") or 0),
-            "max_record_seconds": int((cfg.get("live") or {}).get("max_record_seconds") or 0),
-        }
-        tg = self.chk_webhook_telegram.isChecked()
-        url = self.ed_webhook.text().strip()
-        cfg["notify"] = {
-            "toast": self.chk_live_toast.isChecked(),
-            "webhook_url": url,
-            "webhook_token": str((cfg.get("notify") or {}).get("webhook_token") or ""),
-            "webhook_chat_id": self.ed_webhook_chat.text().strip() if tg else "",
-        }
-        cfg["sync"] = {
-            "timeline": self.chk_def_timeline.isChecked(),
-            "timeline_image": self.chk_def_tl_image.isChecked(),
-            "timeline_video": self.chk_def_tl_video.isChecked(),
-            "timeline_live": self.chk_def_tl_live.isChecked(),
-            "timeline_voice": self.chk_def_tl_voice.isChecked(),
-            "timeline_other": self.chk_def_tl_other.isChecked(),
-            "group_chat": self.chk_def_group.isChecked(),
-            "talk": self.chk_def_talk.isChecked(),
-            "profiles": self.chk_def_profiles.isChecked(),
-            "topics": self.chk_def_topics.isChecked(),
-        }
-        # 日志保留策略在设置页可改；页面未暴露 keep_sessions/max_mb 时沿用文件里的值。
-        prev_log = cfg.get("logging") or {}
-        prev_mb = prev_log.get("max_mb")
-        cfg["logging"] = {
-            "keep_sessions": int(getattr(self, "sp_log_keep", None).value())
-            if getattr(self, "sp_log_keep", None) is not None
-            else int(prev_log.get("keep_sessions") or DEFAULT_KEEP_SESSIONS),
-            "max_mb": int(getattr(self, "sp_log_mb", None).value())
-            if getattr(self, "sp_log_mb", None) is not None
-            else (DEFAULT_MAX_MB if (prev_mb is None or prev_mb == "") else max(0, int(prev_mb))),
-        }
-        prev_as = cfg.get("auto_sync") or {}
-        if hasattr(self, "chk_auto_sync"):
-            cfg["auto_sync"] = {
-                "enabled": self.chk_auto_sync.isChecked(),
-                "interval_minutes": max(15, min(1440, int(self.sp_auto_sync_min.value()))),
-                "pause_when_recording": self.chk_auto_sync_pause_rec.isChecked(),
-                "notify_on_new": self.chk_auto_sync_notify.isChecked(),
-            }
-        else:
-            cfg["auto_sync"] = dict(prev_as)
-        cfg["_root"] = self.root
-        cfg["_config_path"] = self.cfg_path
-        # keep session next to root by default
-        if not cfg.get("session_path"):
-            cfg["session_path"] = (self.root / "session.json").resolve()
+        base = load_config(self.cfg_path, root=self.root)
+        cfg = collect_cfg_from_window(self, base)
         self.cfg = cfg
         return cfg
 
     def _cfg_for_job(self) -> dict[str, Any]:
         cfg = self._ui_to_cfg()
-        cfg["sync"] = {
-            "timeline": self.chk_timeline.isChecked(),
-            "timeline_image": self.chk_tl_image.isChecked(),
-            "timeline_video": self.chk_tl_video.isChecked(),
-            "timeline_live": self.chk_tl_live.isChecked(),
-            "timeline_voice": self.chk_tl_voice.isChecked(),
-            "timeline_other": self.chk_def_tl_other.isChecked(),
-            "group_chat": self.chk_group.isChecked(),
-            "talk": self.chk_talk.isChecked(),
-            "profiles": self.chk_profiles.isChecked(),
-            "topics": self.chk_topics.isChecked(),
-        }
+        cfg["sync"] = collect_job_sync_flags(self)
         return cfg
 
     def _on_timeline_master_toggled(self, checked: bool) -> None:
@@ -925,9 +771,13 @@ class MainWindow(QMainWindow):
         if message:
             self.lbl_progress.setText(message + detail if detail and detail.strip() not in message else message)
             self.lbl_busy.setText(message)
+        prev_pct = self._last_progress_pct
         self._last_progress_pct = pct
         if self._busy:
-            self._refresh_tray_state()
+            now_mono = time.monotonic()
+            if pct != prev_pct or (now_mono - self._last_tray_refresh_mono) >= 0.5:
+                self._last_tray_refresh_mono = now_mono
+                self._refresh_tray_state()
 
     @Slot(str)
     def _on_worker_fail(self, msg: str) -> None:

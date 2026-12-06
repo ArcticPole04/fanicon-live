@@ -7,7 +7,7 @@ import logging
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QSize, Qt, Signal, Slot
+from PySide6.QtCore import QSize, Qt, QTimer, Signal, Slot
 from PySide6.QtGui import QAction, QGuiApplication, QIcon, QMovie, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -204,6 +204,11 @@ class RecentSyncTab(QWidget):
         self._thumb_loader = ThumbnailLoader(max_cache=256, max_threads=3, parent=self)
         self._thumb_loader.ready.connect(self._on_thumb_ready)
 
+        self._keyword_timer = QTimer(self)
+        self._keyword_timer.setSingleShot(True)
+        self._keyword_timer.setInterval(180)
+        self._keyword_timer.timeout.connect(self._apply_filter_and_render)
+
         self._build()
 
     # ------------------------------------------------------------------ UI
@@ -322,7 +327,9 @@ class RecentSyncTab(QWidget):
         self.ed_keyword.setClearButtonEnabled(True)
         self.ed_keyword.setMinimumWidth(140)
         self.ed_keyword.setMaximumWidth(260)
+        self.ed_keyword.textEdited.connect(self._on_keyword_edited)
         self.ed_keyword.textChanged.connect(self._on_keyword_changed)
+        self.ed_keyword.returnPressed.connect(self._apply_keyword_now)
         row3.addWidget(self.ed_keyword)
         row3.addStretch(1)
         tl.addLayout(row3)
@@ -617,8 +624,24 @@ class RecentSyncTab(QWidget):
         self._apply_filter_and_render()
 
     @Slot(str)
+    def _on_keyword_edited(self, text: str) -> None:
+        """Debounce interactive typing so rapid keystrokes don't rebuild the grid per char."""
+        self._keyword_filter = (text or "").strip().lower()
+        self._keyword_timer.start()
+
+    @Slot(str)
     def _on_keyword_changed(self, text: str) -> None:
         self._keyword_filter = (text or "").strip().lower()
+        if self.ed_keyword.hasFocus() and self._keyword_filter:
+            self._keyword_timer.start()
+            return
+        self._keyword_timer.stop()
+        self._apply_filter_and_render()
+
+    @Slot()
+    def _apply_keyword_now(self) -> None:
+        self._keyword_timer.stop()
+        self._keyword_filter = (self.ed_keyword.text() or "").strip().lower()
         self._apply_filter_and_render()
 
     def set_busy(self, busy: bool) -> None:
@@ -1118,6 +1141,10 @@ class RecentSyncTab(QWidget):
 
     # ------------------------------------------------------------------ lifecycle
     def shutdown(self) -> None:
+        try:
+            self._keyword_timer.stop()
+        except Exception:  # noqa: BLE001
+            pass
         self._stop_movie()
         try:
             self._thumb_loader.shutdown()

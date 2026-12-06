@@ -21,7 +21,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import Qt, QTimer, Slot
+from PySide6.QtCore import Qt, QThread, QTimer, Signal, Slot
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -129,6 +129,83 @@ def _fmt_duration(start: Any, end: Any) -> str:
     return f"{secs // 3600} 时 {(secs % 3600) // 60} 分"
 
 
+def _build_live_snapshot(db: Database, cfg: dict[str, Any]) -> dict[str, Any]:
+    rows = db.list_live_recordings(limit=200)
+    stats = db.live_stats()
+    fc_names: dict[int, str] = {}
+    try:
+        for fc_row in db.fetchall("SELECT fanclub_id, name FROM fanclubs"):
+            if fc_row["name"]:
+                fc_names[int(fc_row["fanclub_id"])] = str(fc_row["name"])
+    except Exception:  # noqa: BLE001
+        pass
+
+    now_ts = int(time.time())
+    live_metrics: dict[int, tuple[int, int]] = {}
+    partial_bytes: dict[int, int] = {}
+    has_recording_rows = False
+    for r in rows:
+        st_r = str(r.get("status") or "")
+        rid = int(r.get("id") or 0)
+        if st_r == "recording":
+            has_recording_rows = True
+            live_b = int(r.get("bytes") or 0)
+            try:
+                pdir = find_parts_dir_for_recording(cfg, r, db=db)
+                if pdir is not None and pdir.is_dir():
+                    live_b = sum(p.stat().st_size for p in pdir.glob("part_*.ts") if p.exists())
+            except OSError:
+                pass
+            started = int(r.get("started_at") or 0)
+            live_end = now_ts if started > 0 else 0
+            live_metrics[rid] = (live_b, live_end)
+        elif st_r == "partial" and int(r.get("bytes") or 0) <= 0:
+            try:
+                pdir = find_parts_dir_for_recording(cfg, r, db=db)
+                if pdir is not None and pdir.is_dir():
+                    pb = sum(p.stat().st_size for p in pdir.glob("part_*.ts") if p.exists())
+                    if pb > 0:
+                        partial_bytes[rid] = pb
+            except OSError:
+                pass
+
+    return {
+        "rows": rows,
+        "stats": stats,
+        "fc_names": fc_names,
+        "live_metrics": live_metrics,
+        "partial_bytes": partial_bytes,
+        "has_recording_rows": has_recording_rows,
+    }
+
+
+class _LiveTableSnapshotWorker(QThread):
+    ready = Signal(object)
+
+    def __init__(self, db_path: Path, tool_root: Path, cfg: dict[str, Any], parent=None) -> None:
+        super().__init__(parent)
+        self._db_path = db_path
+        self._tool_root = tool_root
+        self._cfg = dict(cfg)
+
+    def run(self) -> None:
+        if not self._db_path.exists():
+            return
+        db: Database | None = None
+        try:
+            db = Database(self._db_path, tool_root=self._tool_root)
+            snap = _build_live_snapshot(db, self._cfg)
+            self.ready.emit(snap)
+        except Exception as e:  # noqa: BLE001
+            log.debug("live table async refresh failed: %s", e)
+        finally:
+            if db is not None:
+                try:
+                    db.close()
+                except Exception:  # noqa: BLE001
+                    pass
+
+
 class LiveTab(QWidget):
     """直播守望 + 录制。持有 MainWindow 引用以复用配置与勾选。"""
 
@@ -142,6 +219,8 @@ class LiveTab(QWidget):
         self._last_table_sig: Any = None
         self._auth_expired_flag: bool = False
         self._active_rec_flag: bool = False
+        self._has_recording_rows: bool = False
+        self._refresh_worker: _LiveTableSnapshotWorker | None = None
         self._build()
 
         self._timer = QTimer(self)
@@ -314,58 +393,54 @@ class LiveTab(QWidget):
     @Slot()
     def _on_poll_timer(self) -> None:
         if self.isVisible():
-            self.refresh_table()
+            self.refresh_table_async()
 
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
-        self.refresh_table()
+        self.refresh_table_async()
+
+    def refresh_table_async(self, *, force: bool = False) -> None:
+        if self._alive(self._refresh_worker):
+            return
+        root = Path(getattr(self.owner, "root", "."))
+        cfg = getattr(self.owner, "cfg", None) or {}
+        db_path = Path(cfg.get("db_path") or (root / "sqlite.db"))
+        if not db_path.exists():
+            return
+        w = _LiveTableSnapshotWorker(db_path, root, cfg, parent=self)
+        self._refresh_worker = w
+        w.ready.connect(lambda snap, f=force: self._apply_table_snapshot(snap, force=f))
+
+        def _cleanup() -> None:
+            if self._refresh_worker is w:
+                self._refresh_worker = None
+            w.deleteLater()
+
+        w.finished.connect(_cleanup)
+        w.start()
 
     @Slot()
     def refresh_table(self, *, force: bool = False) -> None:
         db = self._ensure_db()
         if db is None:
             return
+        cfg = getattr(self.owner, "cfg", None) or {}
         try:
-            rows = db.list_live_recordings(limit=200)
-            stats = db.live_stats()
-            fc_names: dict[int, str] = {}
-            try:
-                for fc_row in db.fetchall("SELECT fanclub_id, name FROM fanclubs"):
-                    if fc_row["name"]:
-                        fc_names[int(fc_row["fanclub_id"])] = str(fc_row["name"])
-            except Exception:  # noqa: BLE001
-                pass
+            snap = _build_live_snapshot(db, cfg)
         except Exception as e:  # noqa: BLE001
             log.debug("live table refresh failed: %s", e)
             return
+        self._apply_table_snapshot(snap, force=force)
 
-        cfg = getattr(self.owner, "cfg", None) or {}
-        now_ts = int(time.time())
-        live_metrics: dict[int, tuple[int, int]] = {}
-        partial_bytes: dict[int, int] = {}
-        for r in rows:
-            st_r = str(r.get("status") or "")
-            rid = int(r.get("id") or 0)
-            if st_r == "recording":
-                live_b = int(r.get("bytes") or 0)
-                try:
-                    pdir = find_parts_dir_for_recording(cfg, r, db=db)
-                    if pdir is not None and pdir.is_dir():
-                        live_b = sum(p.stat().st_size for p in pdir.glob("part_*.ts") if p.exists())
-                except OSError:
-                    pass
-                started = int(r.get("started_at") or 0)
-                live_end = now_ts if started > 0 else 0
-                live_metrics[rid] = (live_b, live_end)
-            elif st_r == "partial" and int(r.get("bytes") or 0) <= 0:
-                try:
-                    pdir = find_parts_dir_for_recording(cfg, r, db=db)
-                    if pdir is not None and pdir.is_dir():
-                        pb = sum(p.stat().st_size for p in pdir.glob("part_*.ts") if p.exists())
-                        if pb > 0:
-                            partial_bytes[rid] = pb
-                except OSError:
-                    pass
+    def _apply_table_snapshot(self, snap: Any, *, force: bool = False) -> None:
+        if not isinstance(snap, dict):
+            return
+        rows = snap["rows"]
+        stats = snap["stats"]
+        fc_names = snap["fc_names"]
+        live_metrics = snap["live_metrics"]
+        partial_bytes = snap["partial_bytes"]
+        self._has_recording_rows = bool(snap.get("has_recording_rows"))
 
         sig = (
             tuple(
@@ -562,17 +637,7 @@ class LiveTab(QWidget):
             return True
         if not self._alive(self.watcher):
             return False
-        if self._active_rec_flag:
-            return True
-        db = self._ensure_db()
-        if db is not None:
-            try:
-                row = db.fetchone("SELECT 1 FROM live_recordings WHERE status='recording' LIMIT 1")
-                if row is not None:
-                    return True
-            except Exception:  # noqa: BLE001
-                pass
-        return False
+        return bool(self._active_rec_flag or self._has_recording_rows)
 
     # ------------------------------------------------------------------ actions
     @Slot()
@@ -772,6 +837,14 @@ class LiveTab(QWidget):
             except Exception:  # noqa: BLE001
                 pass
             setattr(self, attr, None)
+        rw = self._refresh_worker
+        if rw is not None:
+            try:
+                if rw.isRunning() and not rw.wait(1500):
+                    retain_orphan_worker(rw)
+            except Exception:  # noqa: BLE001
+                pass
+            self._refresh_worker = None
         if self._db is not None:
             try:
                 self._db.close()
