@@ -558,6 +558,8 @@ class MainWindow(QMainWindow):
         self.chk_group.setChecked(self.chk_def_group.isChecked())
         self.chk_talk.setChecked(self.chk_def_talk.isChecked())
         self.chk_profiles.setChecked(self.chk_def_profiles.isChecked())
+        if hasattr(self, "live_tab"):
+            self.live_tab.sync_from_cfg(self.cfg)
         self.chk_topics.setChecked(self.chk_def_topics.isChecked())
         self.chk_tl_image.setChecked(self.chk_def_tl_image.isChecked())
         self.chk_tl_video.setChecked(self.chk_def_tl_video.isChecked())
@@ -666,8 +668,7 @@ class MainWindow(QMainWindow):
             "timeline_video": self.chk_tl_video.isChecked(),
             "timeline_live": self.chk_tl_live.isChecked(),
             "timeline_voice": self.chk_tl_voice.isChecked(),
-            # 同步页不提供「其他」；始终关闭，避免拉入 OGP 等杂项
-            "timeline_other": False,
+            "timeline_other": self.chk_def_tl_other.isChecked(),
             "group_chat": self.chk_group.isChecked(),
             "talk": self.chk_talk.isChecked(),
             "profiles": self.chk_profiles.isChecked(),
@@ -1644,7 +1645,9 @@ class MainWindow(QMainWindow):
             self.ed_ffmpeg.setText(path)
 
     def _detect_ffmpeg(self) -> None:
-        found = shutil.which("ffmpeg")
+        from fanicon_archive.media import find_ffmpeg
+
+        found = find_ffmpeg(self.cfg) or shutil.which("ffmpeg")
         if found:
             self.ed_ffmpeg.setText(found)
             self._set_status(f"找到 ffmpeg: {found}")
@@ -1653,7 +1656,7 @@ class MainWindow(QMainWindow):
             QMessageBox.information(
                 self,
                 "ffmpeg",
-                "PATH 中未找到 ffmpeg。\n请安装后重试，或点浏览选择 ffmpeg.exe。",
+                "未找到 ffmpeg（包括内置 bin/ 与 PATH）。\n请安装后重试，或点浏览选择 ffmpeg.exe。",
             )
 
     # ------------------------------------------------------------------ tray & auto-sync

@@ -118,12 +118,8 @@ class LoginWorker(BaseWorker):
             self.status.emit("正在登录…")
             self.progress.emit(10, "登录中…", {})
             session_path = Path(self.cfg["session_path"])
-            if self.force and session_path.exists():
-                session_path.unlink()
-                self.status.emit("已清除旧 session，重新登录…")
-
             client = FaniconClient(self.cfg)
-            me = client.ensure_login()
+            me = client.ensure_login(ignore_saved_session=bool(self.force))
             client.save_session(session_path)
             self.progress.emit(100, "登录成功", {})
             self.status.emit(

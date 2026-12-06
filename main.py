@@ -26,11 +26,8 @@ def setup_log(verbose: bool = False) -> None:
 
 def cmd_login(cfg: dict) -> int:
     client = FaniconClient(cfg)
-    # force password / cookies login
-    session_path = Path(cfg["session_path"])
-    if session_path.exists():
-        session_path.unlink()
-    me = client.ensure_login()
+    # force password / cookies login without deleting existing session before verification
+    me = client.ensure_login(ignore_saved_session=True)
     print(f"登录成功: id={me.get('id')} name={me.get('name')} email={me.get('email')}")
     print(f"会话已保存: {cfg['session_path']}")
     return 0

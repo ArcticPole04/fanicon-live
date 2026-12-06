@@ -263,7 +263,8 @@ class MediaStore:
             ext = force_ext if force_ext.startswith(".") else f".{force_ext}"
         else:
             ext = Path(base).suffix or ext_from_url(url)
-        parts = [safe_name(str(ref_id), 40), stem[:40]]
+        stem_part = f"{stem[:40]}_{url_fingerprint(url)[:6]}" if len(stem) > 40 else stem
+        parts = [safe_name(str(ref_id), 40), stem_part]
         if index is not None:
             parts.append(str(index))
         # master.m3u8 -> nicer name for mp4
@@ -533,6 +534,7 @@ class MediaStore:
                             # Permanent client error: don't burn retries or leave an empty .part.
                             part = dest.with_suffix(dest.suffix + ".part")
                             part.unlink(missing_ok=True)
+                            part.with_name(part.name + ".etag").unlink(missing_ok=True)
                             self._untrack_partial(part)
                             permanent_err = True
                             break
@@ -685,6 +687,7 @@ class MediaStore:
         walks ``_http_modes()`` so a dead proxy falls through to direct.
         """
         tmp = dest.with_suffix(dest.suffix + ".part")
+        etag_file = tmp.with_name(tmp.name + ".etag")
         self._track_partial(tmp)
         session = self._http(use_proxy)
         restarted = False
@@ -693,6 +696,13 @@ class MediaStore:
             headers: dict[str, str] = {}
             if offset > 0:
                 headers["Range"] = f"bytes={offset}-"
+                if etag_file.exists():
+                    try:
+                        val = etag_file.read_text(encoding="utf-8").strip()
+                        if val:
+                            headers["If-Range"] = val
+                    except OSError:
+                        pass
             self.cancel.check()
             req_timeout = (min(15.0, float(self.timeout)), float(self.timeout))
             with session.get(url, stream=True, timeout=req_timeout, headers=headers) as r:
@@ -707,6 +717,7 @@ class MediaStore:
                             offset,
                         )
                         tmp.unlink(missing_ok=True)
+                        etag_file.unlink(missing_ok=True)
                         offset = 0
                         if restarted:
                             raise RuntimeError(f"invalid Content-Range: {crange!r}")
@@ -720,6 +731,7 @@ class MediaStore:
                     log.info("range not satisfiable for %s (partial %.1fMB), restarting from 0",
                              dest.name, offset / (1024 * 1024))
                     tmp.unlink(missing_ok=True)
+                    etag_file.unlink(missing_ok=True)
                     offset = 0
                     if restarted:
                         r.raise_for_status()
@@ -731,6 +743,7 @@ class MediaStore:
                     # cannot be trusted, so start over exactly once.
                     log.info("range not honoured for %s, restarting from 0", dest.name)
                     tmp.unlink(missing_ok=True)
+                    etag_file.unlink(missing_ok=True)
                     offset = 0
                     if restarted:
                         r.raise_for_status()
@@ -739,6 +752,13 @@ class MediaStore:
                         continue
                 else:
                     r.raise_for_status()
+                if offset == 0:
+                    validator = (r.headers.get("ETag") or r.headers.get("Last-Modified") or "").strip()
+                    if validator:
+                        try:
+                            etag_file.write_text(validator, encoding="utf-8")
+                        except OSError:
+                            pass
                 ctype = (r.headers.get("Content-Type") or "").split(";")[0].strip().lower()
                 if dest.suffix in {"", ".bin"} and ctype and offset == 0:
                     guess = mimetypes.guess_extension(ctype) or ""
@@ -748,6 +768,7 @@ class MediaStore:
                         self._untrack_partial(tmp)
                         dest = dest.with_suffix(guess)
                         tmp = dest.with_suffix(dest.suffix + ".part")
+                        etag_file = tmp.with_name(tmp.name + ".etag")
                         self._track_partial(tmp)
                 # Expected final size, from Content-Range when resuming.
                 expected_total = 0
@@ -810,11 +831,13 @@ class MediaStore:
                         expected_total,
                     )
                     tmp.unlink(missing_ok=True)
+                    etag_file.unlink(missing_ok=True)
                     if restarted:
                         raise RuntimeError(f"truncated body ({size} of {expected_total} bytes)")
                     restarted = True
                     continue
                 tmp.replace(dest)
+                etag_file.unlink(missing_ok=True)
                 self._untrack_partial(tmp)
                 return dest
 

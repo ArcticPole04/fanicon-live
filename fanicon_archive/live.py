@@ -1001,6 +1001,12 @@ class LiveWatcher:
     def _record_api_error(self, err: ApiError) -> None:
         if not is_auth_error(err):
             return
+        sp = self.cfg.get("session_path")
+        if sp:
+            try:
+                self.client.load_session(Path(sp))
+            except Exception:  # noqa: BLE001
+                pass
         self._consec_auth_errors += 1
         if self._consec_auth_errors >= 2 and not self._auth_alerted:
             self._auth_alerted = True
@@ -1165,6 +1171,7 @@ class LiveWatcher:
         # Re-read the join list now and then: a community joined while the
         # watcher is running used to stay invisible until a restart.
         refresh_every = max(1, int(600 / max(1, self.poll_seconds)))
+        empty_refresh_every = max(1, int(60 / max(1, self.poll_seconds)))
         cycle = 0
         try:
             while not self.cancel.is_cancelled():
@@ -1176,13 +1183,19 @@ class LiveWatcher:
                 except Exception as e:  # noqa: BLE001
                     log.warning("poll cycle error: %s", e)
                 cycle += 1
-                if cycle % refresh_every == 0:
+                due_refresh = (not fanclubs and cycle % empty_refresh_every == 0) or (
+                    cycle % refresh_every == 0
+                )
+                if due_refresh:
                     fresh = self.fanclubs()
                     if fresh and [f["id"] for f in fresh] != [f["id"] for f in fanclubs]:
                         log.info("community list changed: %s -> %s", len(fanclubs), len(fresh))
                         fanclubs = fresh
                         self._emit(type="watch_start", fanclubs=[f["name"] for f in fanclubs])
-                if self.cancel.wait(self.poll_seconds):
+                wait_sec = self.poll_seconds
+                if self._consec_auth_errors >= 2:
+                    wait_sec = min(self.poll_seconds * (2 ** min(self._consec_auth_errors - 1, 4)), 900)
+                if self.cancel.wait(wait_sec):
                     break
         finally:
             with self._lock:

@@ -138,6 +138,7 @@ class LiveTab(QWidget):
         self.watcher = None  # type: ignore[assignment]
         self.recorder = None  # type: ignore[assignment]
         self._db: Database | None = None
+        self._db_path: Path | None = None
         self._last_table_sig: Any = None
         self._auth_expired_flag: bool = False
         self._active_rec_flag: bool = False
@@ -263,19 +264,41 @@ class LiveTab(QWidget):
 
     # ------------------------------------------------------------------ db
     def _ensure_db(self) -> Database | None:
-        if self._db is not None:
-            return self._db
         root = Path(getattr(self.owner, "root", "."))
         try:
             cfg = self.owner.cfg or {}
-            db_path = cfg.get("db_path") or (root / "sqlite.db")
-            if not Path(db_path).exists():
+            db_path = Path(cfg.get("db_path") or (root / "sqlite.db"))
+            try:
+                resolved = db_path.resolve()
+            except OSError:
+                resolved = db_path
+            if self._db is not None and self._db_path == resolved:
+                return self._db
+            if self._db is not None:
+                try:
+                    self._db.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                self._db = None
+                self._db_path = None
+            if not db_path.exists():
                 return None
-            self._db = Database(Path(db_path), tool_root=root)
+            self._db = Database(db_path, tool_root=root)
+            self._db_path = resolved
             return self._db
         except Exception as e:  # noqa: BLE001
             log.debug("live tab db open failed: %s", e)
             return None
+
+    def sync_from_cfg(self, cfg: dict[str, Any]) -> None:
+        live = cfg.get("live") or {}
+        ntf = cfg.get("notify") or {}
+        try:
+            self.sp_interval.setValue(max(20, min(600, int(live.get("poll_seconds") or 30))))
+        except (TypeError, ValueError):
+            pass
+        self.chk_auto_record.setChecked(bool(live.get("auto_record", True)))
+        self.chk_toast.setChecked(bool(ntf.get("toast", True)))
 
     def _mark_interrupted(self) -> None:
         db = self._ensure_db()

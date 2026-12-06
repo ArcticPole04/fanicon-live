@@ -970,6 +970,7 @@ class Syncer:
                     url=url,
                     ref_id=ref_id,
                     index=cand_idx,
+                    force_ext=".mp4" if is_hls_url(url) else None,
                 ).resolve()
                 if cand not in reserved_paths:
                     idx = cand_idx

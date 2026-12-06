@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import threading
 import time
@@ -52,6 +53,7 @@ class FaniconClient:
             self.session.proxies.update({"http": p, "https": p})
             log.info("API via proxy: %s", redact_url(str(p)))
         else:
+            self.session.trust_env = False
             log.info(
                 "API direct (no proxy)%s",
                 "" if not px.get("enabled") else " — proxy.for_api=false",
@@ -72,7 +74,9 @@ class FaniconClient:
             "saved_at": int(time.time()),
         }
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(str(tmp), str(path))
         log.info("session saved: %s", path)
 
     def load_session(self, path: Path) -> bool:
@@ -201,6 +205,13 @@ class FaniconClient:
                             retries,
                         )
                         backoff = min(2.0 * attempt, 6.0)
+                        if r.status_code == 429:
+                            ra_raw = (r.headers.get("Retry-After") or "").strip()
+                            if ra_raw:
+                                try:
+                                    backoff = max(1.0, min(120.0, float(ra_raw)))
+                                except ValueError:
+                                    pass
                         if self.cancel is not None and hasattr(self.cancel, "wait"):
                             if self.cancel.wait(backoff):
                                 self.cancel.check()
@@ -279,7 +290,7 @@ class FaniconClient:
             clear()
         self.csrf_token = None
 
-    def ensure_login(self) -> dict:
+    def ensure_login(self, *, ignore_saved_session: bool = False) -> dict:
         """Load session/cookies then verify; fallback password login."""
         cfg = self.cfg
         session_path = Path(cfg["session_path"])
@@ -301,7 +312,7 @@ class FaniconClient:
                 log.warning("cookies.txt unusable (%s); falling back to session/password", e)
                 self._clear_auth()
 
-        if self.load_session(session_path):
+        if not ignore_saved_session and self.load_session(session_path):
             try:
                 if not self.csrf_token:
                     self.refresh_csrf()

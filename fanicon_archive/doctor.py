@@ -51,6 +51,7 @@ class DoctorReport:
     residuals: list[ResidualItem] = field(default_factory=list)
     residual_bytes: int = 0
     missing: list[MissingMediaItem] = field(default_factory=list)
+    missing_live: list[dict[str, Any]] = field(default_factory=list)
 
 
 def _is_under_any(path: Path, parents: set[Path]) -> bool:
@@ -94,7 +95,13 @@ def scan_archive_health(db: Database, cfg: dict[str, Any]) -> DoctorReport:
         fid = int(r["fanclub_id"])
         lp = str(r["local_path"] or "")
         abs_p = resolve_under_root(lp, tool_root) if lp else None
-        if abs_p is None or not abs_p.is_file():
+        is_valid = False
+        if abs_p is not None and abs_p.is_file():
+            try:
+                is_valid = abs_p.stat().st_size > 0
+            except OSError:
+                is_valid = False
+        if not is_valid:
             missing.append(
                 MissingMediaItem(
                     id=int(r["id"]),
@@ -133,13 +140,24 @@ def scan_archive_health(db: Database, cfg: dict[str, Any]) -> DoctorReport:
             st.other_bytes += sz
 
     # Also include completed live_recordings MP4s not already counted via media_files
+    missing_live: list[dict[str, Any]] = []
     for rr in db.fetchall(
-        "SELECT fanclub_id, local_path FROM live_recordings WHERE status='completed' AND local_path != ''"
+        "SELECT id, fanclub_id, local_path FROM live_recordings WHERE status='completed' AND local_path != ''"
     ):
         fid = int(rr["fanclub_id"])
         abs_p = resolve_under_root(str(rr["local_path"]), tool_root)
-        if abs_p is None or not abs_p.is_file():
+        live_ok = False
+        if abs_p is not None and abs_p.is_file():
+            try:
+                live_ok = abs_p.stat().st_size > 0
+            except OSError:
+                live_ok = False
+        if not live_ok:
+            missing_live.append(
+                {"id": int(rr["id"]), "fanclub_id": fid, "local_path": str(rr["local_path"])}
+            )
             continue
+        assert abs_p is not None
         resolved_p = abs_p.resolve()
         if resolved_p in seen_files:
             continue
@@ -204,6 +222,7 @@ def scan_archive_health(db: Database, cfg: dict[str, Any]) -> DoctorReport:
         residuals=residuals,
         residual_bytes=residual_bytes,
         missing=missing,
+        missing_live=missing_live,
     )
 
 

@@ -12,8 +12,8 @@ proxy:
   enabled: false
   url: "http://127.0.0.1:7890"   # 示例代理地址（如 Clash 默认 7890），按实际软件填写
   for_api: true       # fanicon.net 接口是否走代理
-  for_media: true     # 图片 CDN（直连被墙时必开；需 enabled: true）
-  for_live: true      # 直播流（流量最大）
+  for_media: false    # 图片 CDN（直连被墙时再开；需 enabled: true）
+  for_live: false     # 直播流（流量最大）
 
 media_dir: "./media"
 db_path: "./sqlite.db"

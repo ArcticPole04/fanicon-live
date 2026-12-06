@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import os
 import re
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -292,7 +294,8 @@ def load_config(
     raw_rate = data.get("rate_limit_sec")
     data["rate_limit_sec"] = 0.35 if (raw_rate is None or raw_rate == "") else max(0.0, float(raw_rate))
     data["fanicon_id"] = str(data.get("fanicon_id") or "").strip()
-    data["password"] = data.get("password") or ""
+    raw_pw = data.get("password")
+    data["password"] = "" if raw_pw is None else str(raw_pw)
     ff = str(data.get("ffmpeg_path") or "").strip()
     data["ffmpeg_path"] = ff
     return data
@@ -328,8 +331,16 @@ def save_config(cfg: dict[str, Any], path: str | Path | None = None) -> Path:
         s = "" if v is None else str(v)
         if s == "":
             return '""'
-        # quote if needed
-        if any(ch in s for ch in (':', '#', '{', '}', '[', ']', ',', '&', '*', '!', '|', '>', '\'', '"', '%', '@', '`')) or s.strip() != s:
+        low = s.lower()
+        looks_scalar = low in {"true", "false", "yes", "no", "on", "off", "null", "~", "none"} or bool(
+            re.fullmatch(r"[+-]?\d+(?:\.\d+)?", s)
+        )
+        # quote if needed (including numeric/bool/null-like strings so leading zeros survive YAML)
+        if (
+            looks_scalar
+            or any(ch in s for ch in (':', '#', '{', '}', '[', ']', ',', '&', '*', '!', '|', '>', '\'', '"', '%', '@', '`'))
+            or s.strip() != s
+        ):
             esc = s.replace('\\', '\\\\').replace('"', '\\"')
             return f'"{esc}"'
         return s
@@ -417,5 +428,7 @@ def save_config(cfg: dict[str, Any], path: str | Path | None = None) -> Path:
     ]
 
     cfg_path.parent.mkdir(parents=True, exist_ok=True)
-    cfg_path.write_text("\n".join(lines), encoding="utf-8")
+    tmp_path = cfg_path.with_name(f".{cfg_path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    tmp_path.write_text("\n".join(lines), encoding="utf-8")
+    os.replace(str(tmp_path), str(cfg_path))
     return cfg_path.resolve()
