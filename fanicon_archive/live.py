@@ -463,6 +463,12 @@ class LiveRecorder:
                 rec.stop_reason = "eof" if proc.returncode == 0 else "error_exit"
             if registered:
                 self.cancel.unregister(proc)
+            stdin = getattr(proc, "stdin", None)
+            if stdin is not None:
+                try:
+                    stdin.close()
+                except OSError:
+                    pass
             if proc.stderr is not None:
                 try:
                     proc.stderr.close()
@@ -597,10 +603,11 @@ def _terminate(proc: subprocess.Popen) -> None:
         stdin = getattr(proc, "stdin", None)
         if stdin is not None:
             try:
-                stdin.write("q\n")
+                payload: str | bytes = "q\n" if hasattr(stdin, "encoding") else b"q\n"
+                stdin.write(payload)  # type: ignore[arg-type]
                 stdin.flush()
                 stdin.close()
-            except (OSError, ValueError):
+            except (OSError, ValueError, TypeError):
                 pass
             try:
                 proc.wait(timeout=3.0)
@@ -790,6 +797,12 @@ def _concat_ts_to_mp4(
                     proc.kill()
                     proc.wait(timeout=3)
                 except (subprocess.TimeoutExpired, OSError):
+                    pass
+            stdin = getattr(proc, "stdin", None)
+            if stdin is not None:
+                try:
+                    stdin.close()
+                except OSError:
                     pass
             if proc.stderr is not None:
                 try:

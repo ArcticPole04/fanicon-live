@@ -99,6 +99,20 @@ class TestP4BatchA(unittest.TestCase):
         _terminate(proc)
         self.assertEqual(proc.poll(), 0)
 
+    def test_terminate_sends_q_binary_stdin(self) -> None:
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                "import sys; line = sys.stdin.buffer.readline(); sys.exit(0 if line.strip() == b'q' else 9)",
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        _terminate(proc)
+        self.assertEqual(proc.poll(), 0)
+
     def test_commit_data_request_bypasses_tray_and_prompt(self) -> None:
         tmp = Path(tempfile.mkdtemp(prefix="fanicon_p4_commit_"))
         orig_app_root_mw = mw.app_root
