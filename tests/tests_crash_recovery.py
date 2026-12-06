@@ -84,7 +84,7 @@ def main() -> int:
 
         recovered = int(row["bytes"])
         out = tmp / row["local_path"]
-        if row["status"] == "completed":
+        if str(row["local_path"] or "").endswith(".mp4"):
             if not out.exists() or out.stat().st_size <= 0:
                 print(f"FAIL: merged mp4 missing/empty: {out}")
                 return 1
