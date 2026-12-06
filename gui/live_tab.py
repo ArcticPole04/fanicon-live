@@ -407,7 +407,7 @@ class LiveTab(QWidget):
         db_path = Path(cfg.get("db_path") or (root / "sqlite.db"))
         if not db_path.exists():
             return
-        w = _LiveTableSnapshotWorker(db_path, root, cfg, parent=self)
+        w = _LiveTableSnapshotWorker(db_path, root, cfg)
         self._refresh_worker = w
         w.ready.connect(lambda snap, f=force: self._apply_table_snapshot(snap, force=f))
 
@@ -839,6 +839,10 @@ class LiveTab(QWidget):
             setattr(self, attr, None)
         rw = self._refresh_worker
         if rw is not None:
+            try:
+                rw.ready.disconnect()
+            except Exception:  # noqa: BLE001
+                pass
             try:
                 if rw.isRunning() and not rw.wait(1500):
                     retain_orphan_worker(rw)
