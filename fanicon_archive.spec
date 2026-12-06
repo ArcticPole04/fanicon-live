@@ -37,6 +37,7 @@ a = Analysis(
         "gui",
         "gui.app",
         "gui.archive_tab",
+        "gui.config_bridge",
         "gui.doctor_panel",
         "gui.fluent_styles",
         "gui.icons",

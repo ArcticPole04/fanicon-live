@@ -150,7 +150,7 @@ fanicon-live/
 ├── gui/                    # PySide6 桌面界面、主题样式、托盘控制、定时调度、日志桥接
 ├── tests/                  # 单元测试与回归测试套件（含本地滑动窗口 HLS 测试服务）
 ├── tools/                  # 辅助脚本（如 write_ffmpeg_path.py）
-├── .github/workflows/      # GitHub Actions CI 配置（ci.yml）
+├── .github/workflows/      # GitHub Actions CI 与发布工作流（ci.yml / release.yml）
 ├── main.py                 # CLI 入口
 ├── gui_main.py             # GUI 入口
 ├── run_tests.py            # 统一测试运行器
