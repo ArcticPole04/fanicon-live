@@ -375,6 +375,22 @@ class ArchiveTab(QWidget):
 
     @Slot()
     def on_start_export(self) -> None:
+        out_dir = self._resolve_export_dir()
+        if out_dir.exists() and out_dir.is_dir():
+            try:
+                has_entries = any(out_dir.iterdir())
+            except OSError:
+                has_entries = False
+            if has_entries:
+                ans = QMessageBox.question(
+                    self,
+                    "覆盖导出目录",
+                    f"目标目录非空：\n{out_dir}\n\n继续导出将覆盖同名文件，是否继续？",
+                    QMessageBox.Yes | QMessageBox.No,
+                    QMessageBox.No,
+                )
+                if ans != QMessageBox.Yes:
+                    return
         fid = self.cmb_export_fc.currentData()
         opts = {
             "out_dir": self.ed_export_dir.text().strip() or "./exports",

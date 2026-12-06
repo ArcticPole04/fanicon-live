@@ -35,6 +35,25 @@ def _esc(val: Any) -> str:
     return html.escape("" if val is None else str(val), quote=True)
 
 
+def _quote_rel_path(rel_path: str) -> str:
+    """Percent-encode each path segment while preserving '/' and '.'/'..'."""
+    return "/".join(
+        urllib.parse.quote(seg, safe="") if seg not in ("", ".", "..") else seg
+        for seg in str(rel_path or "").split("/")
+    )
+
+
+def _esc_md_html(val: Any) -> str:
+    """Escape angle brackets in Markdown prose so raw HTML tags cannot execute."""
+    s = "" if val is None else str(val)
+    return s.replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _esc_md_label(val: Any) -> str:
+    """Escape Markdown link labels and headings against HTML/bracket injection."""
+    return _esc_md_html(val).replace("[", "\\[").replace("]", "\\]")
+
+
 def _safe_href_url(url: str) -> str:
     s = (url or "").strip()
     low = s.lower()
@@ -519,24 +538,24 @@ def _render_media_md(grouped: dict[str, Any], out_file: Path) -> list[str]:
     lines: list[str] = []
     for im in grouped["images"]:
         if im["exists"] and im["abs_path"] is not None:
-            lines.append(f"![{im['name']}]({_rel_media_url(im['abs_path'], out_file)})")
+            lines.append(f"![{_esc_md_label(im['name'])}]({_rel_media_url(im['abs_path'], out_file)})")
         else:
-            lines.append(f"- [本地文件缺失] `{im['name']}`")
+            lines.append(f"- [本地文件缺失] `{_esc_md_html(im['name'])}`")
     for vid in grouped["videos"]:
         if vid["exists"] and vid["abs_path"] is not None:
-            lines.append(f"- [视频: {vid['name']}]({_rel_media_url(vid['abs_path'], out_file)})")
+            lines.append(f"- [视频: {_esc_md_label(vid['name'])}]({_rel_media_url(vid['abs_path'], out_file)})")
         else:
-            lines.append(f"- [本地视频缺失] `{vid['name']}`")
+            lines.append(f"- [本地视频缺失] `{_esc_md_html(vid['name'])}`")
     for aud in grouped["audios"]:
         if aud["exists"] and aud["abs_path"] is not None:
-            lines.append(f"- [语音: {aud['name']}]({_rel_media_url(aud['abs_path'], out_file)})")
+            lines.append(f"- [语音: {_esc_md_label(aud['name'])}]({_rel_media_url(aud['abs_path'], out_file)})")
         else:
-            lines.append(f"- [本地音频缺失] `{aud['name']}`")
+            lines.append(f"- [本地音频缺失] `{_esc_md_html(aud['name'])}`")
     for oth in grouped["others"]:
         if oth["exists"] and oth["abs_path"] is not None:
-            lines.append(f"- [附件: {oth['name']}]({_rel_media_url(oth['abs_path'], out_file)})")
+            lines.append(f"- [附件: {_esc_md_label(oth['name'])}]({_rel_media_url(oth['abs_path'], out_file)})")
         else:
-            lines.append(f"- [本地文件缺失] `{oth['name']}`")
+            lines.append(f"- [本地文件缺失] `{_esc_md_html(oth['name'])}`")
     return lines
 
 
@@ -779,24 +798,24 @@ class ArchiveExporter:
             total_cnt += len(items)
             if fmt == "md":
                 md_file = sub_dir / f"{ym}.md"
-                lines = [f"# {fc_name} · 时间线 ({ym})\n"]
+                lines = [f"# {_esc_md_html(fc_name)} · 时间线 ({_esc_md_html(ym)})\n"]
                 for it in items:
                     f = it["fields"]
-                    author = f["author"] or fc_name
+                    author = _esc_md_html(f["author"] or fc_name)
                     badges = []
                     if f["is_fixed"]:
                         badges.append("置顶")
                     if f["is_manager"]:
                         badges.append("运营")
                     b_str = f" [{' / '.join(badges)}]" if badges else ""
-                    lines.append(f"## {it['ts_str']} · {author}{b_str} (#{it['id']})\n")
+                    lines.append(f"## {_esc_md_html(it['ts_str'])} · {author}{b_str} (#{_esc_md_html(it['id'])})\n")
                     if f["title"]:
-                        lines.append(f"**{f['title']}**\n")
+                        lines.append(f"**{_esc_md_html(f['title'])}**\n")
                     if f["body"]:
-                        lines.append(f"{f['body']}\n")
+                        lines.append(f"{_esc_md_html(f['body'])}\n")
                     ext = _safe_href_url(f["ext_url"])
                     if ext:
-                        lines.append(f"外链：<{ext}>\n")
+                        lines.append(f"外链：<{_esc_md_html(ext)}>\n")
                     lines.extend(_render_media_md(it["grouped_media"], md_file))
                     lines.append(f"\n赞 {f['like_count']} · 评论 {f['comment_count']}\n\n---\n")
                 md_file.write_text("\n".join(lines), encoding="utf-8")
@@ -938,16 +957,16 @@ class ArchiveExporter:
             if fmt == "md":
                 md_name = f"{sub_name}.md" if key == "all" else f"{key}.md"
                 md_file = sub_dir / md_name
-                lines = [f"# {fc_name} · {label} ({title_tag})\n"]
+                lines = [f"# {_esc_md_html(fc_name)} · {_esc_md_html(label)} ({_esc_md_html(title_tag)})\n"]
                 last_day = ""
                 for it in items:
                     if it["date"] and it["date"] != last_day:
                         last_day = it["date"]
-                        lines.append(f"\n### {last_day}\n")
+                        lines.append(f"\n### {_esc_md_html(last_day)}\n")
                     f = it["fields"]
                     role_tag = " [艺人]" if f["is_icon"] else (" [运营]" if f["is_manager"] else "")
-                    author = f["author"] or "成员"
-                    lines.append(f"- **{it['ts_str']} {author}{role_tag}**：{f['body']}")
+                    author = _esc_md_html(f["author"] or "成员")
+                    lines.append(f"- **{_esc_md_html(it['ts_str'])} {author}{role_tag}**：{_esc_md_html(f['body'])}")
                     for ml in _render_media_md(it["grouped_media"], md_file):
                         lines.append(f"  {ml}")
                 md_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -1086,12 +1105,15 @@ class ArchiveExporter:
         sub_dir.mkdir(parents=True, exist_ok=True)
         if fmt == "md":
             out_file = sub_dir / "live.md"
-            lines = [f"# {fc_name} · 直播录播与回放\n"]
+            lines = [f"# {_esc_md_html(fc_name)} · 直播录播与回放\n"]
             for en in entries:
+                t_md = _esc_md_html(en["title"])
+                s_md = _esc_md_html(en["source"])
+                ts_md = _esc_md_html(en["ts_str"])
                 if en["exists"] and en["abs_path"] is not None:
-                    lines.append(f"- **{en['title']}** ({en['source']} · {en['ts_str']})：[{en['name']}]({_rel_media_url(en['abs_path'], out_file)})")
+                    lines.append(f"- **{t_md}** ({s_md} · {ts_md})：[{_esc_md_label(en['name'])}]({_rel_media_url(en['abs_path'], out_file)})")
                 else:
-                    lines.append(f"- **{en['title']}** ({en['source']} · {en['ts_str']})：[本地文件缺失] `{en['name']}`")
+                    lines.append(f"- **{t_md}** ({s_md} · {ts_md})：[本地文件缺失] `{_esc_md_html(en['name'])}`")
             out_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
             return len(entries), f"live/{out_file.name}", 1
 
@@ -1143,7 +1165,7 @@ class ArchiveExporter:
             if not links:
                 continue
             items_html = "".join(
-                f'<div style="margin:6px 0"><a href="{_esc(href)}">{_esc(label)}</a> '
+                f'<div style="margin:6px 0"><a href="{_esc(_quote_rel_path(href))}">{_esc(label)}</a> '
                 f'<span class="muted">({cnt} 条)</span></div>'
                 for label, href, cnt in links
             )
@@ -1151,7 +1173,7 @@ class ArchiveExporter:
         if st["live_link"]:
             parts.append(
                 f'<section class="card"><h2>直播录播</h2>'
-                f'<a href="{_esc(st["live_link"])}">查看全部直播 ({st["live"]} 场)</a></section>'
+                f'<a href="{_esc(_quote_rel_path(st["live_link"]))}">查看全部直播 ({st["live"]} 场)</a></section>'
             )
         doc = _html_shell(
             title=f"{st['name']} - 归档目录",
@@ -1170,8 +1192,9 @@ class ArchiveExporter:
     ) -> None:
         cards = []
         for st in fc_summaries:
+            card_href = _quote_rel_path(f"{st['dir']}/index.html")
             cards.append(
-                f'<a class="card" href="{_esc(st["dir"])}/index.html" style="display:block;color:inherit;text-decoration:none">'
+                f'<a class="card" href="{_esc(card_href)}" style="display:block;color:inherit;text-decoration:none">'
                 f'<h2 style="margin:0 0 6px;font-size:18px">{_esc(st["name"])}</h2>'
                 f'<div class="muted">帖子 {st["cards"]} · 消息 {st["messages"]} · 直播 {st["live"]}</div>'
                 f"</a>"
@@ -1203,7 +1226,7 @@ class ArchiveExporter:
             f"- 社区：{totals['fanclubs']} 个 · 帖子：{totals['cards']} 条 · 消息：{totals['messages']} 条 · 直播：{totals['live']} 场\n",
         ]
         for st in fc_summaries:
-            lines.append(f"## {st['name']} (ID: {st['id']})\n")
+            lines.append(f"## {_esc_md_html(st['name'])} (ID: {st['id']})\n")
             for title, links in (
                 ("时间线", st["timeline_links"]),
                 ("群聊", st["group_links"]),
@@ -1213,8 +1236,10 @@ class ArchiveExporter:
                 if links:
                     lines.append(f"### {title}")
                     for label, href, cnt in links:
-                        lines.append(f"- [{label}]({st['dir']}/{href}) ({cnt} 条)")
+                        md_href = _quote_rel_path(f"{st['dir']}/{href}")
+                        lines.append(f"- [{_esc_md_label(label)}]({md_href}) ({cnt} 条)")
             if st["live_link"]:
-                lines.append(f"### 直播\n- [直播录播 ({st['live']} 场)]({st['dir']}/{st['live_link']})")
+                live_href = _quote_rel_path(f"{st['dir']}/{st['live_link']}")
+                lines.append(f"### 直播\n- [直播录播 ({st['live']} 场)]({live_href})")
             lines.append("")
         out_file.write_text("\n".join(lines), encoding="utf-8")

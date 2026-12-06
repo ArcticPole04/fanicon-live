@@ -30,5 +30,6 @@ def run() -> int:
     app.setStyleSheet(stylesheet_for(theme, icons))
 
     win = MainWindow()
+    app.commitDataRequest.connect(win.on_session_commit_data)
     win.show()
     return app.exec()

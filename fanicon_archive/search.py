@@ -176,6 +176,7 @@ def search_archive(
 
     like_pat = f"%{_escape_like(kw)}%"
     hits: list[SearchHit] = []
+    has_more = False
 
     if src_filter in ("all", "timeline"):
         sql = "SELECT id, fanclub_id, created_at, raw_json FROM cards WHERE raw_json LIKE ? ESCAPE '\\'"
@@ -184,42 +185,55 @@ def search_archive(
             sql += " AND fanclub_id=?"
             params.append(int(query.fanclub_id))
         sql += " ORDER BY created_at DESC, id DESC"
-        for row in db.fetchall(sql, params):
-            try:
-                raw = json.loads(row["raw_json"] or "{}")
-                if not isinstance(raw, dict):
-                    continue
-            except Exception:
-                continue
-            fields = extract_card_fields(raw)
-            title = fields["title"]
-            body = fields["body"]
-            author = fields["author"]
-            if (
-                kw_lower not in title.lower()
-                and kw_lower not in body.lower()
-                and kw_lower not in author.lower()
-            ):
-                continue
-            fid = int(row["fanclub_id"])
-            ts_val, ts_str, _ = parse_ts(row["created_at"] or raw.get("createdAt"))
-            combined = f"{title} {body}".strip() or author
-            hits.append(
-                SearchHit(
-                    source="timeline",
-                    ref_id=str(row["id"]),
-                    fanclub_id=fid,
-                    fanclub_name=fc_names.get(fid, str(fid)),
-                    created_at_str=ts_str,
-                    created_ts=ts_val,
-                    author=author or fc_names.get(fid, ""),
-                    is_icon=False,
-                    is_manager=fields["is_manager"],
-                    title=title,
-                    body=body,
-                    snippet=_make_snippet(combined, kw_lower),
-                )
-            )
+        table_hits = 0
+        cur = db.conn.execute(sql, params)
+        try:
+            while not has_more:
+                batch = cur.fetchmany(500)
+                if not batch:
+                    break
+                for row in batch:
+                    try:
+                        raw = json.loads(row["raw_json"] or "{}")
+                        if not isinstance(raw, dict):
+                            continue
+                    except Exception:
+                        continue
+                    fields = extract_card_fields(raw)
+                    title = fields["title"]
+                    body = fields["body"]
+                    author = fields["author"]
+                    if (
+                        kw_lower not in title.lower()
+                        and kw_lower not in body.lower()
+                        and kw_lower not in author.lower()
+                    ):
+                        continue
+                    table_hits += 1
+                    if table_hits > limit:
+                        has_more = True
+                        break
+                    fid = int(row["fanclub_id"])
+                    ts_val, ts_str, _ = parse_ts(row["created_at"] or raw.get("createdAt"))
+                    combined = f"{title} {body}".strip() or author
+                    hits.append(
+                        SearchHit(
+                            source="timeline",
+                            ref_id=str(row["id"]),
+                            fanclub_id=fid,
+                            fanclub_name=fc_names.get(fid, str(fid)),
+                            created_at_str=ts_str,
+                            created_ts=ts_val,
+                            author=author or fc_names.get(fid, ""),
+                            is_icon=False,
+                            is_manager=fields["is_manager"],
+                            title=title,
+                            body=body,
+                            snippet=_make_snippet(combined, kw_lower),
+                        )
+                    )
+        finally:
+            cur.close()
 
     if src_filter in ("all", "group_chat", "talk", "topic"):
         sql = "SELECT id, source, fanclub_id, created_at, raw_json FROM messages WHERE raw_json LIKE ? ESCAPE '\\'"
@@ -231,41 +245,56 @@ def search_archive(
             sql += " AND fanclub_id=?"
             params.append(int(query.fanclub_id))
         sql += " ORDER BY created_at DESC, id DESC"
-        for row in db.fetchall(sql, params):
-            try:
-                raw = json.loads(row["raw_json"] or "{}")
-                if not isinstance(raw, dict):
-                    continue
-            except Exception:
-                continue
-            fields = extract_message_fields(raw)
-            if query.icon_only and not (fields["is_icon"] or fields["is_manager"]):
-                continue
-            body = fields["body"]
-            author = fields["author"]
-            if kw_lower not in body.lower() and kw_lower not in author.lower():
-                continue
-            fid = int(row["fanclub_id"])
-            ts_val, ts_str, _ = parse_ts(row["created_at"] or raw.get("createdAt"))
-            hits.append(
-                SearchHit(
-                    source=str(row["source"]),
-                    ref_id=str(row["id"]),
-                    fanclub_id=fid,
-                    fanclub_name=fc_names.get(fid, str(fid)),
-                    created_at_str=ts_str,
-                    created_ts=ts_val,
-                    author=author,
-                    is_icon=fields["is_icon"],
-                    is_manager=fields["is_manager"],
-                    title="",
-                    body=body,
-                    snippet=_make_snippet(body or author, kw_lower),
-                )
-            )
+        table_hits = 0
+        msg_has_more = False
+        cur = db.conn.execute(sql, params)
+        try:
+            while not msg_has_more:
+                batch = cur.fetchmany(500)
+                if not batch:
+                    break
+                for row in batch:
+                    try:
+                        raw = json.loads(row["raw_json"] or "{}")
+                        if not isinstance(raw, dict):
+                            continue
+                    except Exception:
+                        continue
+                    fields = extract_message_fields(raw)
+                    if query.icon_only and not (fields["is_icon"] or fields["is_manager"]):
+                        continue
+                    body = fields["body"]
+                    author = fields["author"]
+                    if kw_lower not in body.lower() and kw_lower not in author.lower():
+                        continue
+                    table_hits += 1
+                    if table_hits > limit:
+                        msg_has_more = True
+                        has_more = True
+                        break
+                    fid = int(row["fanclub_id"])
+                    ts_val, ts_str, _ = parse_ts(row["created_at"] or raw.get("createdAt"))
+                    hits.append(
+                        SearchHit(
+                            source=str(row["source"]),
+                            ref_id=str(row["id"]),
+                            fanclub_id=fid,
+                            fanclub_name=fc_names.get(fid, str(fid)),
+                            created_at_str=ts_str,
+                            created_ts=ts_val,
+                            author=author,
+                            is_icon=fields["is_icon"],
+                            is_manager=fields["is_manager"],
+                            title="",
+                            body=body,
+                            snippet=_make_snippet(body or author, kw_lower),
+                        )
+                    )
+        finally:
+            cur.close()
 
     hits.sort(key=lambda h: (h.created_ts, h.ref_id), reverse=True)
-    truncated = len(hits) > limit
+    truncated = has_more or (len(hits) > limit)
     hits = hits[:limit]
 
     # Attach linked local media files for the returned hits

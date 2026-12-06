@@ -365,6 +365,7 @@ class LiveRecorder:
         try:
             proc = subprocess.Popen(
                 cmd,
+                stdin=subprocess.PIPE,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
                 text=True,
@@ -593,13 +594,26 @@ def _terminate(proc: subprocess.Popen) -> None:
     try:
         if proc.poll() is not None:
             return
+        stdin = getattr(proc, "stdin", None)
+        if stdin is not None:
+            try:
+                stdin.write("q\n")
+                stdin.flush()
+                stdin.close()
+            except (OSError, ValueError):
+                pass
+            try:
+                proc.wait(timeout=3.0)
+                return
+            except subprocess.TimeoutExpired:
+                pass
         proc.terminate()
         try:
-            proc.wait(timeout=5)
+            proc.wait(timeout=4.0)
         except subprocess.TimeoutExpired:
             proc.kill()
             try:
-                proc.wait(timeout=3)
+                proc.wait(timeout=3.0)
             except (subprocess.TimeoutExpired, OSError):
                 pass
     except OSError:
@@ -721,6 +735,7 @@ def _concat_ts_to_mp4(
         try:
             proc = subprocess.Popen(
                 cmd,
+                stdin=subprocess.PIPE,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
                 **_hidden_kwargs(),

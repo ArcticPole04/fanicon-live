@@ -47,6 +47,7 @@ OFFLINE_SCRIPTS = [
     "tests_lifecycle_locks.py",
     "tests_live_and_timeline_p2d.py",
     "tests_p3_hardening.py",
+    "tests_p4_batch_a.py",
 ]
 
 INTEGRATION_SCRIPTS = [

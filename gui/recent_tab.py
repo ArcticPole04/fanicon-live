@@ -153,10 +153,16 @@ class _PreviewLabel(QLabel):
         rect = self.contentsRect()
         w = max(16, rect.width() - 4)
         h = max(16, rect.height() - 4)
-        if pm.width() > w or pm.height() > h:
-            shown = pm.scaled(w, h, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        dpr = max(1.0, float(self.devicePixelRatioF()))
+        tw = max(16, int(round(w * dpr)))
+        th = max(16, int(round(h * dpr)))
+        if pm.width() > tw or pm.height() > th:
+            shown = pm.scaled(tw, th, Qt.KeepAspectRatio, Qt.SmoothTransformation)
         else:
             shown = pm
+        if dpr > 1.0:
+            shown = shown.copy()
+            shown.setDevicePixelRatio(dpr)
         self.setPixmap(shown)
 
     def resizeEvent(self, event) -> None:  # noqa: N802

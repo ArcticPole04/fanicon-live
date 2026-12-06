@@ -99,6 +99,7 @@ class MainWindow(QMainWindow):
         self._communities: list[dict[str, Any]] = []
         self._busy = False
         self._force_quit = False
+        self._shutting_down = False
         self._was_maximized = False
         self._current_sync_auto = False
         self._sync_before_media_ok: int | None = None
@@ -1336,7 +1337,8 @@ class MainWindow(QMainWindow):
                     pass
             return
         if hasattr(self, "recent_tab"):
-            self._focus_tab("最近同步")
+            if bool(self.prefs.get("auto_focus_recent", False)) or self.tabs.currentIndex() == 0:
+                self._focus_tab("最近同步")
             self.recent_tab._set_scope("last")
 
     @Slot()
@@ -1817,9 +1819,41 @@ class MainWindow(QMainWindow):
         ):
             QTimer.singleShot(0, lambda: self.hide_to_tray(show_tip=True))
 
+    @Slot(object)
+    def on_session_commit_data(self, _manager: object = None) -> None:
+        """Handle OS session shutdown/logoff without modal prompts or tray interception."""
+        self._force_quit = True
+        self._shutting_down = True
+        lt = getattr(self, "live_tab", None)
+        if lt is not None:
+            try:
+                lt.shutdown()
+            except Exception:  # noqa: BLE001
+                pass
+        w = self._worker
+        if w is not None:
+            try:
+                w.request_cancel()
+                if w.isRunning() and not w.wait(1500):
+                    retain_orphan_worker(w)
+            except RuntimeError:
+                pass
+            self._worker = None
+        if hasattr(self, "scheduler"):
+            try:
+                self.scheduler.stop()
+            except Exception:  # noqa: BLE001
+                pass
+        if hasattr(self, "_wake_server"):
+            try:
+                self._wake_server.stop()
+            except Exception:  # noqa: BLE001
+                pass
+
     def closeEvent(self, event) -> None:  # noqa: N802
         if (
             not self._force_quit
+            and not self._shutting_down
             and bool(self.prefs.get("close_to_tray", False))
             and hasattr(self, "tray")
             and self.tray.is_visible()
@@ -1833,17 +1867,18 @@ class MainWindow(QMainWindow):
             getattr(getattr(self, "live_tab", None), "recorder", None)
         )
         if self._worker_running() or live_busy:
-            r = QMessageBox.question(
-                self,
-                "任务进行中",
-                "仍有后台任务在运行，确定退出？",
-                QMessageBox.Yes | QMessageBox.No,
-                QMessageBox.No,
-            )
-            if r != QMessageBox.Yes:
-                self._force_quit = False
-                event.ignore()
-                return
+            if not self._shutting_down:
+                r = QMessageBox.question(
+                    self,
+                    "任务进行中",
+                    "仍有后台任务在运行，确定退出？",
+                    QMessageBox.Yes | QMessageBox.No,
+                    QMessageBox.No,
+                )
+                if r != QMessageBox.Yes:
+                    self._force_quit = False
+                    event.ignore()
+                    return
             # 先收直播（会 terminate ffmpeg 子进程），再收普通任务
             lt = getattr(self, "live_tab", None)
             if lt is not None:
