@@ -42,8 +42,13 @@ desktop.ini
 exports/
 .testout/
 .live_src/
+backups/
+release_out/
+planning/
 fanicon-archive.lock
+.fanicon-write.lock*
 *.lock
+*.etag
 
 # local audit reports
 问题报告-代码审查*.md

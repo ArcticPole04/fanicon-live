@@ -16,6 +16,8 @@ a = Analysis(
     datas=[
         (str(root / "config.example.yaml"), "."),
         (str(root / "README.md"), "."),
+        (str(root / "LICENSE"), "."),
+        (str(root / "NOTICE"), "."),
         (str(root / "gui" / "assets"), "gui/assets"),
     ],
     hiddenimports=[
@@ -27,6 +29,7 @@ a = Analysis(
         "fanicon_archive.doctor",
         "fanicon_archive.exporter",
         "fanicon_archive.live",
+        "fanicon_archive.lock",
         "fanicon_archive.media",
         "fanicon_archive.search",
         "fanicon_archive.sync",
@@ -91,7 +94,7 @@ exe = EXE(
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
-    upx=True,
+    upx=False,
     console=False,  # GUI, no console window
     disable_windowed_traceback=False,
     argv_emulation=False,
@@ -107,7 +110,7 @@ coll = COLLECT(
     a.zipfiles,
     a.datas,
     strip=False,
-    upx=True,
+    upx=False,
     upx_exclude=[],
     name="FaniconArchive",
 )

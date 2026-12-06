@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       version_label:
-        description: "Version label for manual build artifacts (e.g. v1.0.0-rc1)"
+        description: "Version label for manual build artifacts (e.g. v1.1.0-rc1)"
         required: false
         default: "dev"
         type: string
@@ -18,6 +18,8 @@ permissions:
 jobs:
   build-windows:
     runs-on: windows-latest
+    env:
+      PYTHONUTF8: "1"
     defaults:
       run:
         shell: pwsh
@@ -32,17 +34,75 @@ jobs:
           python-version: "3.12"
           cache: "pip"
 
-      - name: Install dependencies and PyInstaller
+      - name: Install dependencies, audit tools, and PyInstaller
         run: |
           python -m pip install -U pip
-          python -m pip install -r requirements.txt
+          python -m pip install -r requirements.txt ruff pip-audit
           python -m pip install -U pyinstaller
 
-      - name: Run offline test suite
+      - name: Static syntax, lint, and vulnerability gates
+        run: |
+          python -m compileall -q fanicon_archive gui main.py gui_main.py run_tests.py tests
+          ruff check --select E9,F63,F7,F82,F401 fanicon_archive gui main.py gui_main.py run_tests.py
+          python -m pip_audit -r requirements.txt
+
+      - name: Secret & sensitive-file guard
+        run: |
+          python -c @'
+          import re, subprocess, sys
+          from pathlib import Path
+
+          tracked = [p for p in subprocess.check_output(['git', 'ls-files'], text=True).splitlines() if p.strip()]
+          bad_names = [p for p in tracked if re.search(r'(^|/)(config\.yaml|session\.json|cookies\.(txt|json)|sqlite\.db|\.env)$', p, re.I)]
+          assert not bad_names, f'Sensitive files tracked in git: {bad_names}'
+
+          rx_list = [
+              ('private_key', re.compile(r'-----BEGIN [A-Z ]*PRIVATE KEY-----')),
+              ('aws_key', re.compile(r'AKIA[0-9A-Z]{16}')),
+              ('github_token', re.compile(r'gh[pousr]_[A-Za-z0-9_]{20,}')),
+          ]
+          for rel in tracked:
+              p = Path(rel)
+              if p.suffix.lower() in {'.png', '.ico', '.jpg', '.jpeg', '.webp'}:
+                  continue
+              txt = p.read_text(encoding='utf-8', errors='ignore')
+              for name, rx in rx_list:
+                  if rx.search(txt):
+                      print(f'Potential {name} leak in {rel}', file=sys.stderr)
+                      sys.exit(1)
+          print(f'Secret guard passed ({len(tracked)} tracked files)')
+          '@
+
+      - name: Download and verify pinned FFmpeg 7.1.1
+        id: ffmpeg
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ffUrl = "https://github.com/GyanD/codexffmpeg/releases/download/7.1.1/ffmpeg-7.1.1-essentials_build.zip"
+          $expectedSha = "04861d3339c5ebe38b56c19a15cf2c0cc97f5de4fa8910e4d47e5e6404e4a2d4"
+          $ffTmp = Join-Path $env:RUNNER_TEMP "ffmpeg_dl"
+          if (Test-Path $ffTmp) { Remove-Item -Recurse -Force $ffTmp }
+          New-Item -ItemType Directory -Path $ffTmp | Out-Null
+          $ffZip = Join-Path $ffTmp "ffmpeg-7.1.1-essentials_build.zip"
+          curl.exe -fsSL --retry 3 --retry-delay 5 $ffUrl -o $ffZip
+          $actualSha = (Get-FileHash -Path $ffZip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualSha -ne $expectedSha) {
+            throw "FFmpeg SHA-256 mismatch: expected $expectedSha, got $actualSha"
+          }
+          Expand-Archive -Path $ffZip -DestinationPath $ffTmp -Force
+          $ffmpegExe = Get-ChildItem -Path $ffTmp -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1
+          $ffprobeExe = Get-ChildItem -Path $ffTmp -Recurse -Filter "ffprobe.exe" | Select-Object -First 1
+          if (-not $ffmpegExe -or -not $ffprobeExe) {
+            throw "Failed to locate ffmpeg.exe or ffprobe.exe in downloaded archive"
+          }
+          $ffmpegExe.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "ff_dir=$ffTmp" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          & $ffmpegExe.FullName -version | Select-Object -First 2
+          & $ffprobeExe.FullName -version | Select-Object -First 2
+
+      - name: Run full test suite
         env:
           QT_QPA_PLATFORM: offscreen
-          PYTHONUTF8: "1"
-        run: python run_tests.py
+        run: python run_tests.py --all
 
       - name: Build GUI executable with PyInstaller
         run: |
@@ -52,11 +112,13 @@ jobs:
           if (-not (Test-Path "dist\FaniconArchive\FaniconArchive.exe")) {
             throw "FaniconArchive.exe not found after PyInstaller build"
           }
-          if (-not (Test-Path "dist\FaniconArchive\config.example.yaml")) {
-            Copy-Item "config.example.yaml" "dist\FaniconArchive\config.example.yaml" -Force
+          foreach ($asset in @("config.example.yaml", "LICENSE", "NOTICE")) {
+            if (-not (Test-Path "dist\FaniconArchive\$asset")) {
+              Copy-Item $asset "dist\FaniconArchive\$asset" -Force
+            }
           }
 
-      - name: Smoke-test frozen executable
+      - name: Smoke-test frozen executable (Lite)
         run: |
           python -c @'
           import os, shutil, subprocess, tempfile, time
@@ -81,6 +143,8 @@ jobs:
                   proc.kill()
                   proc.wait(timeout=3)
               assert (app_dir / 'config.yaml').exists(), 'config.yaml not created'
+              assert (app_dir / 'LICENSE').exists(), 'LICENSE not bundled'
+              assert (app_dir / 'NOTICE').exists(), 'NOTICE not bundled'
               logs = list((app_dir / 'logs').glob('session_*.log'))
               assert logs, 'session log not created'
               log_text = logs[0].read_text(encoding='utf-8', errors='replace')
@@ -103,9 +167,10 @@ jobs:
           $safe = $v -replace '[^A-Za-z0-9._-]', '-'
           "version=$safe" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
-      - name: Package Lite and With-FFmpeg archives
+      - name: Package & smoke-test Lite and With-FFmpeg archives
         env:
           VERSION: ${{ steps.ver.outputs.version }}
+          FF_DIR: ${{ steps.ffmpeg.outputs.ff_dir }}
         run: |
           $ErrorActionPreference = "Stop"
           if (Test-Path release_out) { Remove-Item -Recurse -Force release_out }
@@ -115,19 +180,12 @@ jobs:
           $liteZip = "release_out\FaniconArchive-$($env:VERSION)-win64.zip"
           Compress-Archive -Path "dist\FaniconArchive" -DestinationPath $liteZip -CompressionLevel Optimal
 
-          # 2. Full package (with ffmpeg.exe + ffprobe.exe under FaniconArchive\bin)
-          $ffTmp = Join-Path $env:RUNNER_TEMP "ffmpeg_dl"
-          if (Test-Path $ffTmp) { Remove-Item -Recurse -Force $ffTmp }
-          New-Item -ItemType Directory -Path $ffTmp | Out-Null
-          $ffZip = Join-Path $ffTmp "ffmpeg-release-essentials.zip"
-          curl.exe -fsSL --retry 3 --retry-delay 5 "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip" -o $ffZip
-          Expand-Archive -Path $ffZip -DestinationPath $ffTmp -Force
-
-          $ffmpegExe = Get-ChildItem -Path $ffTmp -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1
-          $ffprobeExe = Get-ChildItem -Path $ffTmp -Recurse -Filter "ffprobe.exe" | Select-Object -First 1
-          $ffLicense = Get-ChildItem -Path $ffTmp -Recurse -Filter "LICENSE" | Select-Object -First 1
+          # 2. Full package (reusing verified pinned FFmpeg 7.1.1)
+          $ffmpegExe = Get-ChildItem -Path $env:FF_DIR -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1
+          $ffprobeExe = Get-ChildItem -Path $env:FF_DIR -Recurse -Filter "ffprobe.exe" | Select-Object -First 1
+          $ffLicense = Get-ChildItem -Path $env:FF_DIR -Recurse -Filter "LICENSE" | Select-Object -First 1
           if (-not $ffmpegExe -or -not $ffprobeExe) {
-            throw "Failed to locate ffmpeg.exe or ffprobe.exe in downloaded archive"
+            throw "Verified FFmpeg binaries missing from $env:FF_DIR"
           }
 
           $stageFull = Join-Path $env:RUNNER_TEMP "stage_full"
@@ -144,13 +202,26 @@ jobs:
             Copy-Item $ffLicense.FullName (Join-Path $binDir "FFMPEG-LICENSE.txt") -Force
           }
           @(
-            "Bundled FFmpeg source: https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
-            "License: GPLv3 (see FFMPEG-LICENSE.txt)"
+            "Bundled FFmpeg version: 7.1.1"
+            "Binary URL: https://github.com/GyanD/codexffmpeg/releases/download/7.1.1/ffmpeg-7.1.1-essentials_build.zip"
+            "SHA-256: 04861d3339c5ebe38b56c19a15cf2c0cc97f5de4fa8910e4d47e5e6404e4a2d4"
+            "Corresponding FFmpeg source: https://ffmpeg.org/releases/ffmpeg-7.1.1.tar.xz"
+            "Build recipes: https://github.com/GyanD/codexffmpeg/releases/tag/7.1.1"
+            "License: GNU GPLv3 (see FFMPEG-LICENSE.txt and NOTICE)"
             "FaniconArchive automatically detects bin/ffmpeg.exe and bin/ffprobe.exe."
           ) | Out-File -FilePath (Join-Path $binDir "FFMPEG-SOURCE.txt") -Encoding utf8
 
-          & (Join-Path $binDir "ffmpeg.exe") -version | Select-Object -First 2
-          & (Join-Path $binDir "ffprobe.exe") -version | Select-Object -First 2
+          # Smoke-test With-FFmpeg staged bundle in clean copy
+          $smokeFull = Join-Path $env:RUNNER_TEMP "smoke_full"
+          if (Test-Path $smokeFull) { Remove-Item -Recurse -Force $smokeFull }
+          Copy-Item -Path $appFull -Destination $smokeFull -Recurse -Force
+          $env:QT_QPA_PLATFORM = "offscreen"
+          $p = Start-Process -FilePath (Join-Path $smokeFull "FaniconArchive.exe") -WorkingDirectory $smokeFull -PassThru
+          Start-Sleep -Seconds 4
+          if ($p.HasExited) { throw "With-FFmpeg exe exited prematurely with code $($p.ExitCode)" }
+          Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+          if (-not (Test-Path (Join-Path $smokeFull "config.yaml"))) { throw "With-FFmpeg config.yaml not created" }
+          Remove-Item -Recurse -Force $smokeFull
 
           $fullZip = "release_out\FaniconArchive-$($env:VERSION)-win64-with-ffmpeg.zip"
           Compress-Archive -Path $appFull -DestinationPath $fullZip -CompressionLevel Optimal
@@ -179,7 +250,8 @@ jobs:
 
           - **新手 / 开箱即用推荐**：``FaniconArchive-$($env:VERSION)-win64-with-ffmpeg.zip``（已内置 ``bin/ffmpeg.exe`` 与 ``bin/ffprobe.exe``，解压即用，无需手动配置环境变量）
           - **轻量精简版**：``FaniconArchive-$($env:VERSION)-win64.zip``（适合本机已安装 ``ffmpeg`` 或覆盖升级的用户）
-          - 校验文件：``SHA256SUMS.txt``
+          - **校验文件**：``SHA256SUMS.txt``
+          - **开源许可**：本项目新增代码与内置 ``FFmpeg 7.1.1`` 均遵循 GNU GPLv3（见包内 ``LICENSE`` 与 ``NOTICE``）。
           "@
           $assets = (Get-ChildItem -Path release_out -File).FullName
           gh release view $env:GITHUB_REF_NAME 2>$null | Out-Null

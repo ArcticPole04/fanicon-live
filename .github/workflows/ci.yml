@@ -56,7 +56,25 @@ jobs:
                       sys.exit(1)
           print(f'Secret guard passed ({len(tracked)} tracked files)')
           '@
-      - name: Run offline test suite
+      - name: Install pinned static FFmpeg 7.1.1
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ffUrl = "https://github.com/GyanD/codexffmpeg/releases/download/7.1.1/ffmpeg-7.1.1-essentials_build.zip"
+          $expectedSha = "04861d3339c5ebe38b56c19a15cf2c0cc97f5de4fa8910e4d47e5e6404e4a2d4"
+          $ffDir = Join-Path $env:RUNNER_TEMP "ffmpeg_ci"
+          New-Item -ItemType Directory -Path $ffDir -Force | Out-Null
+          $ffZip = Join-Path $ffDir "ffmpeg-7.1.1-essentials_build.zip"
+          curl.exe -fsSL --retry 3 --retry-delay 5 $ffUrl -o $ffZip
+          $actualSha = (Get-FileHash -Path $ffZip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualSha -ne $expectedSha) {
+            throw "FFmpeg SHA-256 mismatch: expected $expectedSha, got $actualSha"
+          }
+          Expand-Archive -Path $ffZip -DestinationPath $ffDir -Force
+          $ffmpegExe = Get-ChildItem -Path $ffDir -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1
+          if (-not $ffmpegExe) { throw "ffmpeg.exe not found in downloaded archive" }
+          $ffmpegExe.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          & $ffmpegExe.FullName -version | Select-Object -First 2
+      - name: Run full test suite
         env:
           QT_QPA_PLATFORM: offscreen
-        run: python run_tests.py
+        run: python run_tests.py --all

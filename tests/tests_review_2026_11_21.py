@@ -12,6 +12,7 @@ from __future__ import annotations
 import sys
 import tempfile
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -151,10 +152,6 @@ def test_proxy_modes() -> None:
 # -------------------------------------------------- Consider: max_seconds wall
 def test_wall_clock_limit() -> None:
     print("[Consider] max_record_seconds is also enforced on wall-clock")
-    src = Path(L.__file__).read_text(encoding="utf-8")
-    check("wall clock deadline present", "deadline = (time.monotonic()" in src)
-    check("stall branch logs", "max_record_seconds reached (wall clock)" in src)
-    # -t must stay on the output side (after -i) so ffmpeg finalizes segments
     cfg = {
         "media_dir": "./media",
         "ffmpeg_path": sys.executable,
@@ -172,6 +169,37 @@ def test_wall_clock_limit() -> None:
     check("-t sits after -i (output side)", t_pos > i_pos, f"i={i_pos} t={t_pos}")
     check("-t value", cmd[t_pos + 1] == "30")
 
+    # Behavioral check: stalled process is terminated on wall-clock limit_seconds
+    class _StalledProc:
+        def __init__(self) -> None:
+            self.returncode = 0
+            self.stderr = None
+            self.terminated = False
+
+        def poll(self):
+            return 0 if self.terminated else None
+
+        def wait(self, timeout=None):
+            return 0
+
+        def terminate(self):
+            self.terminated = True
+
+        def kill(self):
+            self.terminated = True
+
+    r.max_seconds = 1
+    r.parts_dir.mkdir(parents=True, exist_ok=True)
+    proc = _StalledProc()
+    mono_vals = iter([0.0, 0.0, 0.5, 2.0, 2.0])
+    with (
+        mock.patch.object(L.subprocess, "Popen", return_value=proc),
+        mock.patch.object(L.time, "monotonic", side_effect=lambda: next(mono_vals, 2.0)),
+        mock.patch.object(rec.stop_ev, "wait", return_value=False),
+    ):
+        r._attempt(rec, use_proxy=False)
+    check("wall-clock stops stalled ffmpeg", proc.terminated and rec.stop_reason == "limit_seconds", rec.stop_reason)
+
 
 # ------------------------------------------------------- Nit: dead code gone
 def test_dead_code() -> None:
@@ -187,12 +215,14 @@ def test_dead_code() -> None:
 # --------------------------------------------- Nit: live_workers default match
 def test_live_workers_default() -> None:
     print("[Nit] live_workers default agrees between load and save")
-    cfg_src = Path(C.__file__).read_text(encoding="utf-8")
-    load_line = [ln for ln in cfg_src.splitlines() if '"live_workers"' in ln and "int(dl.get" in ln]
-    save_line = [ln for ln in cfg_src.splitlines() if "live_workers:" in ln and "dl.get" in ln]
-    check("two sites found", len(load_line) == 1 and len(save_line) == 1)
-    check("same default 2", "or 2)" in load_line[0] and "or 2)" in save_line[0],
-          f"{load_line} {save_line}")
+    tmp = Path(tempfile.mkdtemp())
+    p = tmp / "default_cfg.yaml"
+    p.write_text('fanicon_id: "u"\n', encoding="utf-8")
+    loaded = C.load_config(p, root=tmp)
+    check("load default live_workers == 2", loaded["download"]["live_workers"] == 2)
+    C.save_config(loaded, p)
+    reloaded = C.load_config(p, root=tmp)
+    check("save+load preserves default live_workers == 2", reloaded["download"]["live_workers"] == 2)
 
 
 # ------------------------------------------------- Nit: ffmpeg validated early
@@ -216,23 +246,37 @@ def test_ffmpeg_guard() -> None:
 # ------------------------------------------------- Consider: toast non-block
 def test_toast_nonblocking() -> None:
     print("[Consider] toast returns immediately")
-    src = Path(L.__file__).read_text(encoding="utf-8")
-    start = src.index("def _win_toast")
-    end = src.index("def _webhook_notify")
-    body = src[start:end]
-    check("uses Popen", "subprocess.Popen" in body)
-    check("no blocking run(", "subprocess.run" not in body)
-    check("no 30s timeout", "timeout=30" not in body)
+    with mock.patch.object(L.subprocess, "Popen") as mp:
+        ok = L._win_toast("Title", "Body")
+    check("toast returns True via Popen", ok is True and mp.call_count == 1)
+    kw = mp.call_args.kwargs
+    check("toast passes env without blocking run()", kw.get("env", {}).get("FANICON_TOAST_TITLE") == "Title")
 
 
 # ---------------------------------------- Consider: community list refresh
 def test_community_refresh() -> None:
     print("[Consider] watcher re-reads the community list")
-    src = Path(L.__file__).read_text(encoding="utf-8")
-    start = src.index("    def run(self)")
-    body = src[start:]
-    check("refresh cadence", "refresh_every" in body)
-    check("empties are reported", "watch_empty" in body)
+    events: list[dict] = []
+    client = mock.Mock()
+    w = L.LiveWatcher({"live": {"poll_seconds": 20}}, client, mock.Mock(), on_event=events.append)
+    calls = {"n": 0}
+
+    def _fake_fcs():
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return []
+        w.cancel.cancel()
+        return [{"id": 7, "name": "NewFC"}]
+
+    with (
+        mock.patch.object(w, "fanclubs", side_effect=_fake_fcs),
+        mock.patch.object(w, "poll_once", return_value=[]),
+        mock.patch.object(w.cancel, "wait", return_value=False),
+    ):
+        w.run()
+    types = [e.get("type") for e in events]
+    check("empties reported as watch_empty", "watch_empty" in types, repr(types))
+    check("refreshed community list emits watch_start", types.count("watch_start") >= 2, repr(types))
 
 
 # ---------------------------------------------- Nit: sync dead branch merged

@@ -1,0 +1,25 @@
+NOTICE — Third-Party & Upstream Attributions
+=============================================
+
+1. Upstream Origin
+   - Repository: https://github.com/xingruo72-jpg/fanicon-archive
+   - Full Git commit history is preserved in this repository.
+   - The upstream repository does not include a LICENSE file. Unmodified upstream
+     files remain subject to their original upstream status.
+
+2. Newly Authored Project Code (fanicon-live)
+   - All newly authored modules, bug fixes, GUI, live recording/watcher, lock/cancel
+     coordination, doctor/exporter, tests, and CI/release workflows added in
+     `fanicon-live` are licensed under the GNU General Public License v3.0 (GPLv3),
+     aligned with FFmpeg. See `LICENSE`.
+
+3. Bundled / Third-Party Components
+   - FFmpeg 7.1.1 (With-FFmpeg Windows distribution)
+     * License: GNU General Public License v3.0 (GPLv3)
+     * Binary build: https://github.com/GyanD/codexffmpeg/releases/download/7.1.1/ffmpeg-7.1.1-essentials_build.zip
+     * SHA-256: 04861d3339c5ebe38b56c19a15cf2c0cc97f5de4fa8910e4d47e5e6404e4a2d4
+     * Corresponding FFmpeg source code: https://ffmpeg.org/releases/ffmpeg-7.1.1.tar.xz
+     * Build scripts/recipes: https://github.com/GyanD/codexffmpeg/releases/tag/7.1.1
+   - PySide6-Essentials (Qt for Python): LGPLv3 / GPLv3
+   - requests: Apache-2.0
+   - PyYAML: MIT
