@@ -179,10 +179,10 @@ class _LightboxCanvas(QWidget):
 
     def paintEvent(self, event) -> None:  # noqa: N802
         p = QPainter(self)
-        p.fillRect(self.rect(), QColor("#0d1016"))
+        p.fillRect(self.rect(), QColor("#0B0D11"))
         pm = self._movie.currentPixmap() if self._movie is not None else self._pixmap
         if pm is None or pm.isNull():
-            p.setPen(QColor("#8b95a8"))
+            p.setPen(QColor("#9AA3B2"))
             p.drawText(self.rect(), Qt.AlignCenter, "无法加载图片")
             p.end()
             return
@@ -214,12 +214,13 @@ class ImageLightboxDialog(QDialog):
         else:
             self.resize(1024, 720)
         self.setStyleSheet(
-            "QDialog { background: #0d1016; color: #e8ecf4; }"
-            "QFrame#LbBar { background: #151923; border-bottom: 1px solid #262e3f; }"
-            "QPushButton { background: #222938; color: #e8ecf4; border: 1px solid #323c52; "
-            "border-radius: 6px; padding: 5px 11px; font-size: 12px; }"
-            "QPushButton:hover { border-color: #3d6df0; }"
-            "QPushButton:disabled { color: #646f84; border-color: #202634; }"
+            "QDialog { background: #0B0D11; color: #F1F3F6; }"
+            "QFrame#LbBar { background: #14171D; border-bottom: 1px solid #2B313E; }"
+            "QPushButton { background: #20252E; color: #F1F3F6; border: 1px solid #2B313E; "
+            "border-radius: 7px; padding: 6px 12px; font-size: 12px; }"
+            "QPushButton:hover { background: #282E3A; border-color: #5B8DEF; }"
+            "QPushButton:pressed { background: #191D24; }"
+            "QPushButton:disabled { color: #667085; background: #171A21; border-color: #232833; }"
         )
 
         lay = QVBoxLayout(self)
@@ -229,11 +230,14 @@ class ImageLightboxDialog(QDialog):
         bar = QFrame()
         bar.setObjectName("LbBar")
         bl = QHBoxLayout(bar)
-        bl.setContentsMargins(12, 8, 12, 8)
+        bl.setContentsMargins(16, 10, 16, 10)
         bl.setSpacing(8)
 
         self.lbl_info = QLabel("")
-        self.lbl_info.setStyleSheet("font-size: 13px; color: #d5dceb;")
+        self.lbl_info.setStyleSheet(
+            "font-family: 'Cascadia Mono', 'Segoe UI Variable Text', 'Microsoft YaHei UI', sans-serif;"
+            "font-size: 12px; color: #D6DBE5;"
+        )
         bl.addWidget(self.lbl_info, 1)
 
         self.btn_prev = QPushButton("‹ 上一张")

@@ -50,5 +50,6 @@ fanicon-archive.lock
 *.lock
 *.etag
 
-# local audit reports
+# local audit reports & design scratch
 问题报告-代码审查*.md
+.stitch/

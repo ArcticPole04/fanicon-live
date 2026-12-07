@@ -8,7 +8,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QEvent, Qt, QTimer, Slot
+from PySide6.QtCore import QEvent, QSize, Qt, QTimer, Slot
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import (
     QApplication,
@@ -37,7 +37,12 @@ from fanicon_archive.config import load_config, save_config
 
 from .archive_tab import ArchiveTab
 from .config_bridge import apply_cfg_to_window, collect_cfg_from_window, collect_job_sync_flags
-from .icons import ensure_theme_icons
+from .icons import (
+    apply_win_titlebar_theme,
+    ensure_theme_icons,
+    make_brand_badge_pixmap,
+    ui_icon,
+)
 from .live_tab import LiveTab
 from .logging_bridge import (
     DEFAULT_KEEP_SESSIONS,
@@ -52,7 +57,7 @@ from .prefs import load_prefs, save_prefs
 from .recent_tab import RecentSyncTab
 from .scheduler import AutoSyncScheduler
 from .single_instance import WakeServer
-from .styles import LOG_COLORS, stylesheet_for
+from .styles import LOG_COLORS, stylesheet_for, tokens_for
 from .tabs_about import build_about_tab
 from .tabs_account import build_account_tab
 from .workers import retain_orphan_worker
@@ -143,7 +148,46 @@ class MainWindow(QMainWindow):
         if hasattr(self, "btn_theme_dark"):
             self.btn_theme_dark.setChecked(self.theme == "dark")
             self.btn_theme_light.setChecked(self.theme == "light")
-            self.lbl_theme.setText("主题")
+            if hasattr(self, "lbl_theme"):
+                self.lbl_theme.setText("主题")
+
+    def _refresh_theme_icons(self) -> None:
+        dark = self.theme != "light"
+        tok = tokens_for(self.theme)
+        ic_sz = QSize(15, 15)
+        if hasattr(self, "_lbl_brand_logo"):
+            self._lbl_brand_logo.setPixmap(make_brand_badge_pixmap(dark=dark, size=34))
+        if hasattr(self, "btn_login"):
+            self.btn_login.setIcon(ui_icon("login", tok["ink_on_accent"], 15))
+            self.btn_login.setIconSize(ic_sz)
+        if hasattr(self, "btn_refresh_fc"):
+            self.btn_refresh_fc.setIcon(ui_icon("communities", tok["ink_muted"], 15))
+            self.btn_refresh_fc.setIconSize(ic_sz)
+        if hasattr(self, "btn_sync"):
+            self.btn_sync.setIcon(ui_icon("sync", tok["success"], 15))
+            self.btn_sync.setIconSize(ic_sz)
+        if hasattr(self, "btn_sync_full"):
+            self.btn_sync_full.setIcon(ui_icon("sync_full", tok["ink_muted"], 15))
+            self.btn_sync_full.setIconSize(ic_sz)
+        if hasattr(self, "btn_stop"):
+            self.btn_stop.setIcon(ui_icon("stop", tok["danger"] if self.btn_stop.isEnabled() else tok["ink_dim"], 15))
+            self.btn_stop.setIconSize(ic_sz)
+        if hasattr(self, "_lbl_stats_icon"):
+            self._lbl_stats_icon.setPixmap(ui_icon("stats", tok["ink_dim"], 14).pixmap(14, 14))
+        if hasattr(self, "btn_open_media"):
+            self.btn_open_media.setIcon(ui_icon("folder", tok["ink_muted"], 14))
+            self.btn_open_media.setIconSize(QSize(14, 14))
+        if hasattr(self, "btn_open_root"):
+            self.btn_open_root.setIcon(ui_icon("folder", tok["ink_muted"], 14))
+            self.btn_open_root.setIconSize(QSize(14, 14))
+        if hasattr(self, "btn_open_cfg"):
+            self.btn_open_cfg.setIcon(ui_icon("config", tok["ink_muted"], 14))
+            self.btn_open_cfg.setIconSize(QSize(14, 14))
+        if hasattr(self, "_lbl_log_icon"):
+            self._lbl_log_icon.setPixmap(ui_icon("terminal", "#949EAF", 14).pixmap(14, 14))
+        rt = getattr(self, "recent_tab", None)
+        if rt is not None and hasattr(rt, "refresh_theme_icons"):
+            rt.refresh_theme_icons()
 
     def _apply_theme(self, theme: str, *, persist: bool = True) -> None:
         theme = "light" if str(theme).lower() == "light" else "dark"
@@ -155,13 +199,22 @@ class MainWindow(QMainWindow):
             app.setStyleSheet(ss)
         else:
             self.setStyleSheet(ss)
+        apply_win_titlebar_theme(self, dark=(theme == "dark"))
         if persist:
             self.prefs["theme"] = theme
             save_prefs(self.root, {"theme": theme})
         self._sync_theme_buttons()
+        self._refresh_theme_icons()
         rt = getattr(self, "recent_tab", None)
-        if rt is not None and getattr(rt, "_rows", None):
-            rt._render_items()
+        if rt is not None:
+            if getattr(rt, "_rows", None):
+                rt._render_items()
+            elif hasattr(rt, "grid"):
+                rt.grid.viewport().update()
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        apply_win_titlebar_theme(self, dark=(self.theme == "dark"))
 
     # ------------------------------------------------------------------ UI
     def _build_ui(self) -> None:
@@ -177,24 +230,36 @@ class MainWindow(QMainWindow):
         main = QWidget()
         main.setObjectName("MainPane")
         ml = QVBoxLayout(main)
-        ml.setContentsMargins(20, 16, 20, 12)
-        ml.setSpacing(10)
+        ml.setContentsMargins(0, 0, 0, 0)
+        ml.setSpacing(0)
+
+        # Top workspace header
+        head_wrap = QWidget()
+        head_l = QVBoxLayout(head_wrap)
+        head_l.setContentsMargins(20, 14, 20, 6)
+        head_l.setSpacing(6)
 
         head = QHBoxLayout()
-        titles = QVBoxLayout()
-        titles.setSpacing(2)
+        head.setSpacing(10)
         pt = QLabel("工作台")
         pt.setObjectName("PageTitle")
-        ph = QLabel("账号 / 代理 / 路径 / 主题 均可在软件内完成，无需手改配置文件")
+        ph = QLabel("本地媒体归档与离线浏览")
         ph.setObjectName("PageHint")
-        titles.addWidget(pt)
-        titles.addWidget(ph)
-        head.addLayout(titles, 1)
+        head.addWidget(pt, 0, Qt.AlignVCenter)
+        head.addWidget(ph, 0, Qt.AlignVCenter)
+        head.addStretch(1)
 
-        theme_row = QHBoxLayout()
-        theme_row.setSpacing(6)
+        self.lbl_busy = QLabel("● 就绪")
+        self.lbl_busy.setObjectName("StatusPill")
+        head.addWidget(self.lbl_busy, 0, Qt.AlignVCenter)
+
         self.lbl_theme = QLabel("主题")
-        self.lbl_theme.setObjectName("PageHint")
+        self.lbl_theme.setVisible(False)
+        theme_seg = QFrame()
+        theme_seg.setObjectName("SegGroup")
+        theme_row = QHBoxLayout(theme_seg)
+        theme_row.setContentsMargins(3, 3, 3, 3)
+        theme_row.setSpacing(2)
         self.btn_theme_dark = QPushButton("深色")
         self.btn_theme_dark.setObjectName("PillBtn")
         self.btn_theme_dark.setCheckable(True)
@@ -203,22 +268,10 @@ class MainWindow(QMainWindow):
         self.btn_theme_light.setObjectName("PillBtn")
         self.btn_theme_light.setCheckable(True)
         self.btn_theme_light.clicked.connect(lambda: self._apply_theme("light"))
-        theme_row.addWidget(self.lbl_theme)
         theme_row.addWidget(self.btn_theme_dark)
         theme_row.addWidget(self.btn_theme_light)
-        head.addLayout(theme_row)
-
-        self.lbl_busy = QLabel("")
-        self.lbl_busy.setObjectName("PageHint")
-        head.addWidget(self.lbl_busy, 0, Qt.AlignRight | Qt.AlignVCenter)
-        ml.addLayout(head)
-
-        # init theme button states; apply QSS only if gui.app.run() didn't already
-        app = QApplication.instance()
-        if app is None or not app.styleSheet():
-            self._apply_theme(self.theme, persist=False)
-        else:
-            self._sync_theme_buttons()
+        head.addWidget(theme_seg, 0, Qt.AlignVCenter)
+        head_l.addLayout(head)
 
         prog_row = QVBoxLayout()
         prog_row.setSpacing(4)
@@ -233,10 +286,20 @@ class MainWindow(QMainWindow):
         self.lbl_progress.setVisible(False)
         prog_row.addWidget(self.progress)
         prog_row.addWidget(self.lbl_progress)
-        ml.addLayout(prog_row)
+        head_l.addLayout(prog_row)
+        ml.addWidget(head_wrap)
 
-        # 上：工作区 / 下：日志 —— 固定分区，不可拖拽拉伸
+        # init theme button states; apply QSS only if gui.app.run() didn't already
+        app = QApplication.instance()
+        if app is None or not app.styleSheet():
+            self._apply_theme(self.theme, persist=False)
+        else:
+            self._sync_theme_buttons()
+
+        # 上：工作区 / 下：停靠终端日志 —— 固定分区，无套娃边框
         self.tabs = QTabWidget()
+        self.tabs.tabBar().setExpanding(False)
+        self.tabs.setStyleSheet("QTabWidget::tab-bar { left: 16px; }")
         self.tabs.addTab(self._build_sync_tab(), "同步")
         self.recent_tab = RecentSyncTab(self)
         self.tabs.addTab(self.recent_tab, "最近同步")
@@ -249,17 +312,25 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self._build_about_tab(), "关于")
         ml.addWidget(self.tabs, 1)
 
-        self._log_wrap = QWidget()
+        self._log_wrap = QFrame()
         self._log_wrap.setObjectName("LogWrap")
-        self._log_wrap.setFixedHeight(168)
+        self._log_wrap.setFixedHeight(148)
         self._log_collapsed = False
         ll = QVBoxLayout(self._log_wrap)
         ll.setContentsMargins(0, 0, 0, 0)
-        ll.setSpacing(6)
-        log_head = QHBoxLayout()
+        ll.setSpacing(0)
+
+        log_header = QFrame()
+        log_header.setObjectName("LogHeader")
+        log_header.setFixedHeight(32)
+        log_head = QHBoxLayout(log_header)
+        log_head.setContentsMargins(16, 0, 14, 0)
         log_head.setSpacing(6)
+        self._lbl_log_icon = QLabel()
+        self._lbl_log_icon.setFixedSize(14, 14)
+        log_head.addWidget(self._lbl_log_icon)
         log_title = QLabel("运行日志")
-        log_title.setObjectName("SectionTitle")
+        log_title.setObjectName("LogTitle")
         log_head.addWidget(log_title)
         log_head.addStretch(1)
         self.btn_toggle_log = QPushButton("折叠")
@@ -270,7 +341,8 @@ class MainWindow(QMainWindow):
         btn_clear.setObjectName("PillBtn")
         btn_clear.clicked.connect(lambda: self.log_view.clear())
         log_head.addWidget(btn_clear)
-        ll.addLayout(log_head)
+        ll.addWidget(log_header)
+
         self.log_view = QPlainTextEdit()
         self.log_view.setObjectName("LogView")
         self.log_view.setReadOnly(True)
@@ -282,13 +354,14 @@ class MainWindow(QMainWindow):
 
         outer.addWidget(main, 1)
 
+        self._refresh_theme_icons()
         self.setStatusBar(QStatusBar())
         self._set_status(f"数据目录: {self.root}")
 
     def _toggle_log_panel(self) -> None:
         self._log_collapsed = not self._log_collapsed
         self.log_view.setVisible(not self._log_collapsed)
-        self._log_wrap.setFixedHeight(34 if self._log_collapsed else 168)
+        self._log_wrap.setFixedHeight(32 if self._log_collapsed else 148)
         self.btn_toggle_log.setText("展开" if self._log_collapsed else "折叠")
 
     def _build_sidebar(self) -> QWidget:
@@ -303,66 +376,103 @@ class MainWindow(QMainWindow):
         side = QFrame()
         side.setObjectName("Sidebar")
         side_l = QVBoxLayout(side)
-        side_l.setContentsMargins(14, 14, 14, 14)
+        side_l.setContentsMargins(14, 16, 14, 12)
         side_l.setSpacing(8)
 
+        # Brand row with Cobalt gallery badge
+        brand_row = QHBoxLayout()
+        brand_row.setSpacing(10)
+        self._lbl_brand_logo = QLabel()
+        self._lbl_brand_logo.setFixedSize(34, 34)
+        brand_row.addWidget(self._lbl_brand_logo, 0, Qt.AlignVCenter)
+        brand_txt = QVBoxLayout()
+        brand_txt.setSpacing(1)
         brand = QLabel("Fanicon Archive")
         brand.setObjectName("BrandTitle")
         sub = QLabel("个人媒体归档 · 桌面版")
         sub.setObjectName("BrandSub")
-        side_l.addWidget(brand)
-        side_l.addWidget(sub)
+        brand_txt.addWidget(brand)
+        brand_txt.addWidget(sub)
+        brand_row.addLayout(brand_txt, 1)
+        side_l.addLayout(brand_row)
+        side_l.addSpacing(4)
 
+        # Account status card with inline status pill
         badge = QFrame()
         badge.setObjectName("UserBadge")
         bl = QVBoxLayout(badge)
-        bl.setContentsMargins(10, 10, 10, 10)
-        bl.setSpacing(3)
+        bl.setContentsMargins(12, 10, 12, 10)
+        bl.setSpacing(4)
+        u_head = QHBoxLayout()
+        u_head.setSpacing(6)
         self.lbl_user = QLabel("未登录")
         self.lbl_user.setObjectName("UserName")
+        self.lbl_session_pill = QLabel("● 未登录")
+        self.lbl_session_pill.setObjectName("SessionPill")
+        self.lbl_session_pill.setProperty("state", "warn")
+        u_head.addWidget(self.lbl_user, 1)
+        u_head.addWidget(self.lbl_session_pill, 0, Qt.AlignRight | Qt.AlignVCenter)
+        bl.addLayout(u_head)
+
         self.lbl_user_meta = QLabel("请到「账号登录」填写信息")
         self.lbl_user_meta.setObjectName("UserMeta")
         self.lbl_user_meta.setWordWrap(True)
         self.lbl_session = QLabel("会话: 未知")
         self.lbl_session.setObjectName("UserMeta")
         self.lbl_session.setWordWrap(True)
-        bl.addWidget(self.lbl_user)
         bl.addWidget(self.lbl_user_meta)
         bl.addWidget(self.lbl_session)
         side_l.addWidget(badge)
+        side_l.addSpacing(2)
 
-        # 侧栏仅保留核心操作
-        self.btn_login = QPushButton("登录 / 刷新会话")
+        # Core action buttons (with crisp 2x vector icons)
+        self.btn_login = QPushButton(" 登录 / 刷新会话")
         self.btn_login.setObjectName("PrimaryBtn")
         self.btn_login.clicked.connect(lambda: self.on_login(force=False))
         side_l.addWidget(self.btn_login)
 
-        self.btn_refresh_fc = QPushButton("拉取社区列表")
+        self.btn_refresh_fc = QPushButton(" 拉取社区列表")
         self.btn_refresh_fc.clicked.connect(self.on_refresh_communities)
         side_l.addWidget(self.btn_refresh_fc)
 
-        self.btn_sync = QPushButton("增量同步")
+        self.btn_sync = QPushButton(" 增量同步")
         self.btn_sync.setObjectName("SuccessBtn")
         self.btn_sync.clicked.connect(lambda: self.on_sync(full=False))
         side_l.addWidget(self.btn_sync)
 
-        self.btn_sync_full = QPushButton("全量同步")
+        self.btn_sync_full = QPushButton(" 全量同步")
         self.btn_sync_full.clicked.connect(lambda: self.on_sync(full=True))
         side_l.addWidget(self.btn_sync_full)
 
-        self.btn_stop = QPushButton("请求停止")
+        self.btn_stop = QPushButton(" 请求停止")
         self.btn_stop.setObjectName("DangerBtn")
         self.btn_stop.setEnabled(False)
         self.btn_stop.clicked.connect(self.on_stop)
         side_l.addWidget(self.btn_stop)
 
         side_l.addSpacing(4)
+        # Archive statistics card with recessed mini stat tiles
         stats_box = QFrame()
         stats_box.setObjectName("StatCard")
         stats_box.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        sg = QGridLayout(stats_box)
-        sg.setContentsMargins(10, 8, 10, 8)
-        sg.setHorizontalSpacing(10)
+        sv = QVBoxLayout(stats_box)
+        sv.setContentsMargins(10, 10, 10, 10)
+        sv.setSpacing(8)
+
+        sh = QHBoxLayout()
+        sh.setSpacing(6)
+        st_hdr = QLabel("归档统计")
+        st_hdr.setObjectName("StatHeader")
+        self._lbl_stats_icon = QLabel()
+        self._lbl_stats_icon.setFixedSize(14, 14)
+        sh.addWidget(st_hdr)
+        sh.addStretch(1)
+        sh.addWidget(self._lbl_stats_icon)
+        sv.addLayout(sh)
+
+        sg = QGridLayout()
+        sg.setContentsMargins(0, 0, 0, 0)
+        sg.setHorizontalSpacing(6)
         sg.setVerticalSpacing(6)
         self.stat_labels: dict[str, QLabel] = {}
         for i, (key, title) in enumerate(
@@ -377,8 +487,10 @@ class MainWindow(QMainWindow):
                 ("media_skip", "跳过"),
             ]
         ):
-            cell = QHBoxLayout()
-            cell.setContentsMargins(0, 0, 0, 0)
+            tile = QFrame()
+            tile.setObjectName("StatTile")
+            cell = QHBoxLayout(tile)
+            cell.setContentsMargins(7, 4, 7, 4)
             cell.setSpacing(4)
             t = QLabel(title)
             t.setObjectName("StatLabel")
@@ -388,38 +500,44 @@ class MainWindow(QMainWindow):
             cell.addWidget(t)
             cell.addStretch(1)
             cell.addWidget(v)
-            wrap = QWidget()
-            wrap.setMinimumHeight(20)
-            wrap.setLayout(cell)
-            sg.addWidget(wrap, i // 2, i % 2)
+            sg.addWidget(tile, i // 2, i % 2)
             self.stat_labels[key] = v
-        side_l.addWidget(stats_box)
+        sv.addLayout(sg)
+
+        st_div = QFrame()
+        st_div.setObjectName("StatDivider")
+        sv.addWidget(st_div)
 
         self.lbl_last_sync = QLabel("上次同步: —")
         self.lbl_last_sync.setObjectName("UserMeta")
         self.lbl_last_sync.setWordWrap(True)
-        side_l.addWidget(self.lbl_last_sync)
+        sv.addWidget(self.lbl_last_sync)
 
         self.lbl_next_auto_sync = QLabel("")
         self.lbl_next_auto_sync.setObjectName("UserMeta")
         self.lbl_next_auto_sync.setWordWrap(True)
         self.lbl_next_auto_sync.setVisible(False)
-        side_l.addWidget(self.lbl_next_auto_sync)
+        sv.addWidget(self.lbl_next_auto_sync)
+        side_l.addWidget(stats_box)
 
         side_l.addStretch(1)
 
-        self.btn_open_media = QPushButton("打开媒体目录")
-        self.btn_open_media.setObjectName("GhostBtn")
+        s_div = QFrame()
+        s_div.setObjectName("SidebarDivider")
+        side_l.addWidget(s_div)
+
+        self.btn_open_media = QPushButton(" 打开媒体目录")
+        self.btn_open_media.setObjectName("SidebarLinkBtn")
         self.btn_open_media.clicked.connect(self.on_open_media)
         side_l.addWidget(self.btn_open_media)
 
-        self.btn_open_root = QPushButton("打开工具目录")
-        self.btn_open_root.setObjectName("GhostBtn")
+        self.btn_open_root = QPushButton(" 打开工具目录")
+        self.btn_open_root.setObjectName("SidebarLinkBtn")
         self.btn_open_root.clicked.connect(self.on_open_root)
         side_l.addWidget(self.btn_open_root)
 
-        self.btn_open_cfg = QPushButton("打开配置位置")
-        self.btn_open_cfg.setObjectName("GhostBtn")
+        self.btn_open_cfg = QPushButton(" 打开配置位置")
+        self.btn_open_cfg.setObjectName("SidebarLinkBtn")
         self.btn_open_cfg.clicked.connect(self.on_open_cfg_dir)
         side_l.addWidget(self.btn_open_cfg)
 
@@ -557,9 +675,19 @@ class MainWindow(QMainWindow):
             except Exception:
                 parts.append("session.json 存在")
                 self.lbl_session.setText("会话: 有")
+            if hasattr(self, "lbl_session_pill"):
+                self.lbl_session_pill.setText("● 会话有效")
+                self.lbl_session_pill.setProperty("state", "ok")
+                self.lbl_session_pill.style().unpolish(self.lbl_session_pill)
+                self.lbl_session_pill.style().polish(self.lbl_session_pill)
         else:
             parts.append("session.json 不存在（登录后生成）")
             self.lbl_session.setText("会话: 无")
+            if hasattr(self, "lbl_session_pill"):
+                self.lbl_session_pill.setText("● 未登录")
+                self.lbl_session_pill.setProperty("state", "warn")
+                self.lbl_session_pill.style().unpolish(self.lbl_session_pill)
+                self.lbl_session_pill.style().polish(self.lbl_session_pill)
         if cookie_path.exists():
             parts.append(f"Cookie 文件: {cookie_path}")
         else:
@@ -682,7 +810,10 @@ class MainWindow(QMainWindow):
         else:
             self.progress.setValue(0)
             self.lbl_progress.setText("")
-        self.lbl_busy.setText(label if busy else "")
+        self.lbl_busy.setText(f"● {label}" if (busy and label) else ("● 处理中" if busy else "● 就绪"))
+        self.lbl_busy.setProperty("busy", "true" if busy else "false")
+        self.lbl_busy.style().unpolish(self.lbl_busy)
+        self.lbl_busy.style().polish(self.lbl_busy)
         for b in (
             self.btn_login,
             self.btn_refresh_fc,
@@ -805,6 +936,21 @@ class MainWindow(QMainWindow):
         for k, lbl in self.stat_labels.items():
             v = stats.get(k)
             lbl.setText("—" if v is None else str(v))
+            try:
+                n = int(v or 0)
+            except (TypeError, ValueError):
+                n = 0
+            tone = ""
+            if k == "media_ok" and n > 0:
+                tone = "ok"
+            elif k == "media_pending" and n > 0:
+                tone = "warn"
+            elif k == "media_fail" and n > 0:
+                tone = "err"
+            if lbl.property("tone") != tone:
+                lbl.setProperty("tone", tone)
+                lbl.style().unpolish(lbl)
+                lbl.style().polish(lbl)
 
     def _format_last_sync(self, ts: Any, mode: Any) -> str:
         if not ts:

@@ -7,8 +7,21 @@ import logging
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QSize, Qt, QTimer, Signal, Slot
-from PySide6.QtGui import QAction, QGuiApplication, QIcon, QMovie, QPixmap
+from PySide6.QtCore import QRect, QRectF, QSize, Qt, QTimer, Signal, Slot
+from PySide6.QtGui import (
+    QAction,
+    QColor,
+    QFont,
+    QFontMetrics,
+    QGuiApplication,
+    QIcon,
+    QLinearGradient,
+    QMovie,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPixmap,
+)
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
@@ -27,6 +40,8 @@ from PySide6.QtWidgets import (
     QSizePolicy,
     QSplitter,
     QStackedWidget,
+    QStyle,
+    QStyledItemDelegate,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -37,7 +52,9 @@ from fanicon_archive.db import Database
 from fanicon_archive.media import find_ffmpeg
 from fanicon_archive.util import resolve_under_root
 
+from .icons import ui_icon
 from .lightbox import ImageLightboxDialog
+from .styles import tokens_for
 from .thumbnails import (
     ThumbnailLoader,
     is_audio_path,
@@ -49,8 +66,13 @@ from .widgets import make_card, make_hint, make_section_title, open_file, reveal
 
 log = logging.getLogger("fanicon.gui")
 
-_THUMB_SIZE = QSize(136, 102)
+_THUMB_SIZE = QSize(240, 168)
+_CARD_SIZE = QSize(188, 134)
 _PREVIEW_SIZE = QSize(480, 340)
+
+_ROLE_PIXMAP = Qt.UserRole + 1
+_ROLE_META = Qt.UserRole + 2
+_ROLE_IS_REAL_THUMB = Qt.UserRole + 3
 
 _SOURCE_LABEL = {
     "timeline": "时间线",
@@ -120,6 +142,195 @@ def _category_of(item: dict[str, Any]) -> str:
     return "other"
 
 
+def _fmt_short_time(ts: Any) -> str:
+    try:
+        v = int(ts or 0)
+    except (TypeError, ValueError):
+        return ""
+    if v <= 0:
+        return ""
+    try:
+        return dt.datetime.fromtimestamp(v).strftime("%m-%d %H:%M")
+    except (OSError, ValueError, OverflowError):
+        return ""
+
+
+def _badge_for_item(item: dict[str, Any]) -> tuple[str, str]:
+    """Return (badge_text, badge_kind) for Cinema card & preview badge."""
+    st_key = str(item.get("status") or "").lower()
+    if st_key == "fail":
+        return ("FAIL", "fail")
+    if st_key == "skip":
+        return ("SKIP", "skip")
+    kind_key = str(item.get("media_kind") or "").lower()
+    if kind_key == "live":
+        return ("LIVE", "live")
+    cat = str(item.get("_cat") or "other")
+    if cat == "video":
+        return ("VIDEO", "video")
+    if cat == "voice":
+        return ("AUDIO", "voice")
+    if cat == "image":
+        return ("IMG", "image")
+    return ("FILE", "other")
+
+
+def _round_pixmap(pm: QPixmap, radius: float = 10.0) -> QPixmap:
+    if pm.isNull():
+        return pm
+    out = QPixmap(pm.size())
+    out.setDevicePixelRatio(pm.devicePixelRatio())
+    out.fill(Qt.transparent)
+    p = QPainter(out)
+    p.setRenderHint(QPainter.Antialiasing, True)
+    p.setRenderHint(QPainter.SmoothPixmapTransform, True)
+    logical_w = pm.width() / max(1.0, pm.devicePixelRatio())
+    logical_h = pm.height() / max(1.0, pm.devicePixelRatio())
+    path = QPainterPath()
+    path.addRoundedRect(QRectF(0.0, 0.0, logical_w, logical_h), radius, radius)
+    p.setClipPath(path)
+    p.drawPixmap(0, 0, pm)
+    p.end()
+    return out
+
+
+class _CinemaGalleryDelegate(QStyledItemDelegate):
+    """Cinema Darkroom media card delegate: rounded cover-crop thumbnail,
+    top-right semantic format pill, and bottom gradient scrim metadata overlay.
+    """
+
+    def __init__(self, is_dark_fn, parent=None) -> None:
+        super().__init__(parent)
+        self._is_dark_fn = is_dark_fn
+
+    def sizeHint(self, option, index) -> QSize:  # noqa: N802, ARG002
+        return QSize(_CARD_SIZE)
+
+    def paint(self, painter: QPainter, option, index) -> None:  # noqa: N802
+        painter.save()
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
+
+        dark = bool(self._is_dark_fn())
+        selected = bool(option.state & QStyle.State_Selected)
+        hovered = bool(option.state & QStyle.State_MouseOver)
+
+        card_rect = QRectF(option.rect.adjusted(2, 2, -2, -2))
+        radius = 10.0
+        clip = QPainterPath()
+        clip.addRoundedRect(card_rect, radius, radius)
+
+        # Base card surface
+        base_bg = QColor("#161A22") if dark else QColor("#ECEFF5")
+        painter.fillPath(clip, base_bg)
+
+        # Thumbnail (cover-crop for real media, centered fit for placeholders)
+        pm = index.data(_ROLE_PIXMAP)
+        is_real = bool(index.data(_ROLE_IS_REAL_THUMB))
+        painter.save()
+        painter.setClipPath(clip)
+        if isinstance(pm, QPixmap) and not pm.isNull():
+            pw, ph = pm.width(), pm.height()
+            cw, ch = card_rect.width(), card_rect.height()
+            if pw > 0 and ph > 0 and cw > 0 and ch > 0:
+                if is_real:
+                    scale = max(cw / pw, ch / ph)
+                    dw = pw * scale
+                    dh = ph * scale
+                    dx = card_rect.x() + (cw - dw) * 0.5
+                    dy = card_rect.y() + (ch - dh) * 0.5
+                    painter.drawPixmap(QRectF(dx, dy, dw, dh), pm, QRectF(0, 0, pw, ph))
+                else:
+                    scale = min(cw / pw, (ch * 0.78) / ph)
+                    dw = pw * scale
+                    dh = ph * scale
+                    dx = card_rect.x() + (cw - dw) * 0.5
+                    dy = card_rect.y() + (ch * 0.76 - dh) * 0.5
+                    painter.drawPixmap(QRectF(dx, dy, dw, dh), pm, QRectF(0, 0, pw, ph))
+
+        # Bottom cinema gradient scrim
+        scrim_top = card_rect.y() + card_rect.height() * 0.44
+        grad = QLinearGradient(0, scrim_top, 0, card_rect.bottom())
+        grad.setColorAt(0.0, QColor(10, 12, 16, 0))
+        grad.setColorAt(0.55, QColor(10, 12, 16, 175))
+        grad.setColorAt(1.0, QColor(10, 12, 16, 232))
+        painter.fillRect(
+            QRectF(card_rect.x(), scrim_top, card_rect.width(), card_rect.bottom() - scrim_top),
+            grad,
+        )
+
+        meta = index.data(_ROLE_META) or {}
+        badge_text = str(meta.get("badge") or "IMG")
+        badge_kind = str(meta.get("badge_kind") or "image")
+        fname = str(meta.get("filename") or index.data(Qt.DisplayRole) or "")
+        time_str = str(meta.get("time") or "")
+        size_str = str(meta.get("size") or "")
+
+        # Top-right semantic format pill
+        badge_font = QFont("Cascadia Mono", 8, QFont.Bold)
+        badge_font.setPixelSize(10)
+        painter.setFont(badge_font)
+        bfm = QFontMetrics(badge_font)
+        bw = bfm.horizontalAdvance(badge_text) + 14
+        bh = 19
+        brect = QRectF(card_rect.right() - bw - 8, card_rect.top() + 8, bw, bh)
+
+        badge_palette = {
+            "live": (QColor(229, 107, 111, 235), QColor("#FFFFFF")),
+            "video": (QColor(91, 141, 239, 235), QColor("#FFFFFF")),
+            "voice": (QColor(73, 182, 117, 230), QColor("#FFFFFF")),
+            "fail": (QColor(226, 109, 109, 235), QColor("#FFFFFF")),
+            "skip": (QColor(224, 164, 75, 235), QColor("#14171D")),
+        }
+        bg_c, fg_c = badge_palette.get(badge_kind, (QColor(15, 17, 21, 195), QColor("#F1F3F6")))
+        painter.setPen(QPen(QColor(255, 255, 255, 38), 1.0) if badge_kind not in badge_palette else Qt.NoPen)
+        painter.setBrush(bg_c)
+        painter.drawRoundedRect(brect, 5.0, 5.0)
+        painter.setPen(fg_c)
+        painter.drawText(brect, Qt.AlignCenter, badge_text)
+
+        # Bottom overlay text: line 1 filename, line 2 time + size
+        pad_x = 10.0
+        text_w = max(20.0, card_rect.width() - pad_x * 2)
+        title_font = QFont(option.font)
+        title_font.setPixelSize(12)
+        title_font.setWeight(QFont.DemiBold)
+        painter.setFont(title_font)
+        tfm = QFontMetrics(title_font)
+        elided_name = tfm.elidedText(fname, Qt.ElideMiddle, int(text_w))
+        title_rect = QRectF(card_rect.x() + pad_x, card_rect.bottom() - 36, text_w, 17)
+        painter.setPen(QColor("#F1F3F6"))
+        painter.drawText(title_rect, Qt.AlignLeft | Qt.AlignVCenter, elided_name)
+
+        sub_font = QFont("Cascadia Mono", 8)
+        sub_font.setPixelSize(10)
+        painter.setFont(sub_font)
+        sub_rect = QRectF(card_rect.x() + pad_x, card_rect.bottom() - 19, text_w, 14)
+        painter.setPen(QColor("#B6BFCE"))
+        if time_str:
+            painter.drawText(sub_rect, Qt.AlignLeft | Qt.AlignVCenter, time_str)
+        if size_str and size_str != "—":
+            painter.drawText(sub_rect, Qt.AlignRight | Qt.AlignVCenter, size_str)
+
+        painter.restore()
+
+        # Crisp border (selected / hover / default hairline)
+        if selected:
+            border_c = QColor("#5B8DEF") if dark else QColor("#2F66D0")
+            pen_w = 2.0
+        elif hovered:
+            border_c = QColor("#4A6FB8") if dark else QColor("#7AA2E8")
+            pen_w = 1.5
+        else:
+            border_c = QColor("#2B313E") if dark else QColor("#DCE1EA")
+            pen_w = 1.0
+        painter.setBrush(Qt.NoBrush)
+        painter.setPen(QPen(border_c, pen_w))
+        painter.drawRoundedRect(card_rect, radius, radius)
+
+        painter.restore()
+
+
 class _PreviewLabel(QLabel):
     """QLabel that rescales its stored pixmap on its own resizeEvent.
 
@@ -163,7 +374,7 @@ class _PreviewLabel(QLabel):
         if dpr > 1.0:
             shown = shown.copy()
             shown.setDevicePixelRatio(dpr)
-        self.setPixmap(shown)
+        self.setPixmap(_round_pixmap(shown, radius=8.0))
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
@@ -209,84 +420,133 @@ class RecentSyncTab(QWidget):
         self._keyword_timer.setInterval(180)
         self._keyword_timer.timeout.connect(self._apply_filter_and_render)
 
+        self._search_action = None
         self._build()
+        self.refresh_theme_icons()
+
+    def refresh_theme_icons(self) -> None:
+        theme = "dark" if self._is_dark() else "light"
+        tok = tokens_for(theme)
+        ic14 = QSize(14, 14)
+        if hasattr(self, "btn_view_grid"):
+            self.btn_view_grid.setIcon(
+                ui_icon("grid", tok["seg_active_fg"] if self.btn_view_grid.isChecked() else tok["ink_muted"], 14)
+            )
+            self.btn_view_grid.setIconSize(ic14)
+        if hasattr(self, "btn_view_list"):
+            self.btn_view_list.setIcon(
+                ui_icon("list", tok["seg_active_fg"] if self.btn_view_list.isChecked() else tok["ink_muted"], 14)
+            )
+            self.btn_view_list.setIconSize(ic14)
+        if hasattr(self, "btn_refresh"):
+            self.btn_refresh.setIcon(ui_icon("refresh", tok["ink_muted"], 14))
+            self.btn_refresh.setIconSize(ic14)
+        if hasattr(self, "ed_keyword"):
+            if self._search_action is not None:
+                self.ed_keyword.removeAction(self._search_action)
+            self._search_action = self.ed_keyword.addAction(
+                ui_icon("search", tok["ink_dim"], 14), QLineEdit.LeadingPosition
+            )
+        if hasattr(self, "btn_open_file"):
+            self.btn_open_file.setIcon(ui_icon("external", tok["ink_on_accent"], 14))
+            self.btn_open_file.setIconSize(ic14)
+        if hasattr(self, "btn_lightbox"):
+            self.btn_lightbox.setIcon(ui_icon("lightbox", tok["ink_muted"], 14))
+            self.btn_lightbox.setIconSize(ic14)
+        if hasattr(self, "btn_reveal_dir"):
+            self.btn_reveal_dir.setIcon(ui_icon("folder", tok["ink_muted"], 14))
+            self.btn_reveal_dir.setIconSize(ic14)
+        if hasattr(self, "btn_copy_url"):
+            self.btn_copy_url.setIcon(ui_icon("link", tok["ink_muted"], 14))
+            self.btn_copy_url.setIconSize(ic14)
 
     # ------------------------------------------------------------------ UI
     def _build(self) -> None:
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(14, 16, 14, 14)
-        lay.setSpacing(10)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
 
-        # Top summary & controls card
-        top = make_card()
-        tl = QVBoxLayout(top)
-        tl.setContentsMargins(14, 10, 14, 10)
-        tl.setSpacing(8)
+        # Flat Stitch-style gallery filter bar (no floating card box)
+        toolbar = QFrame()
+        toolbar.setObjectName("GalleryToolbar")
+        tl = QVBoxLayout(toolbar)
+        tl.setContentsMargins(16, 8, 16, 8)
+        tl.setSpacing(7)
 
+        # Row 1: Community + search + segmented scope/view/refresh toggles
         row1 = QHBoxLayout()
-        row1.setSpacing(6)
-        row1.addWidget(make_section_title("最近同步内容"))
+        row1.setSpacing(8)
+
+        self.cmb_fanclub = QComboBox()
+        self.cmb_fanclub.setMinimumWidth(104)
+        self.cmb_fanclub.setMaximumWidth(170)
+        self.cmb_fanclub.addItem("全部社区", None)
+        self.cmb_fanclub.currentIndexChanged.connect(self._on_fanclub_changed)
+        row1.addWidget(self.cmb_fanclub)
+
+        self.ed_keyword = QLineEdit()
+        self.ed_keyword.setPlaceholderText("搜索文件名或关键词…")
+        self.ed_keyword.setClearButtonEnabled(True)
+        self.ed_keyword.setMinimumWidth(150)
+        self.ed_keyword.setMaximumWidth(260)
+        self.ed_keyword.textEdited.connect(self._on_keyword_edited)
+        self.ed_keyword.textChanged.connect(self._on_keyword_changed)
+        self.ed_keyword.returnPressed.connect(self._apply_keyword_now)
+        row1.addWidget(self.ed_keyword)
         row1.addStretch(1)
 
+        seg_scope = QFrame()
+        seg_scope.setObjectName("SegGroup")
+        sc_l = QHBoxLayout(seg_scope)
+        sc_l.setContentsMargins(3, 3, 3, 3)
+        sc_l.setSpacing(2)
         self.btn_scope_last = QPushButton("仅本次")
         self.btn_scope_last.setObjectName("PillBtn")
         self.btn_scope_last.setCheckable(True)
         self.btn_scope_last.setChecked(True)
         self.btn_scope_last.clicked.connect(lambda: self._set_scope("last"))
-
         self.btn_scope_all = QPushButton("最近 200 条")
         self.btn_scope_all.setObjectName("PillBtn")
         self.btn_scope_all.setCheckable(True)
         self.btn_scope_all.clicked.connect(lambda: self._set_scope("all"))
+        sc_l.addWidget(self.btn_scope_last)
+        sc_l.addWidget(self.btn_scope_all)
+        row1.addWidget(seg_scope)
 
-        sep = QFrame()
-        sep.setObjectName("ToolSep")
-
+        seg_view = QFrame()
+        seg_view.setObjectName("SegGroup")
+        sv_l = QHBoxLayout(seg_view)
+        sv_l.setContentsMargins(3, 3, 3, 3)
+        sv_l.setSpacing(2)
         self.btn_view_grid = QPushButton("缩略图")
         self.btn_view_grid.setObjectName("PillBtn")
         self.btn_view_grid.setCheckable(True)
         self.btn_view_grid.setChecked(True)
         self.btn_view_grid.clicked.connect(lambda: self._set_view_mode("grid"))
-
         self.btn_view_list = QPushButton("列表")
         self.btn_view_list.setObjectName("PillBtn")
         self.btn_view_list.setCheckable(True)
         self.btn_view_list.clicked.connect(lambda: self._set_view_mode("list"))
+        sv_l.addWidget(self.btn_view_grid)
+        sv_l.addWidget(self.btn_view_list)
+        row1.addWidget(seg_view)
 
         self.btn_refresh = QPushButton("刷新")
         self.btn_refresh.setObjectName("PillBtn")
+        self.btn_refresh.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         self.btn_refresh.clicked.connect(lambda: self.refresh(force=True))
-
-        for w in (
-            self.btn_scope_last,
-            self.btn_scope_all,
-            sep,
-            self.btn_view_grid,
-            self.btn_view_list,
-            self.btn_refresh,
-        ):
-            row1.addWidget(w)
+        row1.addWidget(self.btn_refresh)
         tl.addLayout(row1)
 
-        # Row 2: summary + retry
-        row_sum = QHBoxLayout()
-        row_sum.setSpacing(8)
-        self.lbl_summary = QLabel("尚无同步记录")
-        self.lbl_summary.setObjectName("PageHint")
-        self.lbl_summary.setWordWrap(True)
-        self.lbl_summary.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
-        row_sum.addWidget(self.lbl_summary, 1)
-
-        self.btn_retry_failed = QPushButton("重试失败项")
-        self.btn_retry_failed.setObjectName("DangerBtn")
-        self.btn_retry_failed.setVisible(False)
-        self.btn_retry_failed.clicked.connect(self._on_retry_all_failed)
-        row_sum.addWidget(self.btn_retry_failed)
-        tl.addLayout(row_sum)
-
-        # Row 3: type pills + count
+        # Row 2: Segmented type filter track + sync summary + retry + count
         row2 = QHBoxLayout()
-        row2.setSpacing(6)
+        row2.setSpacing(8)
+
+        seg_type = QFrame()
+        seg_type.setObjectName("SegGroup")
+        st_l = QHBoxLayout(seg_type)
+        st_l.setContentsMargins(3, 3, 3, 3)
+        st_l.setSpacing(2)
         self._filter_btns: dict[str, QPushButton] = {}
         for key, title in (
             ("all", "全部"),
@@ -302,60 +562,53 @@ class RecentSyncTab(QWidget):
             b.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
             b.clicked.connect(lambda checked=False, k=key: self._set_filter(k))
             self._filter_btns[key] = b
-            row2.addWidget(b)
-        row2.addStretch(1)
+            st_l.addWidget(b)
+        row2.addWidget(seg_type)
+
+        self.lbl_summary = QLabel("尚无同步记录")
+        self.lbl_summary.setObjectName("PageHint")
+        self.lbl_summary.setWordWrap(True)
+        self.lbl_summary.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        row2.addWidget(self.lbl_summary, 1)
+
+        self.btn_retry_failed = QPushButton("重试失败项")
+        self.btn_retry_failed.setObjectName("DangerBtn")
+        self.btn_retry_failed.setVisible(False)
+        self.btn_retry_failed.clicked.connect(self._on_retry_all_failed)
+        row2.addWidget(self.btn_retry_failed)
 
         self.lbl_count_hint = QLabel("")
         self.lbl_count_hint.setObjectName("PageHint")
         self.lbl_count_hint.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         row2.addWidget(self.lbl_count_hint)
         tl.addLayout(row2)
+        lay.addWidget(toolbar)
 
-        # Row 4: fanclub + keyword filter
-        row3 = QHBoxLayout()
-        row3.setSpacing(8)
-        row3.addWidget(QLabel("筛选"))
-        self.cmb_fanclub = QComboBox()
-        self.cmb_fanclub.setMinimumWidth(130)
-        self.cmb_fanclub.setMaximumWidth(200)
-        self.cmb_fanclub.addItem("全部社区", None)
-        self.cmb_fanclub.currentIndexChanged.connect(self._on_fanclub_changed)
-        row3.addWidget(self.cmb_fanclub)
-
-        self.ed_keyword = QLineEdit()
-        self.ed_keyword.setPlaceholderText("过滤文件名/来源…")
-        self.ed_keyword.setClearButtonEnabled(True)
-        self.ed_keyword.setMinimumWidth(140)
-        self.ed_keyword.setMaximumWidth(260)
-        self.ed_keyword.textEdited.connect(self._on_keyword_edited)
-        self.ed_keyword.textChanged.connect(self._on_keyword_changed)
-        self.ed_keyword.returnPressed.connect(self._apply_keyword_now)
-        row3.addWidget(self.ed_keyword)
-        row3.addStretch(1)
-        tl.addLayout(row3)
-        lay.addWidget(top)
-
-        # Main splitter: left (grid / list stack) + right (preview panel)
+        # Main splitter: left (seamless gallery canvas) + right (full-bleed inspector)
         self.splitter = QSplitter(Qt.Horizontal)
         self.splitter.setChildrenCollapsible(False)
 
         left_wrap = QWidget()
         ll = QVBoxLayout(left_wrap)
-        ll.setContentsMargins(0, 0, 0, 0)
+        ll.setContentsMargins(16, 12, 12, 8)
         ll.setSpacing(6)
 
         self.stack = QStackedWidget()
 
-        # Page 0: Windows-style thumbnail grid
+        # Page 0: Cinema Darkroom media gallery grid (borderless on canvas)
         self.grid = QListWidget()
+        self.grid.setObjectName("MediaGalleryGrid")
         self.grid.setViewMode(QListWidget.IconMode)
         self.grid.setResizeMode(QListWidget.Adjust)
         self.grid.setMovement(QListWidget.Static)
         self.grid.setWrapping(True)
         self.grid.setUniformItemSizes(True)
+        self.grid.setMouseTracking(True)
         self.grid.setIconSize(_THUMB_SIZE)
-        self.grid.setGridSize(QSize(_THUMB_SIZE.width() + 20, _THUMB_SIZE.height() + 40))
-        self.grid.setSpacing(6)
+        self.grid.setGridSize(QSize(_CARD_SIZE.width() + 10, _CARD_SIZE.height() + 10))
+        self.grid.setSpacing(5)
+        self._gallery_delegate = _CinemaGalleryDelegate(self._is_dark, self.grid)
+        self.grid.setItemDelegate(self._gallery_delegate)
         self.grid.setSelectionMode(QAbstractItemView.SingleSelection)
         self.grid.setContextMenuPolicy(Qt.CustomContextMenu)
         self.grid.currentRowChanged.connect(self._on_grid_row_changed)
@@ -401,17 +654,33 @@ class RecentSyncTab(QWidget):
         self.stack.addWidget(empty)
 
         ll.addWidget(self.stack, 1)
+        ll.addWidget(
+            make_hint("单击预览，双击用系统默认程序打开，右键可在资源管理器中定位文件。")
+        )
         self.splitter.addWidget(left_wrap)
 
-        # Right preview panel
-        preview_card = make_card()
-        pl = QVBoxLayout(preview_card)
-        pl.setContentsMargins(14, 12, 14, 12)
-        pl.setSpacing(8)
-        pl.addWidget(make_section_title("媒体预览"))
+        # Right full-bleed inspector panel (matching Stitch Variant B)
+        inspector = QFrame()
+        inspector.setObjectName("InspectorPane")
+        inspector.setMinimumWidth(0)
+        inspector.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        pl = QVBoxLayout(inspector)
+        pl.setContentsMargins(14, 10, 14, 10)
+        pl.setSpacing(7)
+
+        prev_head = QHBoxLayout()
+        prev_head.setSpacing(8)
+        prev_head.addWidget(make_section_title("媒体预览"))
+        prev_head.addStretch(1)
+        self.lbl_meta_badge = QLabel("")
+        self.lbl_meta_badge.setObjectName("MetaBadge")
+        self.lbl_meta_badge.setVisible(False)
+        prev_head.addWidget(self.lbl_meta_badge)
+        pl.addLayout(prev_head)
 
         self.lbl_preview = _PreviewLabel("点击左侧媒体项目查看预览")
         self.lbl_preview.setObjectName("PreviewStage")
+        self.lbl_preview.setMinimumHeight(125)
         self.lbl_preview.setToolTip("双击预览区可打开大图看图窗（图片项）")
         self.lbl_preview.doubleClicked.connect(self._on_preview_double_clicked)
         pl.addWidget(self.lbl_preview, 1)
@@ -419,14 +688,45 @@ class RecentSyncTab(QWidget):
         self.lbl_meta_title = QLabel("")
         self.lbl_meta_title.setObjectName("MetaTitle")
         self.lbl_meta_title.setWordWrap(True)
-        self.lbl_meta_title.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)
+        self.lbl_meta_title.setMinimumWidth(0)
+        self.lbl_meta_title.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Maximum)
         self.lbl_meta_title.setTextInteractionFlags(Qt.TextSelectableByMouse)
         pl.addWidget(self.lbl_meta_title, 0)
 
+        # Structured key-value metadata card (Stitch Variant B)
+        self._meta_card = QFrame()
+        self._meta_card.setObjectName("MetaCard")
+        mg = QGridLayout(self._meta_card)
+        mg.setContentsMargins(11, 8, 11, 8)
+        mg.setHorizontalSpacing(10)
+        mg.setVerticalSpacing(5)
+        self._meta_fields: dict[str, QLabel] = {}
+        for row_i, (fkey, label_zh, val_obj) in enumerate(
+            (
+                ("source", "来源", "MetaVal"),
+                ("fanclub", "社区", "MetaVal"),
+                ("time", "时间", "MetaValMono"),
+                ("size", "大小", "MetaValMono"),
+                ("status", "状态", "MetaValStatus"),
+            )
+        ):
+            k_lbl = QLabel(label_zh)
+            k_lbl.setObjectName("MetaKey")
+            v_lbl = QLabel("—")
+            v_lbl.setObjectName(val_obj)
+            v_lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            v_lbl.setMinimumWidth(0)
+            mg.addWidget(k_lbl, row_i, 0, Qt.AlignLeft | Qt.AlignVCenter)
+            mg.addWidget(v_lbl, row_i, 1, Qt.AlignRight | Qt.AlignVCenter)
+            self._meta_fields[fkey] = v_lbl
+        mg.setColumnStretch(1, 1)
+        pl.addWidget(self._meta_card, 0)
+
         self.lbl_meta_detail = QLabel("")
-        self.lbl_meta_detail.setObjectName("PathValue")
+        self.lbl_meta_detail.setObjectName("FieldHint")
         self.lbl_meta_detail.setWordWrap(True)
-        self.lbl_meta_detail.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)
+        self.lbl_meta_detail.setMinimumWidth(0)
+        self.lbl_meta_detail.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Maximum)
         self.lbl_meta_detail.setTextInteractionFlags(Qt.TextSelectableByMouse)
         pl.addWidget(self.lbl_meta_detail, 0)
 
@@ -434,20 +734,28 @@ class RecentSyncTab(QWidget):
         act_grid.setSpacing(6)
         self.btn_open_file = QPushButton("预览 / 打开")
         self.btn_open_file.setObjectName("PrimaryBtn")
+        self.btn_open_file.setMinimumWidth(0)
         self.btn_open_file.setEnabled(False)
         self.btn_open_file.clicked.connect(self._on_open_selected)
-        self.btn_lightbox = QPushButton("大图")
+
+        self.btn_lightbox = QPushButton("灯箱大图")
         self.btn_lightbox.setObjectName("GhostBtn")
+        self.btn_lightbox.setMinimumWidth(0)
         self.btn_lightbox.setEnabled(False)
         self.btn_lightbox.clicked.connect(self._on_open_lightbox)
+
         self.btn_reveal_dir = QPushButton("定位目录")
         self.btn_reveal_dir.setObjectName("GhostBtn")
+        self.btn_reveal_dir.setMinimumWidth(0)
         self.btn_reveal_dir.setEnabled(False)
         self.btn_reveal_dir.clicked.connect(self._on_reveal_selected)
+
         self.btn_copy_url = QPushButton("复制链接")
         self.btn_copy_url.setObjectName("GhostBtn")
+        self.btn_copy_url.setMinimumWidth(0)
         self.btn_copy_url.setEnabled(False)
         self.btn_copy_url.clicked.connect(self._on_copy_url)
+
         act_grid.addWidget(self.btn_open_file, 0, 0)
         act_grid.addWidget(self.btn_lightbox, 0, 1)
         act_grid.addWidget(self.btn_reveal_dir, 1, 0)
@@ -459,16 +767,12 @@ class RecentSyncTab(QWidget):
         preview_scroll.setFrameShape(QFrame.NoFrame)
         preview_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         preview_scroll.setMinimumWidth(290)
-        preview_scroll.setWidget(preview_card)
+        preview_scroll.setWidget(inspector)
         self.splitter.addWidget(preview_scroll)
-        self.splitter.setStretchFactor(0, 5)
-        self.splitter.setStretchFactor(1, 3)
-        self.splitter.setSizes([600, 340])
+        self.splitter.setStretchFactor(0, 65)
+        self.splitter.setStretchFactor(1, 35)
+        self.splitter.setSizes([640, 330])
         lay.addWidget(self.splitter, 1)
-
-        lay.addWidget(
-            make_hint("单击预览，双击用系统默认程序打开，右键或点「打开所在目录」可在资源管理器中定位该文件。")
-        )
 
     # ------------------------------------------------------------------ DB
     def _ensure_db(self) -> Database | None:
@@ -516,6 +820,7 @@ class RecentSyncTab(QWidget):
         self._view_mode = "list" if mode == "list" else "grid"
         self.btn_view_grid.setChecked(self._view_mode == "grid")
         self.btn_view_list.setChecked(self._view_mode == "list")
+        self.refresh_theme_icons()
         if self._filtered:
             self.stack.setCurrentIndex(0 if self._view_mode == "grid" else 1)
             self._sync_selection_highlight(self._selected_idx)
@@ -779,14 +1084,14 @@ class RecentSyncTab(QWidget):
             cfg = getattr(self.owner, "cfg", None) or {}
             ffmpeg = find_ffmpeg(cfg)
             dark = self._is_dark()
-            placeholders: dict[str, QIcon] = {}
+            placeholders: dict[str, QPixmap] = {}
 
-            def _ph_icon(cat: str) -> QIcon:
-                ic = placeholders.get(cat)
-                if ic is None:
-                    ic = QIcon(QPixmap.fromImage(make_placeholder_image(cat, _THUMB_SIZE, dark=dark)))
-                    placeholders[cat] = ic
-                return ic
+            def _ph_pixmap(cat: str) -> QPixmap:
+                pm = placeholders.get(cat)
+                if pm is None:
+                    pm = QPixmap.fromImage(make_placeholder_image(cat, _THUMB_SIZE, dark=dark))
+                    placeholders[cat] = pm
+                return pm
 
             for idx, item in enumerate(self._filtered):
                 fname = str(item.get("_filename") or "")
@@ -801,6 +1106,7 @@ class RecentSyncTab(QWidget):
                 size_str = _fmt_size(int(item.get("_size") or 0))
                 abs_p: Path | None = item.get("_abs_path")
                 exists = bool(item.get("_exists"))
+                badge_text, badge_kind = _badge_for_item(item)
 
                 # Grid item
                 if st_key == "fail":
@@ -813,8 +1119,21 @@ class RecentSyncTab(QWidget):
                     ph_kind = "live"
                 else:
                     ph_kind = cat
-                g_item = QListWidgetItem(_ph_icon(ph_kind), short_name)
+                ph_pm = _ph_pixmap(ph_kind)
+                g_item = QListWidgetItem(QIcon(ph_pm), short_name)
                 g_item.setData(Qt.UserRole, idx)
+                g_item.setData(_ROLE_PIXMAP, ph_pm)
+                g_item.setData(_ROLE_IS_REAL_THUMB, False)
+                g_item.setData(
+                    _ROLE_META,
+                    {
+                        "filename": fname,
+                        "time": _fmt_short_time(item.get("updated_at")),
+                        "size": size_str,
+                        "badge": badge_text,
+                        "badge_kind": badge_kind,
+                    },
+                )
                 g_item.setToolTip(
                     f"{fname}\n社区：{fc_name} · 来源：{src_zh} · 类型：{kind_zh}\n"
                     f"大小：{size_str} · 状态：{st_zh}"
@@ -829,6 +1148,8 @@ class RecentSyncTab(QWidget):
                     cached = self._thumb_loader.request(key, abs_p, _THUMB_SIZE, ffmpeg=ffmpeg)
                     if cached is not None:
                         g_item.setIcon(QIcon(cached))
+                        g_item.setData(_ROLE_PIXMAP, cached)
+                        g_item.setData(_ROLE_IS_REAL_THUMB, True)
 
                 # Table row
                 row = self.tbl.rowCount()
@@ -871,6 +1192,9 @@ class RecentSyncTab(QWidget):
             if g_item is not None:
                 try:
                     g_item.setIcon(QIcon(pixmap))
+                    g_item.setData(_ROLE_PIXMAP, pixmap)
+                    g_item.setData(_ROLE_IS_REAL_THUMB, True)
+                    self.grid.viewport().update()
                 except RuntimeError:
                     pass
         elif key == self._preview_key:
@@ -897,6 +1221,16 @@ class RecentSyncTab(QWidget):
         self.lbl_preview.setText("点击左侧媒体项目查看预览")
         self.lbl_meta_title.setText("")
         self.lbl_meta_detail.setText("")
+        if hasattr(self, "lbl_meta_badge"):
+            self.lbl_meta_badge.setText("")
+            self.lbl_meta_badge.setVisible(False)
+        if hasattr(self, "_meta_fields"):
+            for k, lbl in self._meta_fields.items():
+                lbl.setText("—")
+                if k == "status":
+                    lbl.setProperty("tone", "")
+                    lbl.style().unpolish(lbl)
+                    lbl.style().polish(lbl)
         self.btn_open_file.setText("预览 / 打开")
         self.btn_open_file.setEnabled(False)
         if hasattr(self, "btn_lightbox"):
@@ -936,20 +1270,48 @@ class RecentSyncTab(QWidget):
         url = str(item.get("url") or "")
 
         self.lbl_meta_title.setText(fname)
-        meta_lines = [
-            f"社区：{fc_name} · 来源：{src_zh} · 类型：{kind_zh}",
-            f"大小：{size_str} · 状态：{st_zh} · 更新：{_fmt_time(item.get('updated_at'))}",
-        ]
+        if hasattr(self, "lbl_meta_badge"):
+            badge_text, _ = _badge_for_item(item)
+            self.lbl_meta_badge.setText(badge_text)
+            self.lbl_meta_badge.setVisible(True)
+        if hasattr(self, "_meta_fields"):
+            self._meta_fields["source"].setText(src_zh or "—")
+            self._meta_fields["fanclub"].setText(fc_name or "—")
+            self._meta_fields["time"].setText(_fmt_time(item.get("updated_at")))
+            self._meta_fields["size"].setText(size_str)
+            st_lbl = self._meta_fields["status"]
+            if st_key == "ok" and exists:
+                st_lbl.setText("● 已归档")
+                st_tone = "ok"
+            elif st_key == "ok" and not exists:
+                st_lbl.setText("● 本地缺失")
+                st_tone = "warn"
+            elif st_key == "fail":
+                st_lbl.setText("● 下载失败")
+                st_tone = "err"
+            elif st_key == "skip":
+                st_lbl.setText("● 已跳过")
+                st_tone = "warn"
+            else:
+                st_lbl.setText(f"● {st_zh}")
+                st_tone = "warn"
+            st_lbl.setProperty("tone", st_tone)
+            st_lbl.style().unpolish(st_lbl)
+            st_lbl.style().polish(st_lbl)
+
+        detail_lines: list[str] = []
         rel_path = str(item.get("local_path") or "")
         if abs_p is not None:
             shown_path = rel_path or str(abs_p)
-            meta_lines.append(f"路径：{shown_path}" + ("" if exists else "（本地文件已移走）"))
+            if len(shown_path) > 46:
+                shown_path = "…" + shown_path[-45:]
+            detail_lines.append(shown_path + ("" if exists else "（本地文件已移走）"))
             self.lbl_meta_detail.setToolTip(str(abs_p))
         else:
             self.lbl_meta_detail.setToolTip("")
         if item.get("error"):
-            meta_lines.append(f"详情：{item.get('error')}")
-        self.lbl_meta_detail.setText("\n".join(meta_lines))
+            detail_lines.append(f"详情：{item.get('error')}")
+        self.lbl_meta_detail.setText("\n".join(detail_lines))
 
         busy = bool(getattr(self.owner, "_busy", False))
         if st_key == "fail":

@@ -358,21 +358,19 @@ def load_ffmpeg_thumbnail(
 
 
 def stamp_video_badge(img: QImage) -> QImage:
-    """Draw a subtle translucent play badge in the bottom-right corner of a video thumb."""
+    """Draw a restrained centered translucent play badge on a video frame thumbnail."""
     out = img.convertToFormat(QImage.Format_ARGB32)
     p = QPainter(out)
     p.setRenderHint(QPainter.Antialiasing)
-    badge_d = max(24, min(out.width(), out.height()) // 3)
-    margin = 6
-    cx = out.width() - badge_d - margin
-    cy = out.height() - badge_d - margin
-    p.setBrush(QColor(12, 16, 24, 185))
-    p.setPen(QPen(QColor(255, 255, 255, 210), 1.4))
+    badge_d = min(34, max(22, min(out.width(), out.height()) // 5))
+    cx = (out.width() - badge_d) // 2
+    cy = (out.height() - badge_d) // 2 - 4
+    p.setBrush(QColor(12, 15, 22, 150))
+    p.setPen(QPen(QColor(255, 255, 255, 165), 1.2))
     p.drawEllipse(cx, cy, badge_d, badge_d)
-    # Play triangle
-    p.setBrush(QColor(255, 255, 255, 240))
+    p.setBrush(QColor(255, 255, 255, 235))
     p.setPen(Qt.NoPen)
-    r = badge_d * 0.28
+    r = badge_d * 0.25
     mid_x = cx + badge_d / 2.0 + badge_d * 0.04
     mid_y = cy + badge_d / 2.0
     tri = QPolygon(
@@ -391,25 +389,25 @@ def make_placeholder_image(kind: str, size: QSize, *, dark: bool = True) -> QIma
     """Generate a crisp themed tile placeholder for audio / video / fail / skip / missing."""
     w, h = max(64, size.width()), max(48, size.height())
     img = QImage(w, h, QImage.Format_ARGB32)
-    bg = QColor("#181d28") if dark else QColor("#eef2f8")
-    border = QColor("#2f384b") if dark else QColor("#cfd8e6")
-    fg = QColor("#c8d1e4") if dark else QColor("#364156")
+    bg = QColor("#161A22") if dark else QColor("#ECEFF5")
+    border = QColor("#2B313E") if dark else QColor("#DCE1EA")
+    fg = QColor("#9AA3B2") if dark else QColor("#5A6373")
     accent_map = {
-        "video": QColor("#3d6df0"),
-        "live": QColor("#e14d5c"),
-        "voice": QColor("#27ae60"),
-        "fail": QColor("#e74c3c"),
-        "skip": QColor("#d48a28"),
-        "missing": QColor("#9aa3b8"),
-        "image": QColor("#3d6df0"),
+        "video": QColor("#5B8DEF") if dark else QColor("#2F66D0"),
+        "live": QColor("#E56B6F") if dark else QColor("#C84349"),
+        "voice": QColor("#49B675") if dark else QColor("#23854E"),
+        "fail": QColor("#E26D6D") if dark else QColor("#C43E3E"),
+        "skip": QColor("#E0A44B") if dark else QColor("#B87A14"),
+        "missing": QColor("#667085") if dark else QColor("#8F98A8"),
+        "image": QColor("#5B8DEF") if dark else QColor("#2F66D0"),
     }
-    accent = accent_map.get(kind, QColor("#5b7cfa"))
+    accent = accent_map.get(kind, QColor("#5B8DEF") if dark else QColor("#2F66D0"))
     img.fill(Qt.transparent)
     p = QPainter(img)
     p.setRenderHint(QPainter.Antialiasing)
     p.setBrush(bg)
-    p.setPen(QPen(border, 1.5))
-    p.drawRoundedRect(QRect(1, 1, w - 2, h - 2), 8, 8)
+    p.setPen(QPen(border, 1.0))
+    p.drawRoundedRect(QRect(1, 1, w - 2, h - 2), 10, 10)
 
     label_map = {
         "video": "VIDEO",
