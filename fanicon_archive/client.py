@@ -33,6 +33,26 @@ class ApiError(RuntimeError):
         self.payload = payload or {}
 
 
+def _numeric_id(value: Any) -> int | None:
+    """Return int(value) for numeric ids, else None (never raises)."""
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _oldest_numeric_id(items: list[dict]) -> int | None:
+    """Smallest numeric id in a newest-first batch (the next maxId cursor)."""
+    nums = [n for n in (_numeric_id(x.get("id")) for x in items) if n is not None]
+    return min(nums) if nums else None
+
+
+def _newest_numeric_id(items: list[dict]) -> int | None:
+    """Largest numeric id in a batch (the next sinceId cursor)."""
+    nums = [n for n in (_numeric_id(x.get("id")) for x in items) if n is not None]
+    return max(nums) if nums else None
+
+
 class FaniconClient:
     def __init__(self, cfg: dict, *, cancel: Any = None):
         self.cfg = cfg
@@ -403,7 +423,9 @@ class FaniconClient:
                 break
             if page_limit and pages >= page_limit:
                 break
-            last_id = cards[-1].get("id")
+            # Same cursor convention as the other paginators: min numeric id
+            # of the raw page (position-independent), with a stall guard.
+            last_id = _oldest_numeric_id(cards)
             if last_id is None or last_id in seen_cursors or page_added == 0:
                 if last_id in seen_cursors:
                     log.warning("iter_cards fanclub=%s cursor stalled at maxId=%s, stopping", fanclub_id, last_id)
@@ -444,11 +466,13 @@ class FaniconClient:
         Full history: page older via maxId.
         """
         seen: set[str] = set()
+        seen_cursors: set[Any] = set()
         pages = 0
 
         if since_id is not None and not full:
             # only fetch messages newer than watermark
             cursor = since_id
+            bad_ids = 0
             while True:
                 pages += 1
                 data = self.get(
@@ -460,22 +484,26 @@ class FaniconClient:
                 msgs = list(data.get("chatMessages") or [])
                 if not msgs:
                     break
-                newest = None
+                fresh = []
                 for m in msgs:
                     mid = str(m.get("id"))
                     if mid in seen:
                         continue
                     seen.add(mid)
+                    if _numeric_id(m.get("id")) is None:
+                        bad_ids += 1
+                    fresh.append(m)
                     yield m
-                    try:
-                        iv = int(mid)
-                        if newest is None or iv > newest:
-                            newest = iv
-                    except ValueError:
-                        newest = mid
                 if page_limit and pages >= page_limit:
                     break
+                newest = _newest_numeric_id(fresh)
                 if newest is None or str(newest) == str(cursor):
+                    if fresh and newest is None:
+                        log.warning(
+                            "iter_group_chat fanclub=%s: %s non-numeric ids skipped for cursor",
+                            fanclub_id,
+                            bad_ids,
+                        )
                     break
                 cursor = newest
             return
@@ -485,22 +513,26 @@ class FaniconClient:
         msgs = list(data.get("chatMessages") or [])
         while msgs:
             pages += 1
-            batch_ids = []
+            fresh = []
             for m in msgs:
                 mid = str(m.get("id"))
                 if mid in seen:
                     continue
                 seen.add(mid)
-                batch_ids.append(mid)
+                fresh.append(m)
                 yield m
             if page_limit and pages >= page_limit:
                 break
-            if not batch_ids:
+            if not fresh:
                 break
-            try:
-                oldest = min(int(x) for x in batch_ids if str(x).isdigit())
-            except ValueError:
-                oldest = batch_ids[0]
+            oldest = _oldest_numeric_id(fresh)
+            if oldest is None:
+                log.warning("iter_group_chat fanclub=%s: no numeric ids in batch, stopping", fanclub_id)
+                break
+            if oldest in seen_cursors:
+                log.warning("iter_group_chat fanclub=%s cursor stalled at maxId=%s, stopping", fanclub_id, oldest)
+                break
+            seen_cursors.add(oldest)
             data = self.get(
                 "/chatMessages",
                 fanclubId=fanclub_id,
@@ -528,10 +560,12 @@ class FaniconClient:
     ):
         """Yield talk thread messages. Incremental uses sinceId when possible."""
         seen: set[str] = set()
+        seen_cursors: set[Any] = set()
         pages = 0
 
         if since_id is not None and not full:
             cursor = since_id
+            bad_ids = 0
             while True:
                 pages += 1
                 data = self.get(
@@ -542,22 +576,26 @@ class FaniconClient:
                 msgs = list(data.get("messages") or [])
                 if not msgs:
                     break
-                newest = None
+                fresh = []
                 for m in msgs:
                     mid = str(m.get("id"))
                     if mid in seen:
                         continue
                     seen.add(mid)
+                    if _numeric_id(m.get("id")) is None:
+                        bad_ids += 1
+                    fresh.append(m)
                     yield m
-                    try:
-                        iv = int(mid)
-                        if newest is None or iv > newest:
-                            newest = iv
-                    except ValueError:
-                        newest = mid
                 if page_limit and pages >= page_limit:
                     break
+                newest = _newest_numeric_id(fresh)
                 if newest is None or str(newest) == str(cursor):
+                    if fresh and newest is None:
+                        log.warning(
+                            "iter_talk_messages message=%s: %s non-numeric ids skipped for cursor",
+                            message_id,
+                            bad_ids,
+                        )
                     break
                 cursor = newest
             return
@@ -566,20 +604,30 @@ class FaniconClient:
         msgs = list(data.get("messages") or [])
         while msgs:
             pages += 1
-            batch = []
+            fresh = []
             for m in msgs:
                 mid = str(m.get("id"))
                 if mid in seen:
                     continue
                 seen.add(mid)
-                batch.append(m)
+                fresh.append(m)
                 yield m
             if page_limit and pages >= page_limit:
                 break
-            if not batch:
+            if not fresh:
                 break
-            max_id = batch[0].get("id")
-            data = self.get(f"/messages/{message_id}/comments", maxId=max_id, rowCount=row_count)
+            # Newest-first batches: the next maxId must be the OLDEST id of
+            # this page. Using batch[0] (the newest) re-requests the same
+            # page, dedupe empties the next batch, and history is lost.
+            oldest = _oldest_numeric_id(fresh)
+            if oldest is None:
+                log.warning("iter_talk_messages message=%s: no numeric ids in batch, stopping", message_id)
+                break
+            if oldest in seen_cursors:
+                log.warning("iter_talk_messages message=%s cursor stalled at maxId=%s, stopping", message_id, oldest)
+                break
+            seen_cursors.add(oldest)
+            data = self.get(f"/messages/{message_id}/comments", maxId=oldest, rowCount=row_count)
             msgs = list(data.get("messages") or [])
             if not msgs:
                 break
