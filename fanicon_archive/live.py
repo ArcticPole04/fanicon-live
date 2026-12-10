@@ -523,21 +523,18 @@ class LiveRecorder:
             log.warning("live record empty card=%s (%s bytes)", self.card_id, total)
             return
         out = self._unique_out_path()
-        merged = self._merge(parts, out)
+        try:
+            merged = self._merge(parts, out)
+        except InterruptedError:
+            # Cancelled mid-merge: keep the parts so the run stays
+            # recoverable as "partial" instead of losing the footage.
+            log.info("live merge cancelled card=%s; parts kept", self.card_id)
+            merged = None
+            rec.error = rec.error or "merge cancelled, parts kept"
         final_bytes = int(total)
         if merged:
             try:
                 final_bytes = int(merged.stat().st_size)
-            except OSError:
-                pass
-            for p in parts:
-                try:
-                    p.unlink()
-                except OSError:
-                    pass
-            try:
-                (self.parts_dir / "concat.txt").unlink(missing_ok=True)
-                self.parts_dir.rmdir()
             except OSError:
                 pass
         if rec.stop_reason == "manual_stop":
@@ -556,6 +553,19 @@ class LiveRecorder:
             error="" if merged else (rec.error or "merge failed, parts kept"),
             stop_reason=rec.stop_reason,
         )
+        if merged:
+            # Record-first: only delete the TS parts once the merged file
+            # is durable in the DB, so a crash in between never loses both.
+            for p in parts:
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+            try:
+                (self.parts_dir / "concat.txt").unlink(missing_ok=True)
+                self.parts_dir.rmdir()
+            except OSError:
+                pass
         log.info(
             "live record done card=%s status=%s reason=%s | %.1fMB | %s",
             self.card_id,
@@ -572,7 +582,9 @@ class LiveRecorder:
     def _merge(self, parts: list[Path], out: Path) -> Path | None:
         if not self.ffmpeg or not parts:
             return None
-        return _concat_ts_to_mp4(self.ffmpeg, parts, self.parts_dir, out)
+        # Pass the recorder's cancel token: merging can take minutes and must
+        # stay abortable; a cancelled merge keeps the TS parts (see _finalize).
+        return _concat_ts_to_mp4(self.ffmpeg, parts, self.parts_dir, out, cancel=self.cancel)
 
     # -- public -----------------------------------------------------------
     def start(self) -> None:
@@ -965,6 +977,18 @@ def merge_live_parts(
     if merged is None:
         raise LiveError("ffmpeg 合并失败，原始 .ts 分片已完整保留。")
 
+    final_bytes = int(merged.stat().st_size)
+    # Record-first (same invariant as LiveRecorder._finalize): the DB write
+    # must land before the TS parts are deleted, or a crash in between
+    # leaves a "partial" row pointing at a deleted parts dir.
+    db.finish_live_recording(
+        rec_id,
+        status="completed",
+        local_path=to_rel_under_root(merged, root),
+        bytes=final_bytes,
+        error="",
+        finished_at=orig_fin,
+    )
     for p in parts:
         try:
             p.unlink()
@@ -976,15 +1000,6 @@ def merge_live_parts(
     except OSError:
         pass
 
-    final_bytes = int(merged.stat().st_size)
-    db.finish_live_recording(
-        rec_id,
-        status="completed",
-        local_path=to_rel_under_root(merged, root),
-        bytes=final_bytes,
-        error="",
-        finished_at=orig_fin,
-    )
     log.info("merged partial live rec=%s -> %s (%.1fMB)", rec_id, merged.name, final_bytes / 1048576)
     return merged
 

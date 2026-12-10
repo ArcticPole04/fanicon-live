@@ -42,6 +42,7 @@ OFFLINE_SCRIPTS = [
     "tests_timeline_v2.py",
     "tests_watermark_exit.py",
     "tests_search_lock.py",
+    "tests_live_merge_order.py",
     "tests_watcher.py",
     "tests_gui_display.py",
     "tests_last_sync_label.py",
