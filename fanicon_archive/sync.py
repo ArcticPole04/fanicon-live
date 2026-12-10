@@ -96,6 +96,9 @@ class Syncer:
         self.cancel = cancel or getattr(store, "cancel", None) or CancelToken()
         self.on_progress = on_progress or getattr(store, "on_progress", None)
         self._job_q: list[dict] = []
+        # Per-section failures from the current run (scan-phase isolation);
+        # surfaced in the last_sync_summary meta as "failures".
+        self._section_failures: list[dict] = []
         # (url, source, ref_id) triples already queued, so one card never
         # queues the same file twice and races itself in the worker pool.
         self._enqueued: set[tuple[str, str, str]] = set()
@@ -121,6 +124,38 @@ class Syncer:
 
     def _check(self) -> None:
         self.cancel.check()
+
+    def _run_section(self, section: str, fc: dict, fn: Callable[[dict], None]) -> None:
+        """Run one scan section for one fanclub, isolating its failures.
+
+        The section iterators are generators: their bodies (and any ApiError
+        from the API) only raise when iterated, so a try around iterator
+        *creation* cannot catch them. Wrapping the whole section here —
+        same pattern Talk already uses per owner — keeps one failing
+        section (e.g. one fanclub's /chatMessages 401) from aborting the
+        remaining fanclubs and the download phase. Cancellation always
+        propagates; every other failure is recorded in the run summary.
+        """
+        try:
+            self._check()
+            fn(fc)
+        except InterruptedError:
+            raise
+        except Exception as e:
+            entry = {
+                "section": section,
+                "fanclub_id": fc.get("id"),
+                "fanclub_name": fc.get("name"),
+                "error": f"{type(e).__name__}: {e}",
+            }
+            self._section_failures.append(entry)
+            log.error(
+                "section failed: %s fanclub=%s (%s): %s",
+                section,
+                fc.get("id"),
+                fc.get("name"),
+                entry["error"],
+            )
 
     def _enqueue(self, **job) -> None:
         self._check()
@@ -243,6 +278,7 @@ class Syncer:
         self._defer_download = True
         self._job_q = []
         self._enqueued = set()
+        self._section_failures = []
         scanned = 0
         jobs: list[dict] = []
         try:
@@ -269,24 +305,19 @@ class Syncer:
                 self.db.upsert_fanclub(fid, name, fc.get("raw") or item)
 
                 if self.sync_cfg.get("profiles", True):
-                    self._check()
-                    self._sync_profiles(fc)
+                    self._run_section("profiles", fc, self._sync_profiles)
 
                 if self.sync_cfg.get("timeline", True):
-                    self._check()
-                    self._sync_timeline(fc)
+                    self._run_section("timeline", fc, self._sync_timeline)
 
                 if self.sync_cfg.get("group_chat", True):
-                    self._check()
-                    self._sync_group_chat(fc)
+                    self._run_section("group_chat", fc, self._sync_group_chat)
 
                 if self.sync_cfg.get("talk", True):
-                    self._check()
-                    self._sync_talk(fc)
+                    self._run_section("talk", fc, self._sync_talk)
 
                 if self.sync_cfg.get("topics", False):
-                    self._check()
-                    self._sync_topics(fc)
+                    self._run_section("topics", fc, self._sync_topics)
 
             self._check()
             jobs = list(self._job_q)
@@ -314,6 +345,7 @@ class Syncer:
                     "new_messages": max(0, int(cur_st.get("messages", 0)) - int(before_stats.get("messages", 0))),
                     "new_media": max(0, int(cur_st.get("media_ok", 0)) - int(before_stats.get("media_ok", 0))),
                     "cancelled": True,
+                    "failures": list(self._section_failures),
                 },
             )
             raise
@@ -339,8 +371,15 @@ class Syncer:
                 "new_messages": new_messages,
                 "new_media": new_media,
                 "cancelled": False,
+                "failures": list(self._section_failures),
             },
         )
+        if self._section_failures:
+            log.warning(
+                "sync finished with %s failed section(s): %s",
+                len(self._section_failures),
+                [(f["section"], f["fanclub_id"]) for f in self._section_failures],
+            )
         self._emit(
             phase="done",
             message=f"同步完成 · 新帖 {new_cards} · 新消息 {new_messages} · 媒体 {int(dl_stats.get('ok') or 0)}",

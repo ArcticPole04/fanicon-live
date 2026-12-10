@@ -178,6 +178,72 @@ class TestRecentSyncFeature(unittest.TestCase):
         if sys.platform == "win32":
             self.assertTrue(all(im is not None and not im.isNull() for im in results))
 
+    def test_sync_section_failure_isolated_per_fanclub(self) -> None:
+        """One fanclub's section ApiError must not abort the whole run.
+
+        Regression: iter_group_chat/iter_cards are generators, so their
+        errors surface only during iteration; previously that exception
+        escaped Syncer.run(), later fanclubs were never scanned and the
+        download phase never ran.
+        """
+        import requests
+        from fanicon_archive.client import ApiError
+
+        db = Database(self._tmp / "test.db", tool_root=self._tmp)
+        try:
+            cfg = {
+                "_root": str(self._tmp),
+                "media_dir": str(self._tmp / "media"),
+                "sync": {
+                    "timeline": True,
+                    "group_chat": True,
+                    "talk": False,
+                    "profiles": False,
+                    "topics": False,
+                },
+                "download": {},
+                "proxy": {},
+            }
+
+            class _Client:
+                def list_my_fanclubs(self):
+                    return [
+                        {"fanclub": {"id": 1, "name": "Alpha"}},
+                        {"fanclub": {"id": 2, "name": "Bravo"}},
+                        {"fanclub": {"id": 3, "name": "Charlie"}},
+                    ]
+
+                def iter_cards(self, fid, *, stop_at_id=None):
+                    if fid == 3:
+                        raise OSError("network down")
+                    yield {"id": 1000 + fid, "createdAt": "2026-12-05T00:00:00Z", "body": "x"}
+
+                def iter_group_chat(self, fid, *, since_id=None, full=False):
+                    if fid == 2:
+                        # Generator body raises only on first next() — the old
+                        # try around iterator creation could not catch this.
+                        raise ApiError("unauthorized", code=401)
+                    yield {"id": str(2000 + fid), "createdAt": "2026-12-05T00:01:00Z", "body": "m"}
+
+            store = MediaStore(cfg, db, requests.Session())
+            Syncer(cfg, _Client(), db, store, full=True).run({"id": 1, "name": "u"})  # type: ignore[arg-type]
+
+            summary = db.get_meta("last_sync_summary")
+            self.assertIsInstance(summary, dict)
+            self.assertFalse(summary["cancelled"])
+            failures = summary.get("failures") or []
+            self.assertEqual(len(failures), 2, failures)
+            by_key = {(f["section"], f["fanclub_id"]) for f in failures}
+            self.assertIn(("group_chat", 2), by_key)
+            self.assertIn(("timeline", 3), by_key)
+            # Remaining sections/fanclubs still scanned.
+            cards = db.fetchall("SELECT fanclub_id FROM cards ORDER BY fanclub_id")
+            self.assertEqual([int(r["fanclub_id"]) for r in cards], [1, 2])
+            msgs = db.fetchall("SELECT fanclub_id FROM messages ORDER BY fanclub_id")
+            self.assertEqual([int(r["fanclub_id"]) for r in msgs], [1, 3])
+        finally:
+            db.close()
+
     def test_phase1_cancel_still_records_cancelled_summary(self) -> None:
         import requests
         from fanicon_archive.cancel import CancelToken
