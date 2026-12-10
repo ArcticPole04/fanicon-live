@@ -245,7 +245,7 @@ class Syncer:
         finally:
             self.store.on_progress = old_cb
 
-    def run(self, me: dict) -> None:
+    def run(self, me: dict) -> dict[str, Any]:
         import time
 
         started_at = int(time.time())
@@ -334,12 +334,16 @@ class Syncer:
             except Exception:
                 pass
             cur_st = self.db.stats()
+            # A cancelled run is never a "last successful sync" either:
+            # leave last_sync_at untouched and say so in the summary.
             self.db.set_meta(
                 "last_sync_summary",
                 {
                     "started_at": started_at,
                     "finished_at": int(time.time()),
                     "mode": "full" if self.full else "incremental",
+                    "outcome": "cancelled",
+                    "partial": True,
                     "queued": len(jobs) or len(self._job_q),
                     "new_cards": max(0, int(cur_st.get("cards", 0)) - int(before_stats.get("cards", 0))),
                     "new_messages": max(0, int(cur_st.get("messages", 0)) - int(before_stats.get("messages", 0))),
@@ -355,39 +359,58 @@ class Syncer:
         new_cards = max(0, int(st.get("cards", 0)) - int(before_stats.get("cards", 0)))
         new_messages = max(0, int(st.get("messages", 0)) - int(before_stats.get("messages", 0)))
         new_media = max(0, int(st.get("media_ok", 0)) - int(before_stats.get("media_ok", 0)))
-        self.db.set_meta("last_sync_at", finished_at)
-        self.db.set_meta("last_sync_mode", "full" if self.full else "incremental")
-        self.db.set_meta(
-            "last_sync_summary",
-            {
-                "started_at": started_at,
-                "finished_at": finished_at,
-                "mode": "full" if self.full else "incremental",
-                "queued": len(jobs),
-                "ok": int(dl_stats.get("ok") or 0),
-                "skip": int(dl_stats.get("skip") or 0),
-                "fail": int(dl_stats.get("fail") or 0),
-                "new_cards": new_cards,
-                "new_messages": new_messages,
-                "new_media": new_media,
-                "cancelled": False,
-                "failures": list(self._section_failures),
-            },
-        )
-        if self._section_failures:
+        dl_ok = int(dl_stats.get("ok") or 0)
+        dl_skip = int(dl_stats.get("skip") or 0)
+        dl_fail = int(dl_stats.get("fail") or 0)
+        # A run is only a clean "last sync" when every section scanned and
+        # every download landed. Anything else is partial: the cards/messages
+        # are already stored (MAX(id) watermarks still advance, so the next
+        # incremental converges on the stored rows instead of re-fetching
+        # them), but the failed media rows stay failed and visible via
+        # retry-failed, the display stamp is withheld, and CLI sync exits 1.
+        # Stamping last_sync_at unconditionally used to report expired-URL
+        # 403 storms as success and hide the failures forever.
+        partial = dl_fail > 0 or bool(self._section_failures)
+        summary: dict[str, Any] = {
+            "started_at": started_at,
+            "finished_at": finished_at,
+            "mode": "full" if self.full else "incremental",
+            "outcome": "partial" if partial else "ok",
+            "partial": partial,
+            "queued": len(jobs),
+            "ok": dl_ok,
+            "skip": dl_skip,
+            "fail": dl_fail,
+            "new_cards": new_cards,
+            "new_messages": new_messages,
+            "new_media": new_media,
+            "cancelled": False,
+            "failures": list(self._section_failures),
+        }
+        if not partial:
+            self.db.set_meta("last_sync_at", finished_at)
+            self.db.set_meta("last_sync_mode", "full" if self.full else "incremental")
+        self.db.set_meta("last_sync_summary", summary)
+        if dl_fail > 0 or self._section_failures:
             log.warning(
-                "sync finished with %s failed section(s): %s",
+                "sync finished PARTIAL: %s failed download(s), %s failed section(s): %s",
+                dl_fail,
                 len(self._section_failures),
                 [(f["section"], f["fanclub_id"]) for f in self._section_failures],
             )
         self._emit(
             phase="done",
-            message=f"同步完成 · 新帖 {new_cards} · 新消息 {new_messages} · 媒体 {int(dl_stats.get('ok') or 0)}",
+            message=(
+                f"同步部分完成 · 新帖 {new_cards} · 新消息 {new_messages} · 媒体 {dl_ok} 成功 / {dl_fail} 失败"
+                if partial
+                else f"同步完成 · 新帖 {new_cards} · 新消息 {new_messages} · 媒体 {dl_ok}"
+            ),
             percent=100,
             job_done=len(jobs),
             job_total=len(jobs),
         )
         log.info("done (%s). queued=%s stats=%s", mode, len(jobs), st)
+        return summary
 
     def _resolve_fanclubs(self) -> list[dict]:
         items = self.client.list_my_fanclubs()

@@ -65,11 +65,19 @@ def cmd_sync(cfg: dict, args: argparse.Namespace) -> int:
     db = Database(Path(cfg["db_path"]), tool_root=Path(cfg["_root"]))
     store = MediaStore(cfg, db, client.session)
     try:
-        Syncer(cfg, client, db, store, full=full).run(me)
+        summary = Syncer(cfg, client, db, store, full=full).run(me)
     finally:
         db.close()
         # refresh saved session cookies after run
         client.save_session(Path(cfg["session_path"]))
+    if summary.get("outcome") == "partial":
+        print(
+            f"同步部分失败: 下载失败 {summary.get('fail', 0)} 项, "
+            f"失败板块 {len(summary.get('failures') or [])} 个 — 已入库内容保留, "
+            "失败媒体可用 retry-failed 重试",
+            file=sys.stderr,
+        )
+        return 1
     return 0
 
 
@@ -138,6 +146,39 @@ def cmd_fix_live(cfg: dict, args: argparse.Namespace) -> int:
         except Exception:
             pass
     return 0
+
+
+def cmd_retry_failed(cfg: dict, args: argparse.Namespace) -> int:
+    """重新下载此前失败/取消的媒体（不重扫 API）。--ids 只重试指定行。"""
+    raw_ids = getattr(args, "ids", None)
+    media_ids: list[int] | None = None
+    if raw_ids:
+        try:
+            media_ids = [int(x) for x in str(raw_ids).replace(",", " ").split()]
+        except ValueError:
+            print(f"错误: --ids 必须是整数列表: {raw_ids!r}", file=sys.stderr)
+            return 2
+
+    client = FaniconClient(cfg)
+    # CDN 下载不需要登录态；有 session 就刷新，没有也不阻断重试。
+    try:
+        me = client.ensure_login()
+        logging.getLogger("fanicon").info("user id=%s name=%s", me.get("id"), me.get("name"))
+    except Exception as e:
+        logging.getLogger("fanicon").warning("login optional for retry-failed CDN: %s", e)
+
+    db = Database(Path(cfg["db_path"]), tool_root=Path(cfg["_root"]))
+    store = MediaStore(cfg, db, client.session)
+    try:
+        res = Syncer(cfg, client, db, store).retry_failed_media(media_ids=media_ids)
+    finally:
+        db.close()
+        try:
+            client.save_session(Path(cfg["session_path"]))
+        except Exception:
+            pass
+    print(f"retry-failed: total={res.get('total', 0)} ok={res.get('ok', 0)} fail={res.get('fail', 0)} skip={res.get('skip', 0)}")
+    return 1 if int(res.get("fail") or 0) > 0 else 0
 
 
 def cmd_watch(cfg: dict, args: argparse.Namespace) -> int:
@@ -381,6 +422,9 @@ def build_parser() -> argparse.ArgumentParser:
     fl.add_argument("--workers", type=int, default=None, help="ffmpeg 并发数（同 --live-workers）")
     fl.add_argument("--live-workers", type=int, default=None, help="ffmpeg 并发数")
 
+    rf = sub.add_parser("retry-failed", help="重新下载失败/取消的媒体（不重扫 API）")
+    rf.add_argument("--ids", default=None, help="只重试指定 media_files 行 id，逗号分隔")  # noqa: B008 - argparse default
+
     w = sub.add_parser("watch", help="常驻守望：直播一开就通知并录制")
     w.add_argument("--interval", type=int, default=None, help="轮询间隔秒（默认 config live.poll_seconds）")
     w.add_argument("--no-record", action="store_true", help="只通知不录制")
@@ -432,6 +476,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "fix-live":
             with DataDirWriteLock(Path(cfg["_root"]), role="cli:fix-live"):
                 return cmd_fix_live(cfg, args)
+        if args.cmd == "retry-failed":
+            with DataDirWriteLock(Path(cfg["_root"]), role="cli:retry-failed"):
+                return cmd_retry_failed(cfg, args)
         if args.cmd == "watch":
             with DataDirWriteLock(Path(cfg["_root"]), role="cli:watch"):
                 return cmd_watch(cfg, args)
