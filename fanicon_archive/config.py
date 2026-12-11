@@ -6,6 +6,8 @@ import threading
 from pathlib import Path
 from typing import Any
 
+from .secret_store import protect_secret, unprotect_secret
+
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CONFIG = ROOT / "config.yaml"
 
@@ -259,7 +261,9 @@ def load_config(
     data["notify"] = {
         "toast": bool(notify.get("toast", True)),
         "webhook_url": str(notify.get("webhook_url") or "").strip(),
-        "webhook_token": str(notify.get("webhook_token") or ""),
+        # Secrets at rest are DPAPI ciphertext (dpapi:v1:...); decrypt for
+        # in-memory use. Legacy plaintext passes through untouched.
+        "webhook_token": unprotect_secret(str(notify.get("webhook_token") or "")),
         "webhook_chat_id": str(notify.get("webhook_chat_id") or ""),
     }
     auto_sync = data.get("auto_sync") or {}
@@ -295,7 +299,7 @@ def load_config(
     data["rate_limit_sec"] = 0.35 if (raw_rate is None or raw_rate == "") else max(0.0, float(raw_rate))
     data["fanicon_id"] = str(data.get("fanicon_id") or "").strip()
     raw_pw = data.get("password")
-    data["password"] = "" if raw_pw is None else str(raw_pw)
+    data["password"] = "" if raw_pw is None else unprotect_secret(str(raw_pw))
     ff = str(data.get("ffmpeg_path") or "").strip()
     data["ffmpeg_path"] = ff
     return data
@@ -349,7 +353,9 @@ def save_config(cfg: dict[str, Any], path: str | Path | None = None) -> Path:
         "# Fanicon Archive 配置（GUI/手动编辑）。不要发给别人。",
         "",
         f"fanicon_id: {y_str(cfg.get('fanicon_id') or '')}",
-        f"password: {y_str(cfg.get('password') or '')}",
+        # DPAPI ciphertext at rest (dpapi:v1:...); plaintext only when DPAPI
+        # is unavailable on this machine. load_config decrypts transparently.
+        f"password: {y_str(protect_secret(str(cfg.get('password') or '')))}",
         "",
         f"cookies_path: {y_str(cookies_s)}",
         "",
@@ -407,7 +413,7 @@ def save_config(cfg: dict[str, Any], path: str | Path | None = None) -> Path:
         "notify:",
         f"  toast: {y_bool(notify.get('toast', True))}",
         f"  webhook_url: {y_str(notify.get('webhook_url') or '')}",
-        f"  webhook_token: {y_str(notify.get('webhook_token') or '')}",
+        f"  webhook_token: {y_str(protect_secret(str(notify.get('webhook_token') or '')))}",
         f"  webhook_chat_id: {y_str(notify.get('webhook_chat_id') or '')}",
         "",
         "auto_sync:",

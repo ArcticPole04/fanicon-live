@@ -13,6 +13,7 @@ from urllib.parse import urlencode
 
 import requests
 
+from .secret_store import decode_session_payload, encode_session_payload
 from .util import sleep_rate, redact_url
 
 log = logging.getLogger("fanicon.client")
@@ -95,7 +96,10 @@ class FaniconClient:
         }
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        # DPAPI-wrapped at rest on Windows (cookies/csrf are credentials);
+        # plaintext JSON only when DPAPI is unavailable. load_session
+        # transparently accepts both shapes (legacy files migrate on save).
+        tmp.write_text(encode_session_payload(data), encoding="utf-8")
         os.replace(str(tmp), str(path))
         log.info("session saved: %s", path)
 
@@ -103,9 +107,12 @@ class FaniconClient:
         if not path.exists():
             return False
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
+            data = decode_session_payload(path.read_text(encoding="utf-8"))
         except Exception as e:
             log.warning("bad session file: %s", e)
+            return False
+        if not isinstance(data, dict):
+            log.warning("bad session file: %s", path)
             return False
         for k, v in (data.get("cookies") or {}).items():
             self.session.cookies.set(k, v, domain="fanicon.net")
