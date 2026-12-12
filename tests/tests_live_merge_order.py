@@ -11,6 +11,12 @@ Invariants under test:
      before the outcome is durable.
   C. merge_live_parts (manual merge) follows the same record-first order.
   D. A cancelled manual merge keeps parts and leaves the row partial.
+  E. manual_stop with a failed/cancelled merge persists "partial" (parts
+     stay manually mergeable); with a successful merge it stays "stopped".
+     eof + failed merge stays "partial" (unchanged). The watcher suppresses
+     a manually stopped card by stop reason, decoupled from persisted status.
+  F. A merge failure reason leads the persisted error column, ahead of the
+     record-phase error.
 
 Run: python tests/tests_live_merge_order.py
 """
@@ -105,6 +111,14 @@ def _fake_concat(seen: dict, *, raise_when_cancelled: bool):
             raise InterruptedError("用户取消")
         out.write_bytes(b"M" * 28000)
         return out
+
+    return fake
+
+
+def _fake_concat_none(seen: dict):
+    def fake(ffmpeg, parts, parts_dir, out, *, min_bytes=200 * 1024, cancel=None):
+        seen["cancel"] = cancel
+        return None
 
     return fake
 
@@ -213,11 +227,121 @@ def test_merge_live_parts_cancelled_keeps_parts() -> None:
         db.close()
 
 
+def _finalize_manual_stop_case(label: str, *, cancelled: bool, merge_fails: bool, rec_error: str = "") -> None:
+    print(label)
+    tmp = Path(tempfile.mkdtemp(prefix="fanicon_livemanual_"))
+    db = Database(tmp / "test.db", tool_root=tmp)
+    try:
+        token = CancelToken()
+        if cancelled:
+            token.cancel()
+        _cfg_, rec_obj, rec, parts = _make_recorder(tmp, db, token, part_size=150_000)
+        rec.stop_reason = "manual_stop"
+        rec.error = rec_error
+        state = _install_finish_spy(db, parts)
+        seen: dict = {}
+        fake = _fake_concat_none(seen) if merge_fails else _fake_concat(seen, raise_when_cancelled=True)
+        raised = None
+        with mock.patch.object(L, "_concat_ts_to_mp4", side_effect=fake):
+            try:
+                rec_obj._finalize(rec)
+            except BaseException as e:  # noqa: BLE001
+                raised = e
+        check(raised is None, f"{label}: _finalize does not raise (got {raised!r})")
+        check(len(state["calls"]) == 1, f"{label}: finish_live_recording called once")
+        merged_ok = not merge_fails and not cancelled
+        if state["calls"]:
+            call = state["calls"][0]
+            want = "stopped" if merged_ok else "partial"
+            check(call.get("status") == want, f"{label}: status {want} (got {call.get('status')!r})")
+            check(all(p.exists() for p in parts) is (merge_fails or cancelled),
+                  f"{label}: parts kept={merge_fails or cancelled}")
+        row = db.list_live_recordings()[0]
+        want = "stopped" if merged_ok else "partial"
+        check(row["status"] == want, f"{label}: DB status {want} (got {row['status']!r})")
+    finally:
+        db.close()
+
+
+def test_manual_stop_merge_none_is_partial() -> None:
+    _finalize_manual_stop_case("test_manual_stop_merge_none_is_partial", cancelled=False, merge_fails=True)
+
+
+def test_manual_stop_merge_cancelled_is_partial() -> None:
+    _finalize_manual_stop_case("test_manual_stop_merge_cancelled_is_partial", cancelled=True, merge_fails=False)
+
+
+def test_manual_stop_merge_success_is_stopped() -> None:
+    _finalize_manual_stop_case("test_manual_stop_merge_success_is_stopped", cancelled=False, merge_fails=False)
+
+
+def test_merge_failure_error_leads_persisted_error() -> None:
+    print("test_merge_failure_error_leads_persisted_error")
+    tmp = Path(tempfile.mkdtemp(prefix="fanicon_liveerr_"))
+    db = Database(tmp / "test.db", tool_root=tmp)
+    try:
+        _cfg_, rec_obj, rec, parts = _make_recorder(tmp, db, None, part_size=150_000)
+        rec.stop_reason = "error_exit"
+        rec.error = "recording boom 404"
+        seen: dict = {}
+        with mock.patch.object(L, "_concat_ts_to_mp4", side_effect=_fake_concat_none(seen)):
+            rec_obj._finalize(rec)
+        row = db.list_live_recordings()[0]
+        check(row["status"] == "partial", f"merge-failed eof/error row partial (got {row['status']!r})")
+        err = str(row["error"] or "")
+        check(err.startswith("merge failed:"), f"persisted error starts with merge failure (got {err!r})")
+        check("recording boom 404" in err, f"recording-phase error still present (got {err!r})")
+        check("merge failed:" in err and err.index("merge failed:") < err.index("recording boom 404"),
+              "merge failure precedes recording error")
+    finally:
+        db.close()
+
+
+def test_watcher_manual_stop_partial_not_rerecorded() -> None:
+    print("test_watcher_manual_stop_partial_not_rerecorded")
+    tmp = Path(tempfile.mkdtemp(prefix="fanicon_livewatch_"))
+    db = Database(tmp / "test.db", tool_root=tmp)
+    try:
+        cfg = _cfg(tmp)
+        watcher = L.LiveWatcher(cfg, mock.Mock(), db)
+
+        class _FakeRec:
+            def __init__(self, status: str, reason: str):
+                self.status_of_last_run = status
+                self.rec = type("R", (), {"stop_reason": reason})()
+
+            def is_alive(self):
+                return False
+
+        # manual_stop persisted partial (merge failed): watcher must suppress
+        # by reason, not retry/re-record the card.
+        watcher._seen_live.add("card-manual")
+        watcher.recorders["card-manual"] = _FakeRec("partial", "manual_stop")  # type: ignore[assignment]
+        watcher.stop_finished()
+        check("card-manual" in watcher._manually_stopped, "manual_stop partial is suppressed (_manually_stopped)")
+        check("card-manual" in watcher._seen_live, "manual_stop partial stays seen (no re-record)")
+        check("card-manual" not in watcher.recorders, "manual_stop recorder dropped")
+
+        # eof + partial: unchanged retry path (seen released for reconnect).
+        watcher._seen_live.add("card-eof")
+        watcher.recorders["card-eof"] = _FakeRec("partial", "eof")  # type: ignore[assignment]
+        watcher.stop_finished()
+        check("card-eof" not in watcher._seen_live, "eof partial releases seen for retry")
+        check("card-eof" not in watcher._manually_stopped, "eof partial not manually suppressed")
+    finally:
+        db.close()
+
+
 def main() -> int:
     test_recorder_finalize_cancel_keeps_parts()
     test_recorder_finalize_records_before_deleting_parts()
     test_merge_live_parts_records_before_deleting_parts()
     test_merge_live_parts_cancelled_keeps_parts()
+    test_manual_stop_merge_none_is_partial()
+    test_manual_stop_merge_cancelled_is_partial()
+    test_manual_stop_merge_success_is_stopped()
+    test_merge_failure_error_leads_persisted_error()
+    test_watcher_manual_stop_partial_not_rerecorded()
     print(f"\nPASS={PASS} FAIL={FAIL}")
     if FAILED:
         print("  failed: " + "; ".join(FAILED))

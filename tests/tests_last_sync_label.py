@@ -81,6 +81,12 @@ def main() -> int:
     check("· 增量" in txt, "mode 'incremental' is shown in Chinese", txt)
     check("incremental" not in txt, "raw token 'incremental' does not leak", txt)
     check("·" not in w._format_last_sync(1_700_000_000, None), "no mode -> no separator")
+    # partial outcome: the flag must stay visible with or without a timestamp,
+    # and a stamped time is the last *successful* sync, not an attempt time.
+    check(w._format_last_sync(None, None, "partial") == "上次同步: — · 部分完成", "partial without timestamp keeps the flag")
+    txt = w._format_last_sync(1_700_000_000, "full", "partial")
+    check(txt.endswith("· 部分完成") and "最近一次尝试" not in txt, "partial with timestamp shows last success + flag", txt)
+    check(w._format_last_sync(1_700_000_000, "full", "ok") == w._format_last_sync(1_700_000_000, "full"), "ok outcome matches legacy line")
 
     # ---- [2] the refresh is deferred past the busy window, not dropped ----
     pump(1.0)

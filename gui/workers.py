@@ -199,6 +199,7 @@ class StatusWorker(BaseWorker):
                 "user": None,
                 "last_sync_at": None,
                 "last_sync_mode": None,
+                "last_sync_summary": None,
                 "db_exists": db_path.exists(),
             }
             if not db_path.exists():
@@ -210,6 +211,9 @@ class StatusWorker(BaseWorker):
                 payload["user"] = db.get_meta("user")
                 payload["last_sync_at"] = db.get_meta("last_sync_at")
                 payload["last_sync_mode"] = db.get_meta("last_sync_mode")
+                # Lets the label tell a partial attempt apart from the last
+                # successful sync (partial runs never stamp last_sync_at).
+                payload["last_sync_summary"] = db.get_meta("last_sync_summary")
                 rows = db.fetchall(
                     "SELECT fanclub_id, name, synced_at FROM fanclubs ORDER BY name COLLATE NOCASE"
                 )
@@ -283,9 +287,14 @@ class SyncWorker(BaseWorker):
                     return
                 self._check_cancel()
                 st = db.stats()
-                st["_summary"] = db.get_meta("last_sync_summary") or {}
-                self.progress.emit(100, f"同步完成（{mode}）", {})
-                self.status.emit(f"同步完成（{mode}）")
+                summary = db.get_meta("last_sync_summary") or {}
+                st["_summary"] = summary
+                if isinstance(summary, dict) and summary.get("outcome") == "partial":
+                    done_text = f"同步部分完成（{mode}）"
+                else:
+                    done_text = f"同步完成（{mode}）"
+                self.progress.emit(100, done_text, {})
+                self.status.emit(done_text)
                 self.ok.emit(st)
             finally:
                 db.close()

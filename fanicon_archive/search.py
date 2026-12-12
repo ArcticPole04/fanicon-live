@@ -161,7 +161,13 @@ def search_archive(
     *,
     tool_root: Path | None = None,
 ) -> tuple[list[SearchHit], bool]:
-    """Search timeline cards and chat messages by real text fields (never raw JSON keys)."""
+    """Search timeline cards and chat messages by real text fields (never raw JSON keys).
+
+    注意：本函数持 _lock 仅对同一 Database 实例的同连接写有效；GUI 搜索使用
+    独立连接（gui/workers.py），不受此锁约束，跨表一致性靠 WAL 快照
+    （边际不一致）；每表各持一段锁、媒体附件查询在锁外，函数级持锁与读事务
+    另行立项。
+    """
     kw = (query.keyword or "").strip()
     if not kw:
         return [], False

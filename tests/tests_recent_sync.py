@@ -394,6 +394,56 @@ class TestRecentSyncFeature(unittest.TestCase):
             gp.app_root = orig_gp
             mw.app_root = orig_mw
 
+    def test_on_sync_ok_partial_outcome_status_text_exact(self) -> None:
+        import gui.main_window as mw
+        import gui.paths as gp
+
+        (self._tmp / "config.yaml").write_text(
+            (ROOT / "config.example.yaml").read_text(encoding="utf-8"), encoding="utf-8"
+        )
+        orig_gp = gp.app_root
+        orig_mw = mw.app_root
+        gp.app_root = lambda: self._tmp
+        mw.app_root = lambda: self._tmp
+        try:
+            win = mw.MainWindow()
+            try:
+                win._on_sync_ok(
+                    {
+                        "media_ok": 1,
+                        "media_fail": 1,
+                        "_summary": {
+                            "outcome": "partial",
+                            "fail": 1,
+                            "failures": [{"section": "timeline", "fanclub_id": 1001, "error": "boom"}],
+                            "new_cards": 2,
+                            "new_messages": 0,
+                            "ok": 3,
+                        },
+                    }
+                )
+                self.assertEqual(win.statusBar().currentMessage(), "同步部分完成 · 失败 2 项 / 帖子 +2 / 媒体 +3")
+                # No outcome key (direct call): legacy "同步完成" prefix stands.
+                win._on_sync_ok({"media_ok": 1, "media_fail": 1})
+                self.assertEqual(win.statusBar().currentMessage(), "同步完成")
+            finally:
+                win.close()
+                win.deleteLater()
+                self._app.processEvents()
+                import logging
+
+                root_log = logging.getLogger()
+                for h in list(root_log.handlers):
+                    if getattr(h, "_fanicon_session_file", False) or type(h).__name__ == "QtLogHandler":
+                        root_log.removeHandler(h)
+                        try:
+                            h.close()
+                        except Exception:
+                            pass
+        finally:
+            gp.app_root = orig_gp
+            mw.app_root = orig_mw
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -13,7 +13,7 @@ from urllib.parse import urlencode
 
 import requests
 
-from .secret_store import decode_session_payload, encode_session_payload
+from .secret_store import chmod600_if_posix, decode_session_payload, encode_session_payload
 from .util import sleep_rate, redact_url
 
 log = logging.getLogger("fanicon.client")
@@ -100,6 +100,7 @@ class FaniconClient:
         # plaintext JSON only when DPAPI is unavailable. load_session
         # transparently accepts both shapes (legacy files migrate on save).
         tmp.write_text(encode_session_payload(data), encoding="utf-8")
+        chmod600_if_posix(tmp)
         os.replace(str(tmp), str(path))
         log.info("session saved: %s", path)
 
@@ -108,7 +109,15 @@ class FaniconClient:
             return False
         try:
             data = decode_session_payload(path.read_text(encoding="utf-8"))
-        except Exception as e:
+        except ValueError as e:
+            if "another machine" in str(e):
+                # DPAPI wrapper this machine/user cannot open: not a
+                # corrupt JSON file, so say what actually happened.
+                log.warning("会话为另一台电脑/账号加密，请重新登录: %s", e)
+            else:
+                log.warning("bad session file: %s", e)
+            return False
+        except Exception as e:  # noqa: BLE001 - genuinely unreadable file
             log.warning("bad session file: %s", e)
             return False
         if not isinstance(data, dict):

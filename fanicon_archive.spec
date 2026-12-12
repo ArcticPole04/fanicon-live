@@ -25,6 +25,7 @@ a = Analysis(
         "fanicon_archive.cancel",
         "fanicon_archive.client",
         "fanicon_archive.config",
+        "fanicon_archive.secret_store",
         "fanicon_archive.db",
         "fanicon_archive.doctor",
         "fanicon_archive.exporter",

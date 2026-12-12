@@ -537,7 +537,15 @@ class LiveRecorder:
                 final_bytes = int(merged.stat().st_size)
             except OSError:
                 pass
-        if rec.stop_reason == "manual_stop":
+        # Parts exist here (empty/tiny runs returned above), so a missing
+        # merge means recoverable "partial" footage regardless of how the
+        # recording stopped -- including a manual stop, whose TS parts stay
+        # manually mergeable. Only a manual stop that actually merged lands
+        # as "stopped". The watcher suppresses manually stopped cards by
+        # stop reason, decoupled from this persisted status.
+        if not merged:
+            self._status = "partial"
+        elif rec.stop_reason == "manual_stop":
             self._status = "stopped"
         elif rec.stop_reason in {"limit_seconds", "limit_bytes", "error_exit", "stall_timeout"}:
             self._status = "partial"
@@ -545,12 +553,20 @@ class LiveRecorder:
             self._status = "completed"
         else:
             self._status = "completed" if (merged and not rec.stop_reason) else "partial"
+        if merged:
+            persist_error = ""
+        elif rec.error:
+            # Merge failure stays visible ahead of the recording-phase error
+            # instead of being masked by it.
+            persist_error = f"merge failed: parts kept; record: {rec.error}" if "merge cancelled" not in rec.error else rec.error
+        else:
+            persist_error = "merge failed, parts kept"
         self.db.finish_live_recording(
             rec.rec_id,
             status=self._status,
             local_path=to_rel_under_root(merged or self.parts_dir, Path(self.cfg.get("_root") or ".")),
             bytes=final_bytes,
-            error="" if merged else (rec.error or "merge failed, parts kept"),
+            error=persist_error,
             stop_reason=rec.stop_reason,
         )
         if merged:
@@ -1191,7 +1207,14 @@ class LiveWatcher:
                     st = rec.status_of_last_run
                     rec_inner = getattr(rec, "rec", None)
                     reason = getattr(rec_inner, "stop_reason", "") if rec_inner is not None else ""
-                    if st == "completed":
+                    if reason == "manual_stop":
+                        # Suppression follows the stop reason, not the
+                        # persisted status: a manual stop whose merge
+                        # failed persists as "partial" (parts kept) but
+                        # must still not be re-recorded by the watcher.
+                        self._manually_stopped.add(cid)
+                        self._seen_live.add(cid)
+                    elif st == "completed":
                         self._seen_live.add(cid)
                         self._retry_counts.pop(cid, None)
                     elif st == "stopped":

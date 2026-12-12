@@ -88,6 +88,62 @@ class TestLifecycleAndLocks(unittest.TestCase):
     def tearDown(self) -> None:
         shutil.rmtree(self._tmp, ignore_errors=True)
 
+    def _spawn_holder(self, *, acquire: bool, ready_word: str) -> tuple[subprocess.Popen, Path, Path]:
+        """Spawn a helper that signals readiness via a file, then blocks.
+
+        The helper writes ``ready_word`` to a ready file (the write lock is
+        held at that point when ``acquire`` is true), prints READY, and then
+        polls for a go file, so it outlives every parent assertion -- no
+        fixed sleep race. File signalling is used instead of a stdin pipe
+        because piped stdin is unreliable under the harness sandbox.
+        """
+        ready_file = self._tmp / f"ready-{ready_word}.txt"
+        go_file = self._tmp / f"go-{ready_word}.txt"
+        if acquire:
+            body = (
+                f"lk = DataDirWriteLock(Path({str(self._tmp)!r}), role='test-{ready_word.lower()}').acquire(); "
+            )
+        else:
+            body = ""
+        holder_code = (
+            "import sys, time; "
+            f"sys.path.insert(0, {str(ROOT)!r}); "
+            "from pathlib import Path; "
+            "from fanicon_archive.lock import DataDirWriteLock; "
+            f"{body}"
+            f"Path({str(ready_file)!r}).write_text({ready_word!r}); "
+            "print('READY', flush=True); "
+            f"_go = Path({str(go_file)!r}); "
+            "exec('while not _go.exists():\\n    time.sleep(0.05)')"
+        )
+        proc = subprocess.Popen(
+            [sys.executable, "-c", holder_code],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        return proc, ready_file, go_file
+
+    def _wait_ready_file(self, proc: subprocess.Popen, ready_file: Path, *, timeout: float = 10.0) -> None:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if ready_file.exists():
+                return
+            if proc.poll() is not None:
+                err = (proc.stderr.read() if proc.stderr else "") or ""
+                self.fail(f"holder exited early rc={proc.returncode} stderr={err}")
+            time.sleep(0.05)
+        self.fail(f"holder did not signal readiness within {timeout}s")
+
+    def _release_holder(self, proc: subprocess.Popen, go_file: Path) -> None:
+        go_file.write_text("go", encoding="utf-8")
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+            raise
+
     def test_write_lock_blocks_second_process_and_releases_on_exit(self) -> None:
         cfg_path = self._tmp / "config.yaml"
         db_path = self._tmp / "sqlite.db"
@@ -100,25 +156,10 @@ class TestLifecycleAndLocks(unittest.TestCase):
         db = Database(db_path, tool_root=self._tmp)
         db.close()
 
-        holder_code = (
-            "import sys, time; "
-            f"sys.path.insert(0, {str(ROOT)!r}); "
-            "from pathlib import Path; "
-            "from fanicon_archive.lock import DataDirWriteLock; "
-            f"lk = DataDirWriteLock(Path({str(self._tmp)!r}), role='test-holder').acquire(); "
-            "print('LOCKED', flush=True); "
-            "time.sleep(2.5); "
-            "lk.release()"
-        )
-        proc = subprocess.Popen(
-            [sys.executable, "-c", holder_code],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
+        proc, ready_file, go_file = self._spawn_holder(acquire=True, ready_word="LOCKED")
         try:
-            line = proc.stdout.readline().strip() if proc.stdout else ""
-            self.assertEqual(line, "LOCKED")
+            self._wait_ready_file(proc, ready_file)
+            self.assertEqual(ready_file.read_text(encoding="utf-8"), "LOCKED")
 
             # Write CLI commands must fail fast with exit code 3.
             r_sync = subprocess.run(
@@ -154,8 +195,10 @@ class TestLifecycleAndLocks(unittest.TestCase):
                 timeout=10,
             )
             self.assertEqual(r_doc.returncode, 0, r_doc.stderr)
+            # Holder must still be alive: it only exits on our release signal.
+            self.assertIsNone(proc.poll())
         finally:
-            proc.wait(timeout=10)
+            self._release_holder(proc, go_file)
             if proc.stdout is not None:
                 proc.stdout.close()
             if proc.stderr is not None:
@@ -164,6 +207,39 @@ class TestLifecycleAndLocks(unittest.TestCase):
         # Once holder exits, lock can be acquired immediately.
         with DataDirWriteLock(self._tmp, role="after-exit"):
             pass
+
+    def test_write_lock_negative_control_no_lock_no_exit3(self) -> None:
+        cfg_path = self._tmp / "config.yaml"
+        db_path = self._tmp / "sqlite.db"
+        media_dir = self._tmp / "media"
+        media_dir.mkdir(parents=True, exist_ok=True)
+        cfg_path.write_text(
+            f"db_path: {db_path.name}\nmedia_dir: {media_dir.name}\n",
+            encoding="utf-8",
+        )
+        db = Database(db_path, tool_root=self._tmp)
+        db.close()
+
+        proc, ready_file, go_file = self._spawn_holder(acquire=False, ready_word="READY")
+        try:
+            self._wait_ready_file(proc, ready_file)
+            self.assertEqual(ready_file.read_text(encoding="utf-8"), "READY")
+            self.assertIsNone(proc.poll())
+            # Negative control: with no lock held, doctor --clean must NOT
+            # exit 3 (offline-safe probe; sync is never used here).
+            r_clean = subprocess.run(
+                [sys.executable, str(ROOT / "main.py"), "-c", str(cfg_path), "doctor", "--clean"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertNotEqual(r_clean.returncode, 3, r_clean.stderr)
+        finally:
+            self._release_holder(proc, go_file)
+            if proc.stdout is not None:
+                proc.stdout.close()
+            if proc.stderr is not None:
+                proc.stderr.close()
 
     def test_mark_live_interrupted_respects_alive_owner_and_reconciles_dead_pid(self) -> None:
         db = Database(self._tmp / "sqlite.db", tool_root=self._tmp)

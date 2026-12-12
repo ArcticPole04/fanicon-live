@@ -7,7 +7,7 @@ import logging
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QRect, QRectF, QSize, Qt, QTimer, Signal, Slot
+from PySide6.QtCore import QRectF, QSize, Qt, QTimer, Signal, Slot
 from PySide6.QtGui import (
     QAction,
     QColor,
@@ -975,6 +975,9 @@ class RecentSyncTab(QWidget):
             parts.append(mode_zh)
         if summary.get("cancelled"):
             parts.append("已取消")
+        elif summary.get("outcome") == "partial":
+            sec_fails = len(summary.get("failures") or [])
+            parts.append("部分完成" if sec_fails == 0 else f"部分完成 · 区段失败 {sec_fails}")
         if self._scope == "last":
             parts.append(f"媒体 +{ok_n}")
             new_cards = int(summary.get("new_cards") or 0)

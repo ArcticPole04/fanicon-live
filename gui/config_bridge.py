@@ -88,7 +88,14 @@ def collect_cfg_from_window(win: Any, base_cfg: dict[str, Any]) -> dict[str, Any
     """Read MainWindow form widgets into a config dict based on ``base_cfg``."""
     cfg = dict(base_cfg)
     cfg["fanicon_id"] = win.ed_id.text().strip()
-    cfg["password"] = win.ed_pw.text()
+    # Sentinel-aware password: when load_config stashed an undecryptable
+    # ciphertext (_password_ciphertext) the box is empty; an untouched
+    # empty box must not clobber the sentinel (it rides along in the
+    # base dict and save_config writes it back verbatim).
+    if cfg.get("_password_ciphertext") and not win.ed_pw.text():
+        cfg["password"] = ""
+    else:
+        cfg["password"] = win.ed_pw.text()
 
     cookies = win.ed_cookies.text().strip()
     if cookies:

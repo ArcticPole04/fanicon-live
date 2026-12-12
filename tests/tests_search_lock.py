@@ -157,8 +157,13 @@ def test_search_holds_lock_while_scanning() -> None:
 
     write_thread = threading.Thread(target=run_write, daemon=True)
     write_thread.start()
-    time.sleep(0.5)
-    check(write_thread.is_alive(), "concurrent writer blocked while search scan is in flight")
+    # Probe instead of sleeping: a non-blocking acquire from this thread
+    # must fail while the search thread holds the lock (RLock is per-thread,
+    # and this thread is not the owner). No fixed-time wait needed.
+    probe = db._lock.acquire(blocking=False)
+    if probe:
+        db._lock.release()
+    check(probe is False, "lock probe refused while search scan is paused (lock held)")
 
     proceed.set()
     search_thread.join(timeout=10)

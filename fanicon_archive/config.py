@@ -6,7 +6,13 @@ import threading
 from pathlib import Path
 from typing import Any
 
-from .secret_store import protect_secret, unprotect_secret
+from .secret_store import chmod600_if_posix, is_protected, protect_secret, unprotect_secret
+
+# Sentinel keys (memory-only): raw undecryptable ciphertext preserved by
+# load_config so an unrelated save cannot silently erase a foreign/corrupt
+# secret. save_config consumes them and never serializes them as yaml keys.
+_PASSWORD_CT_KEY = "_password_ciphertext"
+_WEBHOOK_CT_KEY = "_webhook_token_ciphertext"
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CONFIG = ROOT / "config.yaml"
@@ -258,12 +264,18 @@ def load_config(
     notify = data.get("notify") or {}
     if not isinstance(notify, dict):
         notify = {}
+    raw_token = str(notify.get("webhook_token") or "")
+    plain_token = unprotect_secret(raw_token)
+    if raw_token and is_protected(raw_token) and plain_token == "":
+        # Foreign/corrupt ciphertext: stash the raw value as a sentinel so
+        # save_config can write it back verbatim while untouched.
+        data[_WEBHOOK_CT_KEY] = raw_token
     data["notify"] = {
         "toast": bool(notify.get("toast", True)),
         "webhook_url": str(notify.get("webhook_url") or "").strip(),
         # Secrets at rest are DPAPI ciphertext (dpapi:v1:...); decrypt for
         # in-memory use. Legacy plaintext passes through untouched.
-        "webhook_token": unprotect_secret(str(notify.get("webhook_token") or "")),
+        "webhook_token": plain_token,
         "webhook_chat_id": str(notify.get("webhook_chat_id") or ""),
     }
     auto_sync = data.get("auto_sync") or {}
@@ -299,14 +311,35 @@ def load_config(
     data["rate_limit_sec"] = 0.35 if (raw_rate is None or raw_rate == "") else max(0.0, float(raw_rate))
     data["fanicon_id"] = str(data.get("fanicon_id") or "").strip()
     raw_pw = data.get("password")
-    data["password"] = "" if raw_pw is None else unprotect_secret(str(raw_pw))
+    plain_pw = "" if raw_pw is None else unprotect_secret(str(raw_pw))
+    if raw_pw is not None and str(raw_pw) and is_protected(str(raw_pw)) and plain_pw == "":
+        data[_PASSWORD_CT_KEY] = str(raw_pw)
+    data["password"] = plain_pw
     ff = str(data.get("ffmpeg_path") or "").strip()
     data["ffmpeg_path"] = ff
     return data
 
 
+def _stored_secret(field_value: Any, sentinel: Any) -> str:
+    """Resolve one secret for disk: untouched sentinel -> raw ciphertext
+    verbatim; non-empty user value -> normal protect; empty without a
+    sentinel -> empty."""
+    text = "" if field_value is None else str(field_value)
+    raw_sentinel = "" if sentinel is None else str(sentinel)
+    if raw_sentinel and text == "":
+        return raw_sentinel
+    return protect_secret(text)
+
+
 def save_config(cfg: dict[str, Any], path: str | Path | None = None) -> Path:
-    """Write user-facing keys back to config.yaml (UTF-8)."""
+    """Write user-facing keys back to config.yaml (UTF-8).
+
+    Sentinel keys (``_password_ciphertext`` / ``_webhook_token_ciphertext``)
+    are memory-only: they are consumed here (an untouched empty field
+    writes the raw ciphertext back verbatim; a new non-empty value is
+    protected normally and the sentinel is discarded) and are never
+    serialized into the yaml.
+    """
     cfg_path = Path(path) if path else Path(cfg.get("_config_path") or DEFAULT_CONFIG)
     root = Path(cfg.get("_root") or cfg_path.parent)
 
@@ -355,7 +388,8 @@ def save_config(cfg: dict[str, Any], path: str | Path | None = None) -> Path:
         f"fanicon_id: {y_str(cfg.get('fanicon_id') or '')}",
         # DPAPI ciphertext at rest (dpapi:v1:...); plaintext only when DPAPI
         # is unavailable on this machine. load_config decrypts transparently.
-        f"password: {y_str(protect_secret(str(cfg.get('password') or '')))}",
+        # Sentinel (foreign/corrupt ciphertext, untouched) goes back verbatim.
+        f"password: {y_str(_stored_secret(cfg.get('password'), cfg.get(_PASSWORD_CT_KEY)))}",
         "",
         f"cookies_path: {y_str(cookies_s)}",
         "",
@@ -413,7 +447,7 @@ def save_config(cfg: dict[str, Any], path: str | Path | None = None) -> Path:
         "notify:",
         f"  toast: {y_bool(notify.get('toast', True))}",
         f"  webhook_url: {y_str(notify.get('webhook_url') or '')}",
-        f"  webhook_token: {y_str(protect_secret(str(notify.get('webhook_token') or '')))}",
+        f"  webhook_token: {y_str(_stored_secret(notify.get('webhook_token'), cfg.get(_WEBHOOK_CT_KEY)))}",
         f"  webhook_chat_id: {y_str(notify.get('webhook_chat_id') or '')}",
         "",
         "auto_sync:",
@@ -436,5 +470,6 @@ def save_config(cfg: dict[str, Any], path: str | Path | None = None) -> Path:
     cfg_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = cfg_path.with_name(f".{cfg_path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     tmp_path.write_text("\n".join(lines), encoding="utf-8")
+    chmod600_if_posix(tmp_path)
     os.replace(str(tmp_path), str(cfg_path))
     return cfg_path.resolve()

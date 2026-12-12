@@ -1,6 +1,7 @@
 """Regression tests for P2 Batch D (TASK-008 + TASK-012 + TASK-013):
   - Live drop (>=200KB TS parts, non-zero exit) marks 'partial' + stop_reason='error_exit' and allows LiveWatcher reconnect;
-    manual_stop marks 'stopped' and stays suppressed; limit_seconds/limit_bytes marks 'partial' and stays suppressed
+    manual_stop with a failed merge marks 'partial' yet stays suppressed (watcher keys on stop reason);
+    manual_stop with a successful merge marks 'stopped'; limit_seconds/limit_bytes marks 'partial' and stays suppressed
   - _concat_ts_to_mp4 preserves .ts parts when _probe_mp4_clean rejects output
   - Separate -protocol_whitelist for local concat (file,concat) vs network HLS (file,http,https,tcp,tls,crypto) + HLS wall-clock timeout
   - iter_cards skips pinned old cards without truncating new cards and breaks on stalled cursor
@@ -111,7 +112,8 @@ class TestP2BatchD(unittest.TestCase):
             # Drop -> partial must release _seen_live for reconnect
             self.assertNotIn("live-drop-1", watcher._seen_live)
 
-            # Manual stop -> 'stopped' stays suppressed
+            # Manual stop + failed merge -> 'partial' but stays suppressed
+            # (watcher suppression follows the stop reason, not status)
             rec_manual = L.LiveRecorder(cfg, db, fanclub_id=1, card_id="live-manual", title="M", url="https://example.invalid/m.m3u8")
             rm = rec_manual._register()
             rm.stop_reason = "manual_stop"
@@ -120,7 +122,7 @@ class TestP2BatchD(unittest.TestCase):
             with mock.patch.object(rec_manual, "_merge", return_value=None):
                 rec_manual._finalize(rm)
             row_m = db.fetchone("SELECT status, stop_reason FROM live_recordings WHERE id=?", (rm.rec_id,))
-            self.assertEqual(row_m["status"], "stopped")
+            self.assertEqual(row_m["status"], "partial")
             watcher._seen_live.add("live-manual")
             watcher.recorders["live-manual"] = rec_manual
             watcher.stop_finished()
