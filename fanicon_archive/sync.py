@@ -142,20 +142,29 @@ class Syncer:
         except InterruptedError:
             raise
         except Exception as e:
-            entry = {
-                "section": section,
-                "fanclub_id": fc.get("id"),
-                "fanclub_name": fc.get("name"),
-                "error": f"{type(e).__name__}: {e}",
-            }
-            self._section_failures.append(entry)
-            log.error(
-                "section failed: %s fanclub=%s (%s): %s",
-                section,
-                fc.get("id"),
-                fc.get("name"),
-                entry["error"],
-            )
+            self._record_failure(section, fc, e)
+
+    def _record_failure(self, section: str, fc: dict, exc: Exception, *, owner_id=None) -> None:
+        entry = {
+            "section": section,
+            "fanclub_id": fc.get("id"),
+            "fanclub_name": fc.get("name"),
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+        if owner_id is not None:
+            entry["owner_id"] = owner_id
+        self._section_failures.append(entry)
+        log.error("section failed: %s fanclub=%s owner=%s: %s", section, fc.get("id"), owner_id, entry["error"])
+
+    def _begin_scan(self, key: str, current_max: Callable[[], int | None]) -> int | None:
+        # Persist the starting point BEFORE any page commits. JSON null means
+        # unfinished backfill, distinct from a legacy database with no key.
+        missing = object()
+        saved = self.db.get_meta(key, missing)
+        if self.full or saved is missing:
+            saved = None if self.full else current_max()
+            self.db.set_meta(key, saved)
+        return saved
 
     def _enqueue(self, **job) -> None:
         self._check()
@@ -363,13 +372,8 @@ class Syncer:
         dl_skip = int(dl_stats.get("skip") or 0)
         dl_fail = int(dl_stats.get("fail") or 0)
         # A run is only a clean "last sync" when every section scanned and
-        # every download landed. Anything else is partial: the cards/messages
-        # are already stored (MAX(id) watermarks still advance, so the next
-        # incremental converges on the stored rows instead of re-fetching
-        # them), but the failed media rows stay failed and visible via
-        # retry-failed, the display stamp is withheld, and CLI sync exits 1.
-        # Stamping last_sync_at unconditionally used to report expired-URL
-        # 403 storms as success and hide the failures forever.
+        # every download landed. Successful scans advance their own keys
+        # even if downloads fail. Incomplete scans retain the starting key.
         partial = dl_fail > 0 or bool(self._section_failures)
         summary: dict[str, Any] = {
             "started_at": started_at,
@@ -493,7 +497,8 @@ class Syncer:
     # ---------- timeline ----------
     def _sync_timeline(self, fc: dict) -> None:
         fid, name = fc["id"], fc["name"]
-        stop_at = None if self.full else self.db.max_card_id(fid)
+        key = f"scan:timeline:{fid}"
+        stop_at = self._begin_scan(key, lambda: self.db.max_card_id(fid))
         if stop_at is not None:
             log.info("timeline %s incremental stop_at_id=%s", name, stop_at)
         else:
@@ -536,6 +541,7 @@ class Syncer:
                             self._download_card_media(fc, detail)
         finally:
             self.db.commit()
+        self.db.set_meta(key, self.db.max_card_id(fid))
         self._flush_jobs(label=f"timeline-{name}")
         log.info("timeline %s new_cards=%s", name, n)
 
@@ -672,23 +678,15 @@ class Syncer:
     # ---------- group chat ----------
     def _sync_group_chat(self, fc: dict) -> None:
         fid, name = fc["id"], fc["name"]
-        since_id = None if self.full else self.db.max_message_id(fid, "group_chat")
+        key = f"scan:group_chat:{fid}"
+        since_id = self._begin_scan(key, lambda: self.db.max_message_id(fid, "group_chat"))
         if since_id is not None:
             log.info("group_chat %s incremental since_id=%s", name, since_id)
         else:
             log.info("group_chat %s full scan (no watermark)", name)
         n = 0
         try:
-            iterator = self.client.iter_group_chat(
-                fid,
-                since_id=since_id,
-                full=self.full or since_id is None,
-            )
-        except Exception as e:
-            log.warning("group chat unavailable %s: %s", name, e)
-            return
-        try:
-            for msg in iterator:
+            for msg in self.client.iter_group_chat(fid, since_id=since_id, full=since_id is None):
                 self._check()
                 n += 1
                 mid = msg.get("id")
@@ -705,6 +703,7 @@ class Syncer:
                     log.info("group_chat %s progress new=%s queued=%s", name, n, len(self._job_q))
         finally:
             self.db.commit()
+        self.db.set_meta(key, self.db.max_message_id(fid, "group_chat"))
         self._flush_jobs(label=f"group_chat-{name}")
         log.info("group_chat %s new_messages=%s", name, n)
 
@@ -730,8 +729,10 @@ class Syncer:
                 continue
             try:
                 thread = self.client.find_talk_thread(fid, int(oid))
+            except InterruptedError:
+                raise
             except Exception as e:
-                log.warning("talk findByIds fc=%s owner=%s: %s", fid, oid, e)
+                self._record_failure("talk", fc, e, owner_id=oid)
                 continue
             if not thread:
                 log.info("talk no thread fc=%s owner=%s", fid, oid)
@@ -739,7 +740,8 @@ class Syncer:
             message_id = thread.get("id")
             if message_id is None:
                 continue
-            since_id = None if self.full else self.db.max_message_id(fid, "talk", thread_id=str(message_id))
+            key = f"scan:talk:{fid}:{message_id}"
+            since_id = self._begin_scan(key, lambda tid=str(message_id): self.db.max_message_id(fid, "talk", tid))
             log.info(
                 "talk thread fc=%s owner=%s messageId=%s %s",
                 name,
@@ -773,7 +775,9 @@ class Syncer:
             except InterruptedError:
                 raise
             except Exception as e:
-                log.warning("talk messages fc=%s owner=%s: %s", fid, oid, e)
+                self._record_failure("talk", fc, e, owner_id=oid)
+            else:
+                self.db.set_meta(key, self.db.max_message_id(fid, "talk", str(message_id)))
             finally:
                 self.db.commit()
             self._flush_jobs(label=f"talk-{name}-{oid}")
@@ -990,25 +994,43 @@ class Syncer:
     def retry_failed_media(self, *, media_ids: list[int] | None = None) -> dict[str, int]:
         """Retry previously failed media_files rows without rescanning APIs."""
         self._check()
-        rows = self.db.list_failed_media(media_ids=media_ids)
-        if not rows:
-            self._emit(
-                phase="done",
-                percent=100,
-                job_done=0,
-                job_total=0,
-                message="没有需要重试的失败项",
-            )
-            return {"total": 0, "ok": 0, "fail": 0, "skip": 0}
+        # Freeze membership before retries change updated_at and status.
+        # Only IDs are materialized up front, never an unbounded list of jobs.
+        if media_ids is None:
+            ids = [r["id"] for r in self.db.fetchall(
+                "SELECT id FROM media_files WHERE status IN ('fail','cancelled','pending') "
+                "ORDER BY updated_at DESC, id DESC"
+            )]
+        else:
+            ids = list(dict.fromkeys(media_ids))
+        summary = {"total": 0, "ok": 0, "fail": 0, "skip": 0}
+        reserved_paths: set[Path] = set()
+        if ids:
+            for ok_r in self.db.fetchall("SELECT local_path FROM media_files WHERE status='ok' AND local_path != ''"):
+                abs_p = self.store._abs_path(ok_r["local_path"])
+                if abs_p is not None:
+                    reserved_paths.add(abs_p.resolve())
 
+        for start in range(0, len(ids), 500):
+            self._check()
+            rows = self.db.list_failed_media(media_ids=ids[start:start + 500])
+            if not rows:
+                continue
+            counts = self._retry_batch(rows, reserved_paths)
+            for field in summary:
+                summary[field] += counts[field]
+        total = summary["total"]
+        self._emit(
+            phase="done", percent=100, job_done=total, job_total=total,
+            message=(f"失败重试完成 · 成功 {summary['ok']} / 仍失败 {summary['fail']}"
+                     if total else "没有需要重试的失败项"),
+        )
+        log.info("retry-failed done: %s", summary)
+        return summary
+
+    def _retry_batch(self, rows: list[dict], reserved_paths: set[Path]) -> dict[str, int]:
         jobs: list[dict[str, Any]] = []
         row_ids: list[int] = []
-        reserved_paths: set[Path] = set()
-        for ok_r in self.db.fetchall("SELECT local_path FROM media_files WHERE status='ok' AND local_path != ''"):
-            abs_p = self.store._abs_path(ok_r["local_path"])
-            if abs_p is not None:
-                reserved_paths.add(abs_p.resolve())
-
         for r in rows:
             self._check()
             url = str(r.get("url") or "")
@@ -1059,7 +1081,7 @@ class Syncer:
             row_ids.append(int(r["id"]))
 
         if not jobs:
-            return {"total": 0, "ok": 0, "fail": 0, "skip": 0}
+            return {"total": len(rows), "ok": 0, "fail": len(rows), "skip": 0}
 
         try:
             self._download_all(jobs, label="retry-failed")
@@ -1089,15 +1111,6 @@ class Syncer:
             tuple(row_ids),
         )
         ok_n = sum(1 for a in after if a["status"] == "ok")
-        fail_n = sum(1 for a in after if a["status"] == "fail")
         skip_n = sum(1 for a in after if a["status"] == "skip")
-        summary = {"total": len(row_ids), "ok": ok_n, "fail": fail_n, "skip": skip_n}
-        self._emit(
-            phase="done",
-            percent=100,
-            job_done=len(row_ids),
-            job_total=len(row_ids),
-            message=f"失败重试完成 · 成功 {ok_n} / 仍失败 {fail_n}",
-        )
-        log.info("retry-failed done: %s", summary)
-        return summary
+        # Invalid URLs and unresolved pending/cancelled rows are not successes.
+        return {"total": len(rows), "ok": ok_n, "fail": len(rows) - ok_n - skip_n, "skip": skip_n}

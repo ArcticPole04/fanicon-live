@@ -152,15 +152,17 @@ def cmd_retry_failed(cfg: dict, args: argparse.Namespace) -> int:
     """重新下载此前失败/取消的媒体（不重扫 API）。--ids 只重试指定行。"""
     raw_ids = getattr(args, "ids", None)
     media_ids: list[int] | None = None
-    if raw_ids:
+    if raw_ids is not None:
         try:
             media_ids = [int(x) for x in str(raw_ids).replace(",", " ").split()]
+            if not media_ids or any(mid <= 0 for mid in media_ids):
+                raise ValueError
         except ValueError:
-            print(f"错误: --ids 必须是整数列表: {raw_ids!r}", file=sys.stderr)
+            print(f"错误: --ids 必须是非空的正整数列表: {raw_ids!r}", file=sys.stderr)
             return 2
 
     client = FaniconClient(cfg)
-    # CDN 下载不需要登录态；有 session 就刷新，没有也不阻断重试。
+    # ensure_login 会保存新登录的会话。匿名重试结束时不得覆盖原会话。
     try:
         me = client.ensure_login()
         logging.getLogger("fanicon").info("user id=%s name=%s", me.get("id"), me.get("name"))
@@ -173,10 +175,6 @@ def cmd_retry_failed(cfg: dict, args: argparse.Namespace) -> int:
         res = Syncer(cfg, client, db, store).retry_failed_media(media_ids=media_ids)
     finally:
         db.close()
-        try:
-            client.save_session(Path(cfg["session_path"]))
-        except Exception:
-            pass
     print(f"retry-failed: total={res.get('total', 0)} ok={res.get('ok', 0)} fail={res.get('fail', 0)} skip={res.get('skip', 0)}")
     return 1 if int(res.get("fail") or 0) > 0 else 0
 

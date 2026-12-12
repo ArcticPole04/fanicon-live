@@ -1,12 +1,10 @@
 from __future__ import annotations
 
-import os
 import re
-import threading
 from pathlib import Path
 from typing import Any
 
-from .secret_store import chmod600_if_posix, is_protected, protect_secret, unprotect_secret
+from .secret_store import is_protected, protect_with_status, unprotect_secret, write_private_text
 
 # Sentinel keys (memory-only): raw undecryptable ciphertext preserved by
 # load_config so an unrelated save cannot silently erase a foreign/corrupt
@@ -320,18 +318,9 @@ def load_config(
     return data
 
 
-def _stored_secret(field_value: Any, sentinel: Any) -> str:
-    """Resolve one secret for disk: untouched sentinel -> raw ciphertext
-    verbatim; non-empty user value -> normal protect; empty without a
-    sentinel -> empty."""
-    text = "" if field_value is None else str(field_value)
-    raw_sentinel = "" if sentinel is None else str(sentinel)
-    if raw_sentinel and text == "":
-        return raw_sentinel
-    return protect_secret(text)
-
-
-def save_config(cfg: dict[str, Any], path: str | Path | None = None) -> Path:
+def save_config(
+    cfg: dict[str, Any], path: str | Path | None = None, *, plaintext_fields: list[str] | None = None
+) -> Path:
     """Write user-facing keys back to config.yaml (UTF-8).
 
     Sentinel keys (``_password_ciphertext`` / ``_webhook_token_ciphertext``)
@@ -340,6 +329,17 @@ def save_config(cfg: dict[str, Any], path: str | Path | None = None) -> Path:
     protected normally and the sentinel is discarded) and are never
     serialized into the yaml.
     """
+    fallback = []
+
+    def stored_secret(name: str, value: Any, sentinel: str) -> str:
+        text = "" if value is None else str(value)
+        if not text and cfg.get(sentinel):
+            return str(cfg[sentinel])
+        stored, plaintext = protect_with_status(text)
+        if plaintext:
+            fallback.append(name)
+        return stored
+
     cfg_path = Path(path) if path else Path(cfg.get("_config_path") or DEFAULT_CONFIG)
     root = Path(cfg.get("_root") or cfg_path.parent)
 
@@ -389,7 +389,7 @@ def save_config(cfg: dict[str, Any], path: str | Path | None = None) -> Path:
         # DPAPI ciphertext at rest (dpapi:v1:...); plaintext only when DPAPI
         # is unavailable on this machine. load_config decrypts transparently.
         # Sentinel (foreign/corrupt ciphertext, untouched) goes back verbatim.
-        f"password: {y_str(_stored_secret(cfg.get('password'), cfg.get(_PASSWORD_CT_KEY)))}",
+        f"password: {y_str(stored_secret('password', cfg.get('password'), _PASSWORD_CT_KEY))}",
         "",
         f"cookies_path: {y_str(cookies_s)}",
         "",
@@ -447,7 +447,7 @@ def save_config(cfg: dict[str, Any], path: str | Path | None = None) -> Path:
         "notify:",
         f"  toast: {y_bool(notify.get('toast', True))}",
         f"  webhook_url: {y_str(notify.get('webhook_url') or '')}",
-        f"  webhook_token: {y_str(_stored_secret(notify.get('webhook_token'), cfg.get(_WEBHOOK_CT_KEY)))}",
+        f"  webhook_token: {y_str(stored_secret('webhook_token', notify.get('webhook_token'), _WEBHOOK_CT_KEY))}",
         f"  webhook_chat_id: {y_str(notify.get('webhook_chat_id') or '')}",
         "",
         "auto_sync:",
@@ -467,9 +467,7 @@ def save_config(cfg: dict[str, Any], path: str | Path | None = None) -> Path:
         "",
     ]
 
-    cfg_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = cfg_path.with_name(f".{cfg_path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-    tmp_path.write_text("\n".join(lines), encoding="utf-8")
-    chmod600_if_posix(tmp_path)
-    os.replace(str(tmp_path), str(cfg_path))
+    write_private_text(cfg_path, "\n".join(lines))
+    if plaintext_fields is not None:
+        plaintext_fields[:] = fallback
     return cfg_path.resolve()

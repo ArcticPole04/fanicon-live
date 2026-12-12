@@ -107,6 +107,10 @@ py -3 main.py sync --full
 py -3 main.py sync --timeline-only
 py -3 main.py sync --no-chat --with-topics --fanclub-id 12345 --workers 4 --live-workers 2
 
+# 重试失败、取消或待处理的媒体，也可按媒体记录 ID 选择
+py -3 main.py retry-failed
+py -3 main.py retry-failed --ids 12,34
+
 # 补拉历史直播 HLS 回放为 mp4
 py -3 main.py fix-live --live-workers 2
 py -3 main.py fix-live --force
@@ -126,6 +130,8 @@ py -3 main.py doctor
 py -3 main.py doctor --clean --mark-missing
 ```
 
+时间线、群聊和每个 Talk 线程分别记录扫描进度。扫描中断后，下次增量同步会从该范围上次完整扫描的位置重新开始。旧数据库首次使用时沿用已入库的最大 ID，若怀疑升级前就有漏页，可用 `sync --full` 全量补扫。媒体下载失败可用 `retry-failed` 按原地址重试，每批最多 500 条，直至处理完本轮选中的记录。重试不会刷新已过期的下载地址。
+
 Windows 下也可直接使用根目录批处理脚本：`login.bat`、`sync.bat`、`fix-live.bat`、`watch.bat`、`record.bat`。
 
 ---
@@ -134,7 +140,7 @@ Windows 下也可直接使用根目录批处理脚本：`login.bat`、`sync.bat`
 
 复制 [config.example.yaml](./config.example.yaml) 为 `config.yaml` 后按需修改（GUI 的 **设置** 页也可直接读写配置）：
 
-- **登录凭据**：支持 `fanicon_id` + `password`，或推荐使用浏览器导出的 `cookies_path: "./cookies.txt"`。Windows 上 `password`、`notify.webhook_token` 与 `session.json` 的登录态经 DPAPI 加密落盘（绑定当前用户；旧明文自动迁移，拷到别的电脑/账号需重新登录），非 Windows 回退明文。
+- **登录凭据**：支持 `fanicon_id` + `password`，或推荐使用浏览器导出的 `cookies_path: "./cookies.txt"`。Windows 上 `password`、`notify.webhook_token` 与 `session.json` 的登录态经 DPAPI 加密落盘（绑定当前用户；旧明文自动迁移，拷到别的电脑/账号需重新登录），非 Windows 或 Windows 加密不可用、单次加密失败时会回退明文，请留意保存提示及日志。
 - **代理分流（`proxy`）**：通过 `enabled`、`url` 以及 `for_api` / `for_media` / `for_live` 分别控制接口、图片媒体与直播流是否走代理。
 - **直播与通知（`live` / `notify`）**：配置轮询间隔 `poll_seconds`、单轮页数 `page_limit`、自动录制 `auto_record`、分片时长 `segment_seconds`、气泡通知 `toast` 及 Webhook（`webhook_url` / `webhook_token` / `webhook_chat_id`）。
 - **定时同步与日志（`auto_sync` / `logging`）**：配置后台定时增量同步周期 `interval_minutes`（15–1440 分钟）、录播时顺延 `pause_when_recording`，以及会话日志保留数量 `keep_sessions` 与单文件轮转上限 `max_mb`。

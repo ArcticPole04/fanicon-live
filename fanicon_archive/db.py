@@ -743,7 +743,7 @@ class Database:
                     """
                     SELECT id FROM messages
                     WHERE fanclub_id=? AND source=? AND thread_id=?
-                      AND id GLOB '[0-9]*'
+                      AND id != '' AND id NOT GLOB '*[^0-9]*'
                     ORDER BY CAST(id AS INTEGER) DESC
                     LIMIT 1
                     """,
@@ -754,7 +754,7 @@ class Database:
                     """
                     SELECT id FROM messages
                     WHERE fanclub_id=? AND source=?
-                      AND id GLOB '[0-9]*'
+                      AND id != '' AND id NOT GLOB '*[^0-9]*'
                     ORDER BY CAST(id AS INTEGER) DESC
                     LIMIT 1
                     """,

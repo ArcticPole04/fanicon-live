@@ -639,10 +639,6 @@ class RetryFailedWorker(BaseWorker):
                 self.ok.emit({"stats": st, "retry": summary})
             finally:
                 db.close()
-                try:
-                    client.save_session(Path(self.cfg["session_path"]))
-                except Exception:
-                    pass
         except InterruptedError:
             self._finish_cancelled()
         except Exception as e:

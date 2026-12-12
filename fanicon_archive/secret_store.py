@@ -1,7 +1,7 @@
 """Windows DPAPI-backed secret storage (audit P0 batch 6).
 
-Secrets at rest today: ``password`` + ``notify.webhook_token`` in
-config.yaml, and cookies/csrf in session.json -- all plaintext. This
+Secrets protected when DPAPI is available: ``password`` + ``notify.webhook_token`` in
+config.yaml, and cookies/csrf in session.json. This
 module wraps them with DPAPI (CryptProtectData, current-user scope) via
 ctypes stdlib only, no new dependencies:
 
@@ -31,7 +31,9 @@ import json
 import logging
 import os
 import sys
+import tempfile
 import time
+from pathlib import Path
 from typing import Any
 
 log = logging.getLogger("fanicon.secrets")
@@ -50,22 +52,21 @@ def _now() -> float:
     return time.monotonic()
 
 
-def chmod600_if_posix(path: str | os.PathLike) -> None:
-    """Restrict a just-written secret-bearing temp file to owner-only.
-
-    On non-Windows platforms DPAPI is unavailable and config/session files
-    may carry plaintext secrets, so tighten the temp file to 0o600 before
-    the atomic ``os.replace`` publishes it. Windows keeps ACL semantics and
-    does nothing. A chmod failure is logged as a warning (the file stays
-    usable; it is no more exposed than before the call, mirroring the
-    plaintext-fallback contract above).
-    """
-    if sys.platform == "win32":
-        return
+def write_private_text(path: Path, text: str) -> None:
+    """Create an exclusive owner-only temp file next to the destination."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # NamedTemporaryFile uses mkstemp (0600 on POSIX) before any data is written.
+    tmp = tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False
+    )
     try:
-        os.chmod(path, 0o600)
-    except OSError as e:
-        log.warning("could not chmod 0o600 on %s (%s)", path, e)
+        with tmp:
+            if sys.platform != "win32":
+                os.chmod(tmp.name, 0o600)
+            tmp.write(text)
+        os.replace(tmp.name, path)
+    finally:
+        Path(tmp.name).unlink(missing_ok=True)
 
 
 class _DataBlob(ctypes.Structure):
@@ -173,50 +174,30 @@ def _is_double_prefixed(value: str) -> bool:
 
 
 def protect_secret(value: str) -> str:
-    """``dpapi:v1:<b64>`` on success; plaintext passthrough when DPAPI is
-    unavailable (warned loudly). Empty stays empty.
+    return protect_with_status(value)[0]
 
-    A literal password that itself starts with ``dpapi:v1:`` must not be
-    mistaken for ciphertext: any value carrying the marker that does not
-    decrypt gets one extra prefix layer, then the escaped text is
-    encrypted as a whole when DPAPI is available (unavailable DPAPI
-    stores the escaped plaintext). The check is symmetric for every
-    prefix depth on purpose: a double-prefixed value that decrypts as a
-    real ciphertext stays unchanged (idempotence), one that does not is
-    an escaped-literal collision and gains one more escape layer, so
-    arbitrarily prefixed literal passwords round-trip exactly. A
-    prefixed value that decrypts is a real ciphertext and is returned
-    unchanged (raw direct-store idempotence).
-    """
+
+def protect_with_status(value: str) -> tuple[str, bool]:
+    """Return (disk value, plaintext fallback) for this specific write."""
     if not value:
-        return value
+        return value, False
     if is_protected(value):
-        # Single prefix: real ciphertext (decrypts) stays; anything else
-        # is a literal password colliding with the marker -> escape it.
         try:
             ct = base64.b64decode(value[len(PREFIX):], validate=True)
             _dpapi_unprotect(ct)
-            return value
-        except Exception:  # noqa: BLE001 - not ours; treat as literal below
-            escaped = PREFIX + value
-            if not dpapi_available():
-                log.warning("DPAPI unavailable; storing secret in PLAINTEXT")
-                return escaped
-            try:
-                ct2 = _dpapi_protect(escaped.encode("utf-8"))
-            except Exception as e:  # noqa: BLE001
-                log.warning("DPAPI protect failed (%s); storing secret in PLAINTEXT", e)
-                return escaped
-            return PREFIX + base64.b64encode(ct2).decode("ascii")
+            return value, False  # already protected
+        except Exception:
+            # Escape literal marker prefixes even on the plaintext path.
+            value = PREFIX + value
     if not dpapi_available():
         log.warning("DPAPI unavailable; storing secret in PLAINTEXT")
-        return value
+        return value, True
     try:
         ct = _dpapi_protect(value.encode("utf-8"))
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         log.warning("DPAPI protect failed (%s); storing secret in PLAINTEXT", e)
-        return value
-    return PREFIX + base64.b64encode(ct).decode("ascii")
+        return value, True
+    return PREFIX + base64.b64encode(ct).decode("ascii"), False
 
 
 def unprotect_secret(value: str) -> str:

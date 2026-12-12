@@ -22,6 +22,7 @@ ROOT = Path(__file__).resolve().parent
 TESTS_DIR = ROOT / "tests"
 
 UNITTEST_MODULES = [
+    "tests_audit_recovery",
     "tests_batch1_fixes",
     "tests_batch2_fixes",
     "tests_batch3_fixes",

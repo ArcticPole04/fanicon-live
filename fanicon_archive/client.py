@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import re
 import threading
 import time
@@ -13,7 +12,7 @@ from urllib.parse import urlencode
 
 import requests
 
-from .secret_store import chmod600_if_posix, decode_session_payload, encode_session_payload
+from .secret_store import decode_session_payload, encode_session_payload, write_private_text
 from .util import sleep_rate, redact_url
 
 log = logging.getLogger("fanicon.client")
@@ -34,11 +33,19 @@ class ApiError(RuntimeError):
         self.payload = payload or {}
 
 
+class PaginationError(ApiError):
+    """The response cannot establish a valid page or a safe next cursor."""
+
+
 def _numeric_id(value: Any) -> int | None:
-    """Return int(value) for numeric ids, else None (never raises)."""
+    """Only integer IDs or ASCII decimal strings are valid cursors."""
+    if type(value) is int:
+        return value if value >= 0 else None
+    if not isinstance(value, str) or not value.isascii() or not value.isdecimal():
+        return None
     try:
         return int(value)
-    except (TypeError, ValueError):
+    except ValueError:  # exceeds the interpreter integer-string length limit
         return None
 
 
@@ -52,6 +59,28 @@ def _newest_numeric_id(items: list[dict]) -> int | None:
     """Largest numeric id in a batch (the next sinceId cursor)."""
     nums = [n for n in (_numeric_id(x.get("id")) for x in items) if n is not None]
     return max(nums) if nums else None
+
+
+def _page(data: dict, key: str) -> list[dict]:
+    items = data.get(key) if isinstance(data, dict) else None
+    if not isinstance(items, list) or any(not isinstance(x, dict) or x.get("id") is None for x in items):
+        raise PaginationError(f"missing or malformed {key} page")
+    return items
+
+
+def _at_boundary(items: list[dict], cursor: int | None) -> bool:
+    """An inclusive endpoint may repeat just the boundary, never an entire prior page."""
+    return cursor is not None and all(_numeric_id(item.get("id")) == cursor for item in items)
+
+
+def _next_since_id(items: list[dict], fresh: list[dict], cursor: int | str) -> int | None:
+    boundary = _numeric_id(cursor)
+    if _at_boundary(items, boundary):
+        return None
+    newest = _newest_numeric_id(fresh)
+    if newest is None or (boundary is not None and newest <= boundary):
+        raise PaginationError("sinceId cannot advance")
+    return newest
 
 
 class FaniconClient:
@@ -94,14 +123,7 @@ class FaniconClient:
             "csrf_token": self.csrf_token,
             "saved_at": int(time.time()),
         }
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-        # DPAPI-wrapped at rest on Windows (cookies/csrf are credentials);
-        # plaintext JSON only when DPAPI is unavailable. load_session
-        # transparently accepts both shapes (legacy files migrate on save).
-        tmp.write_text(encode_session_payload(data), encoding="utf-8")
-        chmod600_if_posix(tmp)
-        os.replace(str(tmp), str(path))
+        write_private_text(path, encode_session_payload(data))
         log.info("session saved: %s", path)
 
     def load_session(self, path: Path) -> bool:
@@ -400,57 +422,39 @@ class FaniconClient:
         legacy shape ({"cards": [...]}) so everything downstream is unchanged.
         """
         data = self.get_timeline(fanclub_id)
-        cards = list(data.get("cards") or [])
-        seen: set[Any] = set()
-        seen_cursors: set[Any] = set()
+        cards = _page(data, "cards")
+        seen: set[int] = set()
+        previous: int | None = None
         pages = 0
-        old_streak = 0
         while cards:
             pages += 1
-            hit_water = False
-            page_new = 0
-            page_added = 0
-            page_old_seen = False
-            for c in cards:
-                cid = c.get("id")
-                if cid in seen:
-                    continue
-                seen.add(cid)
-                page_added += 1
-                # Defensive: never surface the app-upgrade placeholder as content.
-                if str(cid) == "999999999":
-                    log.debug("skipping placeholder card 999999999 (app upgrade gate)")
-                    continue
-                if stop_at_id is not None and cid is not None:
-                    try:
-                        if int(cid) <= int(stop_at_id):
-                            old_streak += 1
-                            page_old_seen = True
-                            if old_streak >= 5:
-                                hit_water = True
-                                break
-                            continue
-                    except (TypeError, ValueError):
-                        pass
-                old_streak = 0
-                page_new += 1
-                yield c
-            if hit_water or (stop_at_id is not None and page_old_seen and page_new == 0):
+            candidates = []
+            for card in cards:
+                cid = _numeric_id(card.get("id"))
+                if cid is None:
+                    raise PaginationError("timeline: invalid card ID")
+                if cid == 999999999:
+                    continue  # app-upgrade placeholder
+                if stop_at_id is not None and cid <= stop_at_id:
+                    continue  # an old pinned card must not move maxId past unseen posts
+                candidates.append(cid)
+                if cid not in seen:
+                    seen.add(cid)
+                    yield card
+            if not candidates:
+                if all(_numeric_id(c["id"]) == 999999999 for c in cards):
+                    raise PaginationError("timeline returned only the app-upgrade placeholder")
                 break
             if page_limit and pages >= page_limit:
                 break
-            # Same cursor convention as the other paginators: min numeric id
-            # of the raw page (position-independent), with a stall guard.
-            last_id = _oldest_numeric_id(cards)
-            if last_id is None or last_id in seen_cursors or page_added == 0:
-                if last_id in seen_cursors:
-                    log.warning("iter_cards fanclub=%s cursor stalled at maxId=%s, stopping", fanclub_id, last_id)
+            if all(cid == previous for cid in candidates):
                 break
-            seen_cursors.add(last_id)
+            last_id = min(candidates)
+            if previous is not None and last_id >= previous:
+                raise PaginationError(f"timeline {fanclub_id}: maxId cannot advance")
+            previous = last_id
             data = self.get_timeline(fanclub_id, max_id=last_id)
-            cards = list(data.get("cards") or [])
-            if not cards:
-                break
+            cards = _page(data, "cards")
 
     TIMELINE_PATH = "/v2/timeline/fan/cards"
 
@@ -482,13 +486,12 @@ class FaniconClient:
         Full history: page older via maxId.
         """
         seen: set[str] = set()
-        seen_cursors: set[Any] = set()
+        previous: int | None = None
         pages = 0
 
         if since_id is not None and not full:
             # only fetch messages newer than watermark
             cursor = since_id
-            bad_ids = 0
             while True:
                 pages += 1
                 data = self.get(
@@ -497,7 +500,7 @@ class FaniconClient:
                     sinceId=cursor,
                     rowCount=row_count,
                 )
-                msgs = list(data.get("chatMessages") or [])
+                msgs = _page(data, "chatMessages")
                 if not msgs:
                     break
                 fresh = []
@@ -506,27 +509,19 @@ class FaniconClient:
                     if mid in seen:
                         continue
                     seen.add(mid)
-                    if _numeric_id(m.get("id")) is None:
-                        bad_ids += 1
                     fresh.append(m)
                     yield m
                 if page_limit and pages >= page_limit:
                     break
-                newest = _newest_numeric_id(fresh)
-                if newest is None or str(newest) == str(cursor):
-                    if fresh and newest is None:
-                        log.warning(
-                            "iter_group_chat fanclub=%s: %s non-numeric ids skipped for cursor",
-                            fanclub_id,
-                            bad_ids,
-                        )
+                newest = _next_since_id(msgs, fresh, cursor)
+                if newest is None:
                     break
                 cursor = newest
             return
 
         # full backfill: newest page then older via maxId
         data = self.get("/chatMessages", fanclubId=fanclub_id, rowCount=row_count)
-        msgs = list(data.get("chatMessages") or [])
+        msgs = _page(data, "chatMessages")
         while msgs:
             pages += 1
             fresh = []
@@ -539,23 +534,19 @@ class FaniconClient:
                 yield m
             if page_limit and pages >= page_limit:
                 break
-            if not fresh:
+            if _at_boundary(msgs, previous):
                 break
             oldest = _oldest_numeric_id(fresh)
-            if oldest is None:
-                log.warning("iter_group_chat fanclub=%s: no numeric ids in batch, stopping", fanclub_id)
-                break
-            if oldest in seen_cursors:
-                log.warning("iter_group_chat fanclub=%s cursor stalled at maxId=%s, stopping", fanclub_id, oldest)
-                break
-            seen_cursors.add(oldest)
+            if oldest is None or (previous is not None and oldest >= previous):
+                raise PaginationError("group_chat: maxId cannot advance")
+            previous = oldest
             data = self.get(
                 "/chatMessages",
                 fanclubId=fanclub_id,
                 maxId=oldest,
                 rowCount=row_count,
             )
-            msgs = list(data.get("chatMessages") or [])
+            msgs = _page(data, "chatMessages")
             if not msgs:
                 break
 
@@ -576,12 +567,11 @@ class FaniconClient:
     ):
         """Yield talk thread messages. Incremental uses sinceId when possible."""
         seen: set[str] = set()
-        seen_cursors: set[Any] = set()
+        previous: int | None = None
         pages = 0
 
         if since_id is not None and not full:
             cursor = since_id
-            bad_ids = 0
             while True:
                 pages += 1
                 data = self.get(
@@ -589,7 +579,7 @@ class FaniconClient:
                     sinceId=cursor,
                     rowCount=row_count,
                 )
-                msgs = list(data.get("messages") or [])
+                msgs = _page(data, "messages")
                 if not msgs:
                     break
                 fresh = []
@@ -598,26 +588,18 @@ class FaniconClient:
                     if mid in seen:
                         continue
                     seen.add(mid)
-                    if _numeric_id(m.get("id")) is None:
-                        bad_ids += 1
                     fresh.append(m)
                     yield m
                 if page_limit and pages >= page_limit:
                     break
-                newest = _newest_numeric_id(fresh)
-                if newest is None or str(newest) == str(cursor):
-                    if fresh and newest is None:
-                        log.warning(
-                            "iter_talk_messages message=%s: %s non-numeric ids skipped for cursor",
-                            message_id,
-                            bad_ids,
-                        )
+                newest = _next_since_id(msgs, fresh, cursor)
+                if newest is None:
                     break
                 cursor = newest
             return
 
         data = self.get(f"/messages/{message_id}/comments", rowCount=row_count)
-        msgs = list(data.get("messages") or [])
+        msgs = _page(data, "messages")
         while msgs:
             pages += 1
             fresh = []
@@ -630,21 +612,17 @@ class FaniconClient:
                 yield m
             if page_limit and pages >= page_limit:
                 break
-            if not fresh:
+            if _at_boundary(msgs, previous):
                 break
             # Newest-first batches: the next maxId must be the OLDEST id of
             # this page. Using batch[0] (the newest) re-requests the same
             # page, dedupe empties the next batch, and history is lost.
             oldest = _oldest_numeric_id(fresh)
-            if oldest is None:
-                log.warning("iter_talk_messages message=%s: no numeric ids in batch, stopping", message_id)
-                break
-            if oldest in seen_cursors:
-                log.warning("iter_talk_messages message=%s cursor stalled at maxId=%s, stopping", message_id, oldest)
-                break
-            seen_cursors.add(oldest)
+            if oldest is None or (previous is not None and oldest >= previous):
+                raise PaginationError("talk: maxId cannot advance")
+            previous = oldest
             data = self.get(f"/messages/{message_id}/comments", maxId=oldest, rowCount=row_count)
-            msgs = list(data.get("messages") or [])
+            msgs = _page(data, "messages")
             if not msgs:
                 break
 

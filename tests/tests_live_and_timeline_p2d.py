@@ -29,7 +29,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from fanicon_archive import live as L
-from fanicon_archive.client import FaniconClient
+from fanicon_archive.client import FaniconClient, PaginationError
 from fanicon_archive.db import Database
 from fanicon_archive.media import MediaStore
 from fanicon_archive.sync import Syncer
@@ -244,7 +244,7 @@ class TestP2BatchD(unittest.TestCase):
         # Page 1 has pinned old card id=50 before new cards id=300, 250; watermark=200.
         pages = {
             None: {"cards": [{"id": 50}, {"id": 300}, {"id": 250}]},
-            250: {"cards": [{"id": 200}, {"id": 190}]},
+            250: {"cards": [{"id": 240}, {"id": 200}, {"id": 190}]},
         }
 
         def _fake_get_tl(fid, *, max_id=None, row_count=10):
@@ -252,9 +252,9 @@ class TestP2BatchD(unittest.TestCase):
 
         with mock.patch.object(cl, "get_timeline", side_effect=_fake_get_tl):
             ids = [c["id"] for c in cl.iter_cards(1, stop_at_id=200)]
-        self.assertEqual(ids, [300, 250])
+        self.assertEqual(ids, [300, 250, 240])
 
-        # Stalled cursor: repeated page with same last_id must break cleanly.
+        # A repeated multi-item page cannot certify a complete scan.
         calls = {"n": 0}
 
         def _stalled_tl(fid, *, max_id=None, row_count=10):
@@ -262,8 +262,8 @@ class TestP2BatchD(unittest.TestCase):
             return {"cards": [{"id": 500}, {"id": 400}]}
 
         with mock.patch.object(cl, "get_timeline", side_effect=_stalled_tl):
-            ids2 = [c["id"] for c in cl.iter_cards(1)]
-        self.assertEqual(ids2, [500, 400])
+            with self.assertRaises(PaginationError):
+                list(cl.iter_cards(1))
         self.assertEqual(calls["n"], 2)
 
     def test_sync_timeline_writes_back_detail_and_rechecks_recent_live_replay(self) -> None:

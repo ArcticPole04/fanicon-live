@@ -19,7 +19,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from fanicon_archive.client import BASE, FaniconClient
+from fanicon_archive.client import BASE, FaniconClient, PaginationError
 
 PLACEHOLDER_ID = 999999999
 checks: list[tuple[bool, str]] = []
@@ -177,7 +177,7 @@ def test_talk_full_pagination_walks_all_pages() -> None:
 
 
 def test_group_chat_full_pagination_and_stall_guard() -> None:
-    """iter_group_chat full mode walks pages; a stalled cursor stops cleanly."""
+    """iter_group_chat full mode walks pages; only a repeated boundary is a clean end."""
     calls: list[tuple[str, str]] = []
     pages = {
         None: {"chatMessages": [{"id": "300"}, {"id": "200"}]},
@@ -193,8 +193,15 @@ def test_group_chat_full_pagination_and_stall_guard() -> None:
         200: {"chatMessages": [{"id": "300"}, {"id": "200"}]},  # server ignores maxId
     }
     cl2 = _make_paged_client(stuck, calls2, "chatMessages")
-    ids2 = [m["id"] for m in cl2.iter_group_chat(1001)]
-    check(ids2 == ["300", "200"], f"group_chat stalled cursor stops without duplicates: {ids2}")
+    try:
+        list(cl2.iter_group_chat(1001))
+    except PaginationError:
+        check(len(calls2) == 2, "group_chat rejects a repeated page without looping")
+    else:
+        check(False, "group_chat must reject a repeated page")
+    stuck[200] = {"chatMessages": [{"id": "200"}]}
+    cl3 = _make_paged_client(stuck, [], "chatMessages")
+    check([m["id"] for m in cl3.iter_group_chat(1001)] == ["300", "200"], "inclusive boundary ends cleanly")
 
 
 def test_incremental_non_numeric_ids_do_not_crash() -> None:

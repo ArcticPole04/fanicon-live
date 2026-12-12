@@ -1,5 +1,7 @@
 # secrets & local data — never commit
 config.yaml
+.config.yaml.*.tmp
+.session.json.*.tmp
 config*.bak
 session.json*
 cookies*.txt*
