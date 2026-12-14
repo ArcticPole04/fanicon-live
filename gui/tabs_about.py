@@ -29,13 +29,13 @@ def build_about_tab(win) -> QWidget:
     cl.addWidget(t)
 
     body = QLabel(
-        "把你已加入的 Fanicon 社区中的图片 / 视频 / 群聊图 / 直播回放归档到本地。\n\n"
-        "· 非官方工具，仅供个人备份\n"
-        "· 不绕过付费墙，不走内嵌浏览器\n"
+        "把你已加入的 Fanicon 社区中的图片 / 视频 / 群聊图 / 直播回放与实时直播流归档到本地。\n\n"
+        "· 非官方工具，仅供个人备份（不绕过付费墙，不走内嵌浏览器）\n"
         "· 核心逻辑与 CLI 共用 fanicon_archive 包\n"
-        "· 直播回放在同步时会直接收成 mp4（需 ffmpeg）\n"
-        "· 每次启动在 logs/ 下生成 session_时间戳.log\n"
-        "· 请勿分享 config.yaml / session.json / cookies / media / sqlite.db"
+        "· 支持直播开播守望与分片录制、定时增量同步、离线 HTML/Markdown 导出与归档体检\n"
+        "· 直播录制与 HLS 回放合并需 ffmpeg（自动识别同目录 bin/ 或设置中的路径）\n"
+        "· 每次启动在 logs/ 下生成 session_时间戳_pid.log（支持轮转与自动清理）\n"
+        "· 请勿分享 config.yaml / session.json / cookies / media / exports / sqlite.db"
     )
     body.setObjectName("PageHint")
     body.setWordWrap(True)

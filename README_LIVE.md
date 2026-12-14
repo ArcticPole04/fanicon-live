@@ -198,7 +198,7 @@ python tests/tests_http_resume.py      :: Range 断点续传/连接池/-rw_timeo
 
 前三个用公开测试流 `https://demo.unified-streaming.com/k8s/live/stable/scte35.isml/.m3u8`，不需要 Fanicon 账号。
 
-⚠ 公开测试流**会抽风**：同一命令有时录满 40 秒，有时只出 2.5 秒。想稳定复现用本地合成流（`.live_srv_helper.py` 里那个滑动窗口 HLS 服务器，`tests_gui_close.py` 就是这么搭的），实测稳定录到 40.04 秒 / 1.5 MB。
+⚠ 公开测试流**会抽风**：同一命令有时录满 40 秒，有时只出 2.5 秒。想稳定复现用本地合成流（`tests/live_srv_helper.py` 里那个滑动窗口 HLS 服务器，`tests/tests_gui_close.py` 就是这么搭的），实测稳定录到 40.04 秒 / 1.5 MB。
 
 `tests_gui_close.py` 用无头 Qt 跑，有两处坑：closeEvent 会弹「仍有后台任务，确定退出？」的模态框，无人点击会死锁——测试里把 `QMessageBox.question` 打成恒返回 `Yes`；列进程用 `tasklist /FI "IMAGENAME eq ffmpeg.exe"`，本机没有 `wmic`。
 
