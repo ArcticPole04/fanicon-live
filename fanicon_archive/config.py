@@ -154,6 +154,14 @@ def _load_yaml(path: Path) -> dict[str, Any]:
         return data
 
 
+def _safe_int(val: Any, default: int, lo: int, hi: int) -> int:
+    try:
+        n = int(val) if val not in (None, "") else default
+    except (TypeError, ValueError):
+        n = default
+    return max(lo, min(hi, n))
+
+
 def _rel_or_abs(path: Path | str | None, root: Path) -> str:
     """Prefer path relative to root when possible (portable config)."""
     if path is None:
@@ -239,8 +247,17 @@ def load_config(
     a2_raw = dl.get("aria2") or {}
     if not isinstance(a2_raw, dict):
         a2_raw = {}
-    a2_mode = str(a2_raw.get("mode") or "auto").strip().lower()
-    if a2_mode not in {"auto", "always", "off"}:
+    a2_mode_obj = a2_raw.get("mode")
+    a2_mode_raw = "off" if a2_mode_obj is False else str(a2_mode_obj or "auto").strip().lower()
+    a2_enabled = bool(a2_raw.get("enabled", False))
+    # Normalize legacy/hand-edited mode="off" (including YAML 1.1 unquoted `off` -> False)
+    # into enabled=False, mode="auto" so GUI saves cannot accidentally activate aria2.
+    if a2_mode_raw in {"off", "false"}:
+        a2_enabled = False
+        a2_mode = "auto"
+    elif a2_mode_raw in {"auto", "always"}:
+        a2_mode = a2_mode_raw
+    else:
         a2_mode = "auto"
     data["download"] = {
         "skip_existing": bool(dl.get("skip_existing", True)),
@@ -255,12 +272,12 @@ def load_config(
         "live_via_proxy": bool(dl.get("live_via_proxy", False)),
         # 可选 aria2c 加速（仅非直播 HTTP 媒体）
         "aria2": {
-            "enabled": bool(a2_raw.get("enabled", False)),
+            "enabled": a2_enabled,
             "path": str(a2_raw.get("path") or "").strip(),
             "mode": a2_mode,
-            "max_concurrent": max(1, min(8, int(a2_raw.get("max_concurrent") or 2))),
-            "split": max(1, min(16, int(a2_raw.get("split") or 4))),
-            "max_connection_per_server": max(1, min(16, int(a2_raw.get("max_connection_per_server") or 4))),
+            "max_concurrent": _safe_int(a2_raw.get("max_concurrent"), 2, 1, 8),
+            "split": _safe_int(a2_raw.get("split"), 4, 1, 16),
+            "max_connection_per_server": _safe_int(a2_raw.get("max_connection_per_server"), 4, 1, 16),
             "min_split_size": str(a2_raw.get("min_split_size") or "1M").strip() or "1M",
             "max_overall_download_limit": str(a2_raw.get("max_overall_download_limit") or "0").strip() or "0",
         },
@@ -457,9 +474,9 @@ def save_config(
         f"    enabled: {y_bool(a2.get('enabled', False))}",
         f"    path: {y_str(a2.get('path') or '')}",
         f"    mode: {y_str(a2.get('mode') or 'auto')}",
-        f"    max_concurrent: {max(1, min(8, int(a2.get('max_concurrent') or 2)))}",
-        f"    split: {max(1, min(16, int(a2.get('split') or 4)))}",
-        f"    max_connection_per_server: {max(1, min(16, int(a2.get('max_connection_per_server') or 4)))}",
+        f"    max_concurrent: {_safe_int(a2.get('max_concurrent'), 2, 1, 8)}",
+        f"    split: {_safe_int(a2.get('split'), 4, 1, 16)}",
+        f"    max_connection_per_server: {_safe_int(a2.get('max_connection_per_server'), 4, 1, 16)}",
         f"    min_split_size: {y_str(a2.get('min_split_size') or '1M')}",
         f"    max_overall_download_limit: {y_str(a2.get('max_overall_download_limit') or '0')}",
         "",

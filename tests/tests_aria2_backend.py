@@ -35,6 +35,8 @@ from fanicon_archive.aria2 import (  # noqa: E402
     build_input_manifest,
     cookies_for_url,
     find_aria2,
+    normalize_min_split_size,
+    normalize_speed_limit,
 )
 from fanicon_archive.cancel import CancelToken  # noqa: E402
 from fanicon_archive.config import load_config, save_config  # noqa: E402
@@ -441,6 +443,134 @@ class TestAria2Backend(unittest.TestCase):
                     max_conn=2,
                     min_split_size="1M",
                 )
+            # 4) Traversal out_name rejected
+            with self.assertRaises(Aria2Error):
+                build_input_manifest(
+                    url="https://example.com/a.mp4",
+                    dest_dir=tmp,
+                    out_name="../escape.mp4.part",
+                    split=2,
+                    max_conn=2,
+                    min_split_size="1M",
+                )
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_param_normalization_status_regex_redaction_and_semaphore_cancel(self) -> None:
+        # 1) aria2c rc=28 parameter bounds normalization
+        self.assertEqual(normalize_min_split_size("512K"), "1M")
+        self.assertEqual(normalize_min_split_size("2G"), "1024M")
+        self.assertEqual(normalize_min_split_size("4M"), "4M")
+        self.assertEqual(normalize_min_split_size("invalid"), "1M")
+        self.assertEqual(normalize_speed_limit("1G"), "1024M")
+        self.assertEqual(normalize_speed_limit("500K"), "500K")
+        self.assertEqual(normalize_speed_limit("0"), "0")
+        self.assertEqual(normalize_speed_limit("invalid"), "0")
+
+        tmp = Path(tempfile.mkdtemp(prefix="fanicon_a2_p0_"))
+        try:
+            # 2) Config tolerates invalid ints & normalizes enabled=true + mode=off
+            cfg_path = tmp / "config.yaml"
+            cfg_path.write_text(
+                "fanicon_id: u\npassword: p\ndownload:\n  aria2:\n"
+                "    enabled: true\n    mode: off\n    split: bad\n    max_concurrent: nope\n",
+                encoding="utf-8",
+            )
+            cfg = load_config(cfg_path, root=tmp)
+            a2 = cfg["download"]["aria2"]
+            self.assertFalse(a2["enabled"])
+            self.assertEqual(a2["mode"], "auto")
+            self.assertEqual(a2["split"], 4)
+            self.assertEqual(a2["max_concurrent"], 2)
+
+            # 3) HTTP 206 in aria2 output must NOT be captured as error status; URLs redacted
+            part = tmp / "v.mp4.part"
+
+            class _Proc206ThenTimeout:
+                def __init__(self) -> None:
+                    self.stdin = io.StringIO()
+                    self.stdout = io.StringIO(
+                        "HTTP/1.1 206 Partial Content\n"
+                        "errorCode=2 failed https://u:TOPSECRET@cdn.invalid/v.mp4?token=QUERYSECRET\n"
+                    )
+                    self.returncode = 2
+
+                def poll(self) -> int:
+                    return 2
+
+            runner = Aria2Downloader("aria2c")
+            with mock.patch("fanicon_archive.aria2.subprocess.Popen", return_value=_Proc206ThenTimeout()):
+                with self.assertRaises(Aria2Error) as ctx:
+                    runner.download_to_part("https://cdn.invalid/v.mp4", part)
+            self.assertIsNone(ctx.exception.http_status)
+            self.assertNotIn("TOPSECRET", str(ctx.exception))
+            self.assertNotIn("QUERYSECRET", str(ctx.exception))
+
+            # 4) Interruptible semaphore wait responds promptly to cancel
+            fake_bin = tmp / "aria2c.exe"
+            fake_bin.write_bytes(b"stub")
+            db = Database(tmp / "s.db", tool_root=tmp)
+            cancel = CancelToken()
+            store = MediaStore(
+                {
+                    "_root": str(tmp),
+                    "media_dir": str(tmp / "media"),
+                    "download": {
+                        "aria2": {"enabled": True, "path": str(fake_bin), "mode": "auto", "max_concurrent": 1}
+                    },
+                },
+                db,
+                requests.Session(),
+                cancel=cancel,
+            )
+            assert store._aria2_sem is not None
+            store._aria2_sem.acquire()  # hold the sole slot
+
+            def _cancel_later() -> None:
+                time.sleep(0.15)
+                cancel.cancel()
+
+            threading.Thread(target=_cancel_later, daemon=True).start()
+            t0 = time.monotonic()
+            try:
+                with self.assertRaises(InterruptedError):
+                    store._download_aria2("https://cdn.invalid/v.mp4", tmp / "media" / "v.mp4")
+            finally:
+                store._aria2_sem.release()
+                db.close()
+            self.assertLess(time.monotonic() - t0, 2.0)
+
+            # 5) Syncer progress wrapper ignores item-level heartbeats lacking job_done
+            from fanicon_archive.sync import Syncer
+
+            emitted: list[dict] = []
+            db2 = Database(tmp / "s2.db", tool_root=tmp)
+            try:
+                fake_client = mock.MagicMock()
+                fake_client.session = requests.Session()
+                s_cfg = {"_root": str(tmp), "media_dir": str(tmp / "media"), "sync": {}, "download": {}}
+                s_store = MediaStore(s_cfg, db2, fake_client.session)
+                syncer = Syncer(
+                    s_cfg,
+                    fake_client,
+                    db2,
+                    s_store,
+                    on_progress=lambda ev: emitted.append(ev),
+                )
+
+                def _fake_download_many(jobs, label="download"):
+                    # Emit batch progress 5/10, then an aria2 item heartbeat (no job_done)
+                    syncer.store.on_progress({"job_done": 5, "job_total": 10, "label": label})
+                    syncer.store.on_progress({"url": "https://x/v.mp4", "percent_item": 40, "speed": "5MiB"})
+                    return {"total": 10, "ok": 10, "skip": 0, "fail": 0}
+
+                with mock.patch.object(syncer.store, "download_many", side_effect=_fake_download_many):
+                    syncer._download_all([{"url": "https://x/v.mp4"}] * 10)
+                dl_events = [e for e in emitted if e.get("phase") == "download"]
+                self.assertEqual([e["job_done"] for e in dl_events], [5])
+                self.assertGreater(dl_events[0]["percent"], 50)
+            finally:
+                db2.close()
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 

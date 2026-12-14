@@ -31,6 +31,7 @@ from .util import (
     ensure_dir,
     ext_from_url,
     filename_from_url,
+    redact_url,
     resolve_under_root,
     safe_name,
     to_rel_under_root,
@@ -187,11 +188,14 @@ class MediaStore:
         self._aria2_sem: threading.Semaphore | None = None
         if self.aria2_enabled and self.aria2_mode != "off":
             if self.aria2_bin:
-                a2_conc = max(1, min(8, int(a2_cfg.get("max_concurrent") or 2)))
+                try:
+                    a2_conc = max(1, min(8, int(a2_cfg.get("max_concurrent") or 2)))
+                except (TypeError, ValueError):
+                    a2_conc = 2
                 self._aria2 = Aria2Downloader(
                     self.aria2_bin,
-                    split=int(a2_cfg.get("split") or 4),
-                    max_connection_per_server=int(a2_cfg.get("max_connection_per_server") or 4),
+                    split=a2_cfg.get("split") or 4,
+                    max_connection_per_server=a2_cfg.get("max_connection_per_server") or 4,
                     min_split_size=str(a2_cfg.get("min_split_size") or "1M"),
                     max_overall_download_limit=str(a2_cfg.get("max_overall_download_limit") or "0"),
                     timeout_sec=self.timeout,
@@ -569,7 +573,7 @@ class MediaStore:
                     except Aria2Error as e:
                         last_err = str(e)
                         where = "proxy" if use_proxy else "direct"
-                        log.warning("aria2 fail attempt=%s (%s) %s: %s", attempt, where, url, e)
+                        log.warning("aria2 fail attempt=%s (%s) %s: %s", attempt, where, redact_url(url), e)
                         if e.permanent:
                             part = dest.with_suffix(dest.suffix + ".part")
                             ctrl = aria2_control_path(part)
@@ -629,6 +633,16 @@ class MediaStore:
                         self.db.mark_media(fp, source, str(ref_id), status=cancel_status, error="用户取消")
                         self._thread_state.last_outcome = "cancelled"
                         raise
+                    except requests.HTTPError as e:
+                        last_err = str(e)
+                        code = e.response.status_code if e.response is not None else None
+                        log.warning("http fallback fail %s: %s", dest.name, e)
+                        if code in {403, 404, 410}:
+                            part = dest.with_suffix(dest.suffix + ".part")
+                            part.unlink(missing_ok=True)
+                            part.with_name(part.name + ".etag").unlink(missing_ok=True)
+                            self._untrack_partial(part)
+                            break
                     except Exception as e:
                         last_err = str(e)
                         log.warning("http fallback fail %s: %s", dest.name, e)
@@ -776,7 +790,10 @@ class MediaStore:
         self._track_partial(ctrl)
         want_proxy = self.media_via_proxy if use_proxy is None else bool(use_proxy)
         proxy_url = str((self.cfg.get("proxy") or {}).get("url") or "").strip() if want_proxy else ""
-        with self._aria2_sem:
+        # Interruptible semaphore acquisition so waiting workers respond immediately to cancel.
+        while not self._aria2_sem.acquire(timeout=0.2):
+            self.cancel.check()
+        try:
             self._aria2.download_to_part(
                 url,
                 tmp,
@@ -787,6 +804,8 @@ class MediaStore:
                 on_progress=self.on_progress,
                 display_name=dest.name,
             )
+        finally:
+            self._aria2_sem.release()
         size = tmp.stat().st_size if tmp.exists() else 0
         if size <= 0:
             raise RuntimeError("empty body from aria2")

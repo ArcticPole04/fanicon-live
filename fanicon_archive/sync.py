@@ -231,6 +231,10 @@ class Syncer:
         )
 
         def _wrap(p: dict[str, Any]) -> None:
+            # Ignore per-file byte/speed heartbeats that lack batch job counters
+            # so the global progress bar never jumps backward to 0/total.
+            if "job_done" not in p:
+                return
             d = int(p.get("job_done") or 0)
             t = int(p.get("job_total") or total) or total
             # 扫描占 0–8%，下载占 8–100%

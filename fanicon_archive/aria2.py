@@ -35,12 +35,17 @@ log = logging.getLogger("fanicon.aria2")
 
 ProgressCb = Callable[[dict[str, Any]], None]
 
-_LIMIT_RE = re.compile(r"^\d+[KMGkmg]?$")
-_STATUS_RE = re.compile(r"status=(\d{3})|HTTP(?:/\d(?:\.\d)?)?\s+(\d{3})", re.IGNORECASE)
+_SIZE_RE = re.compile(r"^(\d+)([KMGkmg])?$")
+_URL_IN_TEXT_RE = re.compile(r"https?://[^\s'\"<>|]+", re.IGNORECASE)
+# Match only 4xx/5xx error status codes so normal HTTP 200/206 lines never mask failures.
+_STATUS_RE = re.compile(r"status=([45]\d{2})\b|HTTP(?:/\d(?:\.\d)?)?\s+([45]\d{2})\b", re.IGNORECASE)
 _PROGRESS_RE = re.compile(
     r"\[#[^\s]+\s+([\d.]+(?:B|KiB|MiB|GiB))/([\d.]+(?:B|KiB|MiB|GiB))\((\d+)%\).*?DL:([\d.]+(?:B|KiB|MiB|GiB))",
     re.IGNORECASE,
 )
+
+_MIN_SPLIT_BYTES = 1024 * 1024          # aria2c hard lower bound: 1M
+_MAX_SPLIT_BYTES = 1024 * 1024 * 1024   # aria2c hard upper bound: 1G
 
 # File extensions that benefit most from multi-connection split downloads.
 LARGE_MEDIA_EXTS = frozenset({".mp4", ".mov", ".m4v", ".mkv", ".webm", ".avi", ".zip", ".rar", ".7z"})
@@ -81,6 +86,49 @@ def _hidden_kwargs() -> dict[str, Any]:
 def _clean_single_line(val: str) -> str:
     """Strip CR/LF to prevent --input-file directive injection."""
     return str(val or "").replace("\r", "").replace("\n", "").strip()
+
+
+def _parse_size_bytes(val: Any) -> int | None:
+    s = _clean_single_line(str(val or ""))
+    m = _SIZE_RE.match(s)
+    if not m:
+        return None
+    n = int(m.group(1))
+    unit = (m.group(2) or "").upper()
+    mult = {"": 1, "K": 1024, "M": 1024 * 1024, "G": 1024 * 1024 * 1024}[unit]
+    return n * mult
+
+
+def normalize_min_split_size(val: Any) -> str:
+    """Normalize --min-split-size into aria2c's accepted [1M, 1G] range (avoids rc=28)."""
+    raw_bytes = _parse_size_bytes(val)
+    if raw_bytes is None:
+        return "1M"
+    clamped = max(_MIN_SPLIT_BYTES, min(_MAX_SPLIT_BYTES, raw_bytes))
+    if clamped % (1024 * 1024) == 0:
+        return f"{clamped // (1024 * 1024)}M"
+    return str(clamped)
+
+
+def normalize_speed_limit(val: Any) -> str:
+    """Normalize --max-overall-download-limit into aria2c's accepted units (0 / K / M / bytes).
+
+    aria2c rejects 'G' suffix on --max-overall-download-limit with rc=28, so values
+    like '1G' are converted to '1024M'.
+    """
+    raw_bytes = _parse_size_bytes(val)
+    if raw_bytes is None or raw_bytes <= 0:
+        return "0"
+    if raw_bytes % (1024 * 1024) == 0:
+        return f"{raw_bytes // (1024 * 1024)}M"
+    if raw_bytes % 1024 == 0:
+        return f"{raw_bytes // 1024}K"
+    return str(raw_bytes)
+
+
+def _redact_text(text: str) -> str:
+    """Redact any HTTP(S) URLs (credentials/query tokens) embedded in aria2 output."""
+    return _URL_IN_TEXT_RE.sub(lambda m: redact_url(m.group(0)), text)
 
 
 def find_aria2(cfg: dict[str, Any] | None = None) -> str | None:
@@ -199,12 +247,12 @@ def build_input_manifest(
     safe_out = _clean_single_line(out_name)
     if not safe_dir or not safe_out:
         raise Aria2Error("empty output path for aria2", permanent=True)
+    if "/" in safe_out or "\\" in safe_out or safe_out in {".", ".."} or Path(safe_out).name != safe_out:
+        raise Aria2Error(f"unsafe output filename for aria2: {safe_out!r}", permanent=True)
 
     eff_split = max(1, min(16, int(split)))
     eff_conn = max(1, min(16, int(max_conn)))
-    eff_min_split = _clean_single_line(min_split_size) or "1M"
-    if not _LIMIT_RE.match(eff_min_split):
-        eff_min_split = "1M"
+    eff_min_split = normalize_min_split_size(min_split_size)
 
     lines = [
         url,
@@ -244,13 +292,20 @@ class Aria2Downloader:
         timeout_sec: int = 60,
     ) -> None:
         self.binary = str(binary)
-        self.split = max(1, min(16, int(split or 4)))
-        self.max_connection_per_server = max(1, min(16, int(max_connection_per_server or 4)))
-        ms = _clean_single_line(min_split_size) or "1M"
-        self.min_split_size = ms if _LIMIT_RE.match(ms) else "1M"
-        lim = _clean_single_line(max_overall_download_limit) or "0"
-        self.max_overall_download_limit = lim if _LIMIT_RE.match(lim) else "0"
-        self.timeout_sec = max(10, int(timeout_sec or 60))
+        try:
+            self.split = max(1, min(16, int(split or 4)))
+        except (TypeError, ValueError):
+            self.split = 4
+        try:
+            self.max_connection_per_server = max(1, min(16, int(max_connection_per_server or 4)))
+        except (TypeError, ValueError):
+            self.max_connection_per_server = 4
+        self.min_split_size = normalize_min_split_size(min_split_size)
+        self.max_overall_download_limit = normalize_speed_limit(max_overall_download_limit)
+        try:
+            self.timeout_sec = max(10, int(timeout_sec or 60))
+        except (TypeError, ValueError):
+            self.timeout_sec = 60
 
     def download_to_part(
         self,
@@ -419,10 +474,12 @@ class Aria2Downloader:
                         pass
 
             while proc.poll() is None:
-                if cancel is not None and cancel.is_cancelled():
-                    cancel.kill_child(proc)
-                    raise InterruptedError("用户取消")
-                time.sleep(0.15)
+                if cancel is not None:
+                    if cancel.wait(0.15):
+                        cancel.kill_child(proc)
+                        raise InterruptedError("用户取消")
+                else:
+                    time.sleep(0.15)
             rc = proc.returncode
         finally:
             if registered and cancel is not None:
@@ -463,7 +520,7 @@ class Aria2Downloader:
         if http_status is None and rc == 3:
             http_status = 404
         permanent = http_status in {403, 404, 410}
-        tail_msg = " | ".join(output_tail[-4:])[:400]
+        tail_msg = _redact_text(" | ".join(output_tail[-4:]))[:400]
         raise Aria2Error(
             f"aria2c failed rc={rc}"
             + (f" http={http_status}" if http_status else "")
