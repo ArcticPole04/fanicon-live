@@ -9,6 +9,34 @@
 
 > **免责声明**：本工具为非官方个人备份工具，仅用于备份自己已加入/已购买的 Fanicon 社区内容，不提供也不支持绕过付费墙；请勿公开传播他人内容，并遵守 Fanicon 服务条款及当地法律法规。
 
+<details>
+<summary>🌐 English Overview (Click to expand)</summary>
+
+**fanicon-live** is a personal local media archiver and real-time live stream recorder for Fanicon communities you have joined, featuring both a PySide6 desktop GUI and a CLI. Forked and extended from [xingruo72-jpg/fanicon-archive](https://github.com/xingruo72-jpg/fanicon-archive).
+
+- **Live Stream Watcher & Recorder**: Poll joined communities (`watch` / `record`), notify via Windows toast or Webhook (Telegram / Discord / Slack), record segmented `mpegts` chunks (`part_*.ts`), and losslessly remux to `mp4` with `ffmpeg`.
+- **Media Archiving**: Incremental/full sync for timeline (images, videos, live archives, voice), group chat, Talk, profiles, and topics with SQLite persistence, HTTP Range resume, and split proxy routing.
+- **Desktop GUI & Offline Export**: 7-tab PySide6 interface with system tray residency, scheduled auto-sync, offline HTML/Markdown archive export, local full-text search, and archive health checks (`doctor`).
+- **Quick Start (Windows)**: Download `FaniconArchive-v*-win64-with-ffmpeg.zip` from [GitHub Releases](https://github.com/ArcticPole04/fanicon-live/releases/latest) (includes `ffmpeg`), or run `install.bat` and `run_gui.bat` from source.
+
+*Unofficial tool for personal backup of joined/purchased content only. Does not bypass paywalls.*
+
+</details>
+
+<details>
+<summary>🌐 日本語概要 (クリックして展開)</summary>
+
+**fanicon-live** は、参加済みの Fanicon コミュニティ向けのローカルメディアアーカイブおよびライブ配信リアルタイム録画ツールです（PySide6 デスクトップ GUI / CLI 両対応）。[xingruo72-jpg/fanicon-archive](https://github.com/xingruo72-jpg/fanicon-archive) をフォークして機能拡張しています。
+
+- **ライブ監視・分割録画**: 参加コミュニティを定期巡回し（`watch` / `record`）、配信開始時に Windows 通知・Webhook（Telegram / Discord / Slack）でお知らせ。`mpegts` 分割録画と `ffmpeg` による無劣化 `mp4` 結合に対応。
+- **メディアアーカイブ**: タイムライン（画像・動画・ライブアーカイブ・ボイス）、グループチャット、Talk、プロフィール、トピックの差分／全量同期、HTTP Range レジューム、プロキシ振り分けに対応。
+- **GUI・オフライン出力**: システムトレイ常駐、自動定期同期、オフライン HTML / Markdown エクスポート、ローカル全文検索、アーカイブ診断（`doctor`）を搭載。
+- **クイックスタート（Windows）**: [GitHub Releases](https://github.com/ArcticPole04/fanicon-live/releases/latest) から `FaniconArchive-v*-win64-with-ffmpeg.zip`（`ffmpeg` 同梱）をダウンロードするか、ソースから `install.bat` → `run_gui.bat` を実行してください。
+
+*非公式の個人バックアップ専用ツールです。有料コンテンツの制限回避には対応していません。*
+
+</details>
+
 ---
 
 ## ✨ 核心功能
