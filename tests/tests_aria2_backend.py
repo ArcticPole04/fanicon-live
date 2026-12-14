@@ -381,6 +381,69 @@ class TestAria2Backend(unittest.TestCase):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
+    def test_aria2_cancel_race_and_broken_pipe_handling(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="fanicon_a2_race_"))
+        try:
+            part = tmp / "race.mp4.part"
+            closed_flag = {"stdin": False}
+
+            class _BrokenStdin:
+                def write(self, _s: str) -> int:
+                    raise BrokenPipeError("early exit")
+
+                def flush(self) -> None:
+                    pass
+
+                def close(self) -> None:
+                    closed_flag["stdin"] = True
+
+            class _EarlyExitProc:
+                def __init__(self, rc: int = 1) -> None:
+                    self.stdin = _BrokenStdin()
+                    self.stdout = io.StringIO("errorCode=22 status=502 Bad Gateway\n")
+                    self.returncode = rc
+
+                def poll(self) -> int:
+                    return self.returncode
+
+            runner = Aria2Downloader("aria2c")
+
+            # 1) BrokenPipeError on stdin.write -> structured Aria2Error (not raw OSError)
+            with mock.patch("fanicon_archive.aria2.subprocess.Popen", return_value=_EarlyExitProc(22)):
+                with self.assertRaises(Aria2Error) as ctx:
+                    runner.download_to_part("https://example.com/race.mp4", part)
+            self.assertEqual(ctx.exception.exit_code, 22)
+            self.assertEqual(ctx.exception.http_status, 502)
+            self.assertTrue(closed_flag["stdin"])
+
+            # 2) Cancel firing right at register(proc) -> raises InterruptedError (never RuntimeError)
+            closed_flag["stdin"] = False
+            cancel = CancelToken()
+            orig_reg = cancel.register
+
+            def _cancel_on_reg(proc) -> None:
+                cancel.cancel()
+                orig_reg(proc)
+
+            with mock.patch("fanicon_archive.aria2.subprocess.Popen", return_value=_EarlyExitProc(0)):
+                with mock.patch.object(cancel, "register", side_effect=_cancel_on_reg):
+                    with self.assertRaises(InterruptedError):
+                        runner.download_to_part("https://example.com/race.mp4", part, cancel=cancel)
+            self.assertTrue(closed_flag["stdin"])
+
+            # 3) Tab / leading whitespace in URL rejected
+            with self.assertRaises(Aria2Error):
+                build_input_manifest(
+                    url="https://example.com/a.mp4\thttps://evil.invalid/b.mp4",
+                    dest_dir=tmp,
+                    out_name="a.part",
+                    split=2,
+                    max_conn=2,
+                    min_split_size="1M",
+                )
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
     def test_gui_settings_aria2_roundtrip(self) -> None:
         tmp = Path(tempfile.mkdtemp(prefix="fanicon_a2_gui_"))
         orig_mw = mw.app_root

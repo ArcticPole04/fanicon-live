@@ -161,8 +161,12 @@ def cookies_for_url(session: requests.Session | None, url: str) -> str:
                 continue
             if getattr(c, "secure", False) and scheme != "https":
                 continue
+            is_exp = getattr(c, "is_expired", None)
+            if callable(is_exp) and is_exp():
+                continue
             cpath = getattr(c, "path", "/") or "/"
-            if not req_path.startswith(cpath):
+            cpath_norm = cpath.rstrip("/")
+            if cpath != "/" and req_path != cpath_norm and not req_path.startswith(cpath_norm + "/"):
                 continue
             name = _clean_single_line(getattr(c, "name", "") or "")
             val = _clean_single_line(getattr(c, "value", "") or "")
@@ -188,8 +192,8 @@ def build_input_manifest(
     parsed = urlparse(url)
     if parsed.scheme.lower() not in ("http", "https"):
         raise Aria2Error(f"unsupported URL scheme for aria2: {parsed.scheme!r}", permanent=True)
-    if "\r" in url or "\n" in url:
-        raise Aria2Error("invalid control character in URL", permanent=True)
+    if "\r" in url or "\n" in url or "\t" in url or url != url.strip():
+        raise Aria2Error("invalid control or whitespace character in URL", permanent=True)
 
     safe_dir = _clean_single_line(str(dest_dir))
     safe_out = _clean_single_line(out_name)
@@ -393,15 +397,21 @@ class Aria2Downloader:
                 pass
 
         t_out = threading.Thread(target=_read_output, daemon=True)
+        t_out_started = False
         try:
             if cancel is not None:
                 cancel.register(proc)
                 registered = True
             t_out.start()
+            t_out_started = True
             if proc.stdin is not None:
                 try:
                     proc.stdin.write(manifest)
                     proc.stdin.flush()
+                except OSError:
+                    # aria2c may have exited immediately or been killed on cancel;
+                    # let the post-exit check report InterruptedError or Aria2Error.
+                    pass
                 finally:
                     try:
                         proc.stdin.close()
@@ -429,12 +439,18 @@ class Aria2Downloader:
                             proc.kill()
                         except Exception:
                             pass
+            if proc.stdin is not None:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
             if proc.stdout is not None:
                 try:
                     proc.stdout.close()
                 except OSError:
                     pass
-            t_out.join(timeout=2.0)
+            if t_out_started:
+                t_out.join(timeout=2.0)
 
         if cancel is not None and cancel.is_cancelled():
             raise InterruptedError("用户取消")
