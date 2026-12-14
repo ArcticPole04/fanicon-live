@@ -621,6 +621,14 @@ class MediaStore:
             # Graceful fallback: if aria2 failed due to a non-permanent error, try built-in HTTP once.
             if use_aria2 and not permanent_err and not self.cancel.is_cancelled():
                 log.warning("aria2 failed for %s, falling back to built-in HTTP downloader", dest.name)
+                # Always wipe aria2's partial + sidecar before linear HTTP fallback so
+                # even a crash prior to .aria2 creation cannot leave a sparse .part.
+                part = dest.with_suffix(dest.suffix + ".part")
+                ctrl = aria2_control_path(part)
+                part.unlink(missing_ok=True)
+                ctrl.unlink(missing_ok=True)
+                part.with_name(part.name + ".etag").unlink(missing_ok=True)
+                self._untrack_partial(ctrl)
                 for use_proxy in modes:
                     try:
                         self.cancel.check()

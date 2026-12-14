@@ -1729,6 +1729,8 @@ class MainWindow(QMainWindow):
             "btn_aria2_browse",
             "btn_aria2_detect",
             "cmb_aria2_mode",
+            "w_aria2_split",
+            "w_aria2_conc",
             "sp_aria2_split",
             "sp_aria2_conc",
         ):

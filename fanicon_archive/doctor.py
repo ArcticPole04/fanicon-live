@@ -188,7 +188,12 @@ def scan_archive_health(db: Database, cfg: dict[str, Any]) -> DoctorReport:
                 continue
             for fn in filenames:
                 low = fn.lower()
-                if low.endswith(".part") or low.endswith(".part.mp4") or low.endswith(".tmp"):
+                if (
+                    low.endswith(".part")
+                    or low.endswith(".part.mp4")
+                    or low.endswith(".tmp")
+                    or low.endswith(".aria2")
+                ):
                     fp = cur_dir / fn
                     try:
                         sz = int(fp.stat().st_size)

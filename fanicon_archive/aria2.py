@@ -36,7 +36,7 @@ log = logging.getLogger("fanicon.aria2")
 ProgressCb = Callable[[dict[str, Any]], None]
 
 _SIZE_RE = re.compile(r"^(\d+)([KMGkmg])?$")
-_URL_IN_TEXT_RE = re.compile(r"https?://[^\s'\"<>|]+", re.IGNORECASE)
+_URL_IN_TEXT_RE = re.compile(r"[a-z][a-z0-9+.-]*://[^\s'\"<>|]+", re.IGNORECASE)
 # Match only 4xx/5xx error status codes so normal HTTP 200/206 lines never mask failures.
 _STATUS_RE = re.compile(r"status=([45]\d{2})\b|HTTP(?:/\d(?:\.\d)?)?\s+([45]\d{2})\b", re.IGNORECASE)
 _PROGRESS_RE = re.compile(
@@ -303,7 +303,7 @@ class Aria2Downloader:
         self.min_split_size = normalize_min_split_size(min_split_size)
         self.max_overall_download_limit = normalize_speed_limit(max_overall_download_limit)
         try:
-            self.timeout_sec = max(10, int(timeout_sec or 60))
+            self.timeout_sec = max(10, min(600, int(timeout_sec or 60)))
         except (TypeError, ValueError):
             self.timeout_sec = 60
 
@@ -494,20 +494,23 @@ class Aria2Downloader:
                     except Exception:
                         try:
                             proc.kill()
+                            proc.wait(timeout=1.0)
                         except Exception:
                             pass
             if proc.stdin is not None:
                 try:
                     proc.stdin.close()
-                except OSError:
+                except (OSError, ValueError):
                     pass
+            # Drain reader thread BEFORE closing stdout so buffered error/status lines
+            # printed right before fast exit are never truncated by ValueError.
+            if t_out_started:
+                t_out.join(timeout=2.0)
             if proc.stdout is not None:
                 try:
                     proc.stdout.close()
-                except OSError:
+                except (OSError, ValueError):
                     pass
-            if t_out_started:
-                t_out.join(timeout=2.0)
 
         if cancel is not None and cancel.is_cancelled():
             raise InterruptedError("用户取消")

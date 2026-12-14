@@ -24,7 +24,7 @@ if str(ROOT) not in sys.path:
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtWidgets import QApplication  # noqa: E402
+from PySide6.QtWidgets import QApplication, QPushButton  # noqa: E402
 
 import gui.main_window as mw  # noqa: E402
 import gui.paths as gp  # noqa: E402
@@ -466,9 +466,58 @@ class TestAria2Backend(unittest.TestCase):
         self.assertEqual(normalize_speed_limit("500K"), "500K")
         self.assertEqual(normalize_speed_limit("0"), "0")
         self.assertEqual(normalize_speed_limit("invalid"), "0")
+        # aria2c --timeout hard upper bound is 600
+        self.assertEqual(Aria2Downloader("aria2c", timeout_sec=1200).timeout_sec, 600)
+        self.assertEqual(Aria2Downloader("aria2c", timeout_sec=3).timeout_sec, 10)
 
         tmp = Path(tempfile.mkdtemp(prefix="fanicon_a2_p0_"))
         try:
+            # 1b) Delayed stdout lines on fast exit must be drained before stdout.close()
+            class _SlowStdout:
+                def __init__(self) -> None:
+                    self._closed = False
+                    self._lines = [
+                        "starting socks5://u:SOCKSSECRET@127.0.0.1:1080\n",
+                        "errorCode=22 status=403 Forbidden\n",
+                    ]
+                    self._idx = 0
+
+                def __iter__(self):
+                    return self
+
+                def __next__(self) -> str:
+                    if self._closed:
+                        raise ValueError("I/O operation on closed file")
+                    if self._idx >= len(self._lines):
+                        raise StopIteration
+                    if self._idx == 1:
+                        time.sleep(0.03)
+                        if self._closed:
+                            raise ValueError("I/O operation on closed file")
+                    val = self._lines[self._idx]
+                    self._idx += 1
+                    return val
+
+                def close(self) -> None:
+                    self._closed = True
+
+            class _FastExit403Proc:
+                def __init__(self) -> None:
+                    self.stdin = io.StringIO()
+                    self.stdout = _SlowStdout()
+                    self.returncode = 22
+
+                def poll(self) -> int:
+                    return 22
+
+            with mock.patch("fanicon_archive.aria2.subprocess.Popen", return_value=_FastExit403Proc()):
+                with self.assertRaises(Aria2Error) as ctx403:
+                    Aria2Downloader("aria2c").download_to_part(
+                        "https://cdn.invalid/forbidden.mp4", tmp / "f.mp4.part"
+                    )
+            self.assertEqual(ctx403.exception.http_status, 403)
+            self.assertTrue(ctx403.exception.permanent)
+            self.assertNotIn("SOCKSSECRET", str(ctx403.exception))
             # 2) Config tolerates invalid ints & normalizes enabled=true + mode=off
             cfg_path = tmp / "config.yaml"
             cfg_path.write_text(
@@ -593,6 +642,14 @@ class TestAria2Backend(unittest.TestCase):
             try:
                 self.assertFalse(win.chk_aria2_enabled.isChecked())
                 self.assertFalse(win.ed_aria2_path.isEnabled())
+                # Stepper +/- buttons must also be disabled when aria2 is off
+                orig_split = win.sp_aria2_split.value()
+                for wrap in (win.w_aria2_split, win.w_aria2_conc):
+                    self.assertFalse(wrap.isEnabled())
+                    for btn in wrap.findChildren(QPushButton):
+                        self.assertFalse(btn.isEnabled())
+                        btn.click()
+                self.assertEqual(win.sp_aria2_split.value(), orig_split)
 
                 win.chk_aria2_enabled.setChecked(True)
                 self.assertTrue(win.ed_aria2_path.isEnabled())
