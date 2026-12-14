@@ -222,4 +222,4 @@ py -3 run_tests.py --all
 
 - **隐私提醒**：切勿分享或提交 `config.yaml`、`session.json`、`cookies.txt`、`sqlite.db`、`media/`、`exports/` 与 `logs/`。
 - **上游致谢与开源许可**：本项目基于 [xingruo72-jpg/fanicon-archive](https://github.com/xingruo72-jpg/fanicon-archive) 演进并保留其完整 Git 提交历史。上游当前目录树未包含 `LICENSE` 文件（其初版 `README` 曾提及 MIT，后续提交中移除了该段）；本项目新增与修改代码采用 **GNU GPLv3**（详见 [LICENSE](./LICENSE) 与上游/第三方归属说明 [NOTICE](./NOTICE)），随完整版分发的 `ffmpeg` 亦各自遵循其 GPLv3 许可（见压缩包内 `FFMPEG-LICENSE.txt`）。
-- **AI 辅助开发**：本项目在扩展功能开发、测试编写与文档整理过程中使用了 AI 编程助手（Agent：DeepSeek Harness、Codex、Antigravity；模型：DeepSeek-V4.1-Flash、GPT-5.6 sol、GPT-6.1 sol、Gemini 4 Neon、Gemini 4 Hydrogen 等），所有改动均经维护者审核与测试验证。
+- **AI 辅助开发**：本项目在扩展功能开发、测试编写与文档整理过程中使用了 AI 编程助手（Agent：Antigravity、Codex、DeepSeek Harness；模型：GPT-6.3 Astra、Gemini 4 Neon、GPT-6.2 Sol、GPT-6.1 Sol、GPT-5.6 Sol、Gemini 4 Hydrogen、DeepSeek-V4.1-Flash 等），所有改动均经维护者审核与测试验证。
