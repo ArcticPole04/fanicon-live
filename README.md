@@ -5,14 +5,16 @@
 [![CI](https://github.com/ArcticPole04/fanicon-live/actions/workflows/ci.yml/badge.svg)](https://github.com/ArcticPole04/fanicon-live/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/ArcticPole04/fanicon-live)](https://github.com/ArcticPole04/fanicon-live/releases/latest)
 
-本项目基于 [xingruo72-jpg/fanicon-archive](https://github.com/xingruo72-jpg/fanicon-archive) 派生并持续扩展，补全了直播实时守望与分片录制、离线 HTML/Markdown 导出、本地全文检索、归档体检及桌面端托盘/定时同步等能力。
+> 📥 **Windows 开箱即用**：前往 [最新版 Releases](https://github.com/ArcticPole04/fanicon-live/releases/latest) 下载（新手选带 FFmpeg 的完整版；预编译版无需 Python）。
+
+本项目基于 [xingruo72-jpg/fanicon-archive](https://github.com/xingruo72-jpg/fanicon-archive) 演进，现独立维护并保留完整上游提交历史，补全了直播实时守望与分片录制、离线 HTML/Markdown 导出、本地全文检索、归档体检及桌面端托盘/定时同步等能力。
 
 > **免责声明**：本工具为非官方个人备份工具，仅用于备份自己已加入/已购买的 Fanicon 社区内容，不提供也不支持绕过付费墙；请勿公开传播他人内容，并遵守 Fanicon 服务条款及当地法律法规。
 
 <details>
 <summary>🌐 English Overview (Click to expand)</summary>
 
-**fanicon-live** is a personal local media archiver and real-time live stream recorder for Fanicon communities you have joined, featuring both a PySide6 desktop GUI and a CLI. Forked and extended from [xingruo72-jpg/fanicon-archive](https://github.com/xingruo72-jpg/fanicon-archive).
+**fanicon-live** is a personal local media archiver and real-time live stream recorder for Fanicon communities you have joined, featuring both a PySide6 desktop GUI and a CLI. Evolved from [xingruo72-jpg/fanicon-archive](https://github.com/xingruo72-jpg/fanicon-archive), now independently maintained with full upstream commit history preserved.
 
 - **Live Stream Watcher & Recorder**: Poll joined communities (`watch` / `record`), notify via Windows toast or Webhook (Telegram / Discord / Slack), record segmented `mpegts` chunks (`part_*.ts`), and losslessly remux to `mp4` with `ffmpeg`.
 - **Media Archiving**: Incremental/full sync for timeline (images, videos, live archives, voice), group chat, Talk, profiles, and topics with SQLite persistence, HTTP Range resume, and split proxy routing.
@@ -26,7 +28,7 @@
 <details>
 <summary>🌐 日本語概要 (クリックして展開)</summary>
 
-**fanicon-live** は、参加済みの Fanicon コミュニティ向けのローカルメディアアーカイブおよびライブ配信リアルタイム録画ツールです（PySide6 デスクトップ GUI / CLI 両対応）。[xingruo72-jpg/fanicon-archive](https://github.com/xingruo72-jpg/fanicon-archive) をフォークして機能拡張しています。
+**fanicon-live** は、参加済みの Fanicon コミュニティ向けのローカルメディアアーカイブおよびライブ配信リアルタイム録画ツールです（PySide6 デスクトップ GUI / CLI 両対応）。[xingruo72-jpg/fanicon-archive](https://github.com/xingruo72-jpg/fanicon-archive) をベースに発展し、現在は上流のコミット履歴を保持したまま独立してメンテナンスされています。
 
 - **ライブ監視・分割録画**: 参加コミュニティを定期巡回し（`watch` / `record`）、配信開始時に Windows 通知・Webhook（Telegram / Discord / Slack）でお知らせ。`mpegts` 分割録画と `ffmpeg` による無劣化 `mp4` 結合に対応。
 - **メディアアーカイブ**: タイムライン（画像・動画・ライブアーカイブ・ボイス）、グループチャット、Talk、プロフィール、トピックの差分／全量同期、HTTP Range レジューム、プロキシ振り分けに対応。
@@ -103,7 +105,7 @@ run_gui.bat
 
 ```powershell
 py -3 -m pip install -r requirements.txt
-Copy-Item config.example.yaml config.yaml
+if (-not (Test-Path config.yaml)) { Copy-Item config.example.yaml config.yaml }
 py -3 gui_main.py
 ```
 
@@ -219,5 +221,5 @@ py -3 run_tests.py --all
 ## 🔒 隐私、上游致谢与许可
 
 - **隐私提醒**：切勿分享或提交 `config.yaml`、`session.json`、`cookies.txt`、`sqlite.db`、`media/`、`exports/` 与 `logs/`。
-- **上游致谢与开源许可**：本项目 Fork 自 [xingruo72-jpg/fanicon-archive](https://github.com/xingruo72-jpg/fanicon-archive) 并保留其完整 Git 提交历史；原仓库未声明开源协议（License）。除上游原有复用代码外，本项目新增与修改代码均遵循与 `ffmpeg` 一致的 **GNU GPLv3** 协议，详见 [LICENSE](./LICENSE) 与第三方/上游归属声明 [NOTICE](./NOTICE)。
+- **上游致谢与开源许可**：本项目基于 [xingruo72-jpg/fanicon-archive](https://github.com/xingruo72-jpg/fanicon-archive) 演进并保留其完整 Git 提交历史。上游当前目录树未包含 `LICENSE` 文件（其初版 `README` 曾提及 MIT，后续提交中移除了该段）；本项目新增与修改代码采用 **GNU GPLv3**（详见 [LICENSE](./LICENSE) 与上游/第三方归属说明 [NOTICE](./NOTICE)），随完整版分发的 `ffmpeg` 亦各自遵循其 GPLv3 许可（见压缩包内 `FFMPEG-LICENSE.txt`）。
 - **AI 辅助开发**：本项目在扩展功能开发、测试编写与文档整理过程中使用了 AI 编程助手（Agent：DeepSeek Harness、Codex、Antigravity；模型：DeepSeek-V4.1-Flash、GPT-5.6 sol、GPT-6.1 sol、Gemini 4 Neon、Gemini 4 Hydrogen 等），所有改动均经维护者审核与测试验证。
