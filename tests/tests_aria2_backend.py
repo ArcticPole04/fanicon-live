@@ -228,23 +228,24 @@ class TestAria2Backend(unittest.TestCase):
                 },
             }
             store = MediaStore(cfg, db, requests.Session())
-            self.assertTrue(store._should_use_aria2(tmp / "media" / "v.mp4", "video"))
-            self.assertFalse(store._should_use_aria2(tmp / "media" / "p.jpg", "image"))
-            self.assertFalse(store._should_use_aria2(tmp / "media" / "a.m4a", "voice"))
-            self.assertFalse(store._should_use_aria2(tmp / "media" / "x.bin", "video"))
+            u_cdn = "https://storage.googleapis.com/bucket/item"
+            self.assertTrue(store._should_use_aria2(u_cdn, tmp / "media" / "v.mp4", "video"))
+            self.assertFalse(store._should_use_aria2(u_cdn, tmp / "media" / "p.jpg", "image"))
+            self.assertFalse(store._should_use_aria2(u_cdn, tmp / "media" / "a.m4a", "voice"))
+            self.assertFalse(store._should_use_aria2(u_cdn, tmp / "media" / "x.bin", "video"))
 
             # mode=always routes images too, but still leaves .bin to requests Content-Type sniffer
             cfg["download"]["aria2"]["mode"] = "always"
             store_all = MediaStore(cfg, db, requests.Session())
-            self.assertTrue(store_all._should_use_aria2(tmp / "media" / "p.jpg", "image"))
-            self.assertFalse(store_all._should_use_aria2(tmp / "media" / "x.bin", "image"))
+            self.assertTrue(store_all._should_use_aria2(u_cdn, tmp / "media" / "p.jpg", "image"))
+            self.assertFalse(store_all._should_use_aria2(u_cdn, tmp / "media" / "x.bin", "image"))
 
             # Missing aria2c degrades cleanly to built-in HTTP without error
             cfg["download"]["aria2"]["path"] = str(tmp / "nonexistent_aria2c.exe")
             with mock.patch("fanicon_archive.media.find_aria2", return_value=None):
                 store_missing = MediaStore(cfg, db, requests.Session())
             self.assertIsNone(store_missing._aria2)
-            self.assertFalse(store_missing._should_use_aria2(tmp / "media" / "v.mp4", "video"))
+            self.assertFalse(store_missing._should_use_aria2(u_cdn, tmp / "media" / "v.mp4", "video"))
             db.close()
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
@@ -271,7 +272,7 @@ class TestAria2Backend(unittest.TestCase):
             dest1.parent.mkdir(parents=True, exist_ok=True)
             part1 = dest1.with_suffix(".mp4.part")
             part1.write_bytes(payload[:1024])
-            self.assertFalse(store._should_use_aria2(dest1, "video"))
+            self.assertFalse(store._should_use_aria2(f"{base}/linear.mp4", dest1, "video"))
 
             # Case 2: sparse .part with .aria2 control file -> _download_http wipes both & fetches cleanly
             dest2 = tmp / "media" / "sparse.mp4"
@@ -727,6 +728,447 @@ class TestAria2Backend(unittest.TestCase):
             assert out is not None
             self.assertEqual(hashlib.sha256(out.read_bytes()).hexdigest(), expected_sha)
             self.assertFalse(aria2_control_path(out.with_suffix(".mp4.part")).exists())
+            db.close()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    # ------------------------------------------------------------------
+    # Top-5 subtle production-incident prevention tests
+    # ------------------------------------------------------------------
+
+    def test_prod_scenario_1_no_cookie_leak_across_302_redirect(self) -> None:
+        """Scenario 1: Auth-bearing URL redirecting 302 to external CDN must NEVER leak cookies."""
+        payload = b"MP4DATA" * 8192  # 56 KB
+        seen: dict[str, str | None] = {}
+
+        class _CdnHandler(BaseHTTPRequestHandler):
+            def log_message(self, *a) -> None:
+                pass
+
+            def do_GET(self) -> None:  # noqa: N802
+                seen["cdn_cookie"] = self.headers.get("Cookie")
+                self.send_response(200)
+                self.send_header("Content-Type", "video/mp4")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+        cdn_srv = ThreadingHTTPServer(("127.0.0.1", 0), _CdnHandler)
+        threading.Thread(target=cdn_srv.serve_forever, daemon=True).start()
+        # Use a distinct path outside the /auth cookie path (mirrors cross-origin CDN redirect).
+        cdn_url = f"http://127.0.0.1:{cdn_srv.server_address[1]}/public_cdn/clip.mp4"
+
+        class _OriginHandler(BaseHTTPRequestHandler):
+            def log_message(self, *a) -> None:
+                pass
+
+            def do_GET(self) -> None:  # noqa: N802
+                seen["origin_cookie"] = self.headers.get("Cookie")
+                self.send_response(302)
+                self.send_header("Location", cdn_url)
+                self.end_headers()
+
+        origin_srv = ThreadingHTTPServer(("127.0.0.1", 0), _OriginHandler)
+        threading.Thread(target=origin_srv.serve_forever, daemon=True).start()
+        origin_url = f"http://127.0.0.1:{origin_srv.server_address[1]}/auth/clip.mp4"
+
+        tmp = Path(tempfile.mkdtemp(prefix="fanicon_prod1_"))
+        try:
+            fake_bin = tmp / "aria2c.exe"
+            fake_bin.write_bytes(b"stub")
+            sess = requests.Session()
+            sess.cookies.set("fanicon_sid", "PROD_SECRET_COOKIE", domain="127.0.0.1", path="/auth")
+
+            db = Database(tmp / "p1.db", tool_root=tmp)
+            cfg = {
+                "_root": str(tmp),
+                "media_dir": str(tmp / "media"),
+                "download": {
+                    "aria2": {"enabled": True, "path": str(fake_bin), "mode": "always", "split": 4}
+                },
+            }
+            store = MediaStore(cfg, db, sess)
+            with mock.patch.object(
+                store._aria2, "download_to_part", side_effect=AssertionError("cookie URL must not use aria2")
+            ):
+                out = store.download(
+                    url=origin_url,
+                    fanclub_id=1,
+                    fanclub_name="Club",
+                    source="timeline",
+                    ref_id="p1",
+                    media_kind="video",
+                    bucket="timeline",
+                )
+            self.assertIsNotNone(out)
+            assert out is not None
+            self.assertEqual(out.read_bytes(), payload)
+            self.assertIn("PROD_SECRET_COOKIE", str(seen.get("origin_cookie") or ""))
+            self.assertIsNone(seen.get("cdn_cookie"))
+            db.close()
+        finally:
+            origin_srv.shutdown()
+            origin_srv.server_close()
+            cdn_srv.shutdown()
+            cdn_srv.server_close()
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_prod_scenario_2_concurrent_same_dest_and_cancel_cleanup_protects_live(self) -> None:
+        """Scenario 2: Same-destination race invokes aria2 once; cancel cleans .part/.aria2 but never _live/."""
+        payload = b"RACE" * 8192  # 32 KB
+        tmp = Path(tempfile.mkdtemp(prefix="fanicon_prod2_"))
+        try:
+            fake_bin = tmp / "aria2c.exe"
+            fake_bin.write_bytes(b"stub")
+            db = Database(tmp / "p2.db", tool_root=tmp)
+            cfg = {
+                "_root": str(tmp),
+                "media_dir": str(tmp / "media"),
+                "download": {
+                    "aria2": {"enabled": True, "path": str(fake_bin), "mode": "auto", "split": 4}
+                },
+            }
+            store = MediaStore(cfg, db, requests.Session())
+
+            aria2_calls = 0
+            call_lock = threading.Lock()
+            entered = threading.Event()
+            release = threading.Event()
+
+            def _slow_aria2(url, part_path, **kwargs):
+                nonlocal aria2_calls
+                with call_lock:
+                    aria2_calls += 1
+                entered.set()
+                release.wait(timeout=3.0)
+                part_path.write_bytes(payload)
+                return part_path
+
+            results: list[Path | None] = []
+            with mock.patch.object(store._aria2, "download_to_part", side_effect=_slow_aria2):
+                def _worker(ref_id: str) -> None:
+                    # Both resolve to the exact same dest path
+                    p = store.download(
+                        url="https://cdn.invalid/shared.mp4",
+                        fanclub_id=1,
+                        fanclub_name="Club",
+                        source="timeline",
+                        ref_id=ref_id,
+                        media_kind="video",
+                        bucket="timeline",
+                    )
+                    results.append(p)
+
+                t1 = threading.Thread(target=_worker, args=("same",))
+                t2 = threading.Thread(target=_worker, args=("same",))
+                t1.start()
+                self.assertTrue(entered.wait(timeout=3.0))
+                t2.start()
+                time.sleep(0.1)
+                release.set()
+                t1.join(timeout=5.0)
+                t2.join(timeout=5.0)
+
+            self.assertEqual(aria2_calls, 1)
+            self.assertEqual(len([r for r in results if r is not None]), 2)
+
+            # Part B: cleanup_incomplete deletes tracked .part + .part.aria2, never _live/
+            live_part = tmp / "media" / "_live" / "session1" / "part_0000.ts"
+            live_part.parent.mkdir(parents=True, exist_ok=True)
+            live_part.write_bytes(b"LIVE_TS")
+            http_part = tmp / "media" / "Club" / "aborted.mp4.part"
+            http_ctrl = aria2_control_path(http_part)
+            http_part.parent.mkdir(parents=True, exist_ok=True)
+            http_part.write_bytes(b"HALF")
+            http_ctrl.write_bytes(b"CTRL")
+            store._track_partial(http_part)
+            store._track_partial(http_ctrl)
+            store._track_partial(live_part)
+
+            removed = store.cleanup_incomplete()
+            self.assertEqual(removed, 2)
+            self.assertFalse(http_part.exists())
+            self.assertFalse(http_ctrl.exists())
+            self.assertTrue(live_part.exists())
+            db.close()
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_prod_scenario_3_rejects_200_ok_html_error_and_m3u8_masquerade(self) -> None:
+        """Scenario 3: HTTP 200 OK returning 32KB HTML error page or #EXTM3U must NOT be saved as ok .mp4."""
+        html_fake = b"<!DOCTYPE html><html><body>Rate Limited</body></html>" + (b" " * 32768)
+        m3u8_fake = b"#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:2.0,\nseg0.ts\n"
+        tmp = Path(tempfile.mkdtemp(prefix="fanicon_prod3_"))
+        try:
+            fake_bin = tmp / "aria2c.exe"
+            fake_bin.write_bytes(b"stub")
+            db = Database(tmp / "p3.db", tool_root=tmp)
+            cfg = {
+                "_root": str(tmp),
+                "media_dir": str(tmp / "media"),
+                "download": {
+                    "max_retries": 1,
+                    "aria2": {"enabled": True, "path": str(fake_bin), "mode": "auto", "split": 4},
+                },
+            }
+            store = MediaStore(cfg, db, requests.Session())
+
+            # 3A: 32KB HTML masquerading as .mp4 (> MIN_MP4_BYTES!)
+            def _write_html(url, part_path, **kwargs):
+                part_path.write_bytes(html_fake)
+                return part_path
+
+            with mock.patch.object(store._aria2, "download_to_part", side_effect=_write_html), \
+                 mock.patch.object(store, "_download_http", side_effect=RuntimeError("http also html")):
+                res_html = store.download(
+                    url="https://cdn.invalid/rate_limited.mp4",
+                    fanclub_id=1,
+                    fanclub_name="Club",
+                    source="timeline",
+                    ref_id="h1",
+                    media_kind="video",
+                    bucket="timeline",
+                )
+            self.assertIsNone(res_html)
+            row_h = db.fetchone("SELECT status FROM media_files WHERE ref_id='h1'")
+            self.assertEqual(row_h["status"], "fail")
+
+            # 3B: #EXTM3U playlist returned on non-HLS URL -> permanent error, no HTTP fallback
+            def _write_m3u8(url, part_path, **kwargs):
+                part_path.write_bytes(m3u8_fake)
+                return part_path
+
+            with mock.patch.object(store._aria2, "download_to_part", side_effect=_write_m3u8), \
+                 mock.patch.object(store, "_download_http") as m_http:
+                res_m3u8 = store.download(
+                    url="https://cdn.invalid/fake_video.mp4",
+                    fanclub_id=1,
+                    fanclub_name="Club",
+                    source="timeline",
+                    ref_id="m1",
+                    media_kind="video",
+                    bucket="timeline",
+                )
+            self.assertIsNone(res_m3u8)
+            m_http.assert_not_called()
+            row_m = db.fetchone("SELECT status FROM media_files WHERE ref_id='m1'")
+            self.assertEqual(row_m["status"], "fail")
+            db.close()
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_prod_scenario_4_mixed_batch_semaphore_cap_and_exact_db_accounting(self) -> None:
+        """Scenario 4: Mixed images+videos batch enforces aria2 max_concurrent<=2 and exact ok/fail/DB stats."""
+        img_bytes = b"\xff\xd8\xff\xe0" + (b"I" * 2048)
+        vid_bytes = b"\x00\x00\x00\x18ftypmp42" + (b"V" * 32768)
+
+        class _MixHandler(BaseHTTPRequestHandler):
+            def log_message(self, *a) -> None:
+                pass
+
+            def do_GET(self) -> None:  # noqa: N802
+                if self.path.endswith(".jpg"):
+                    body = img_bytes
+                else:
+                    body = vid_bytes
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _MixHandler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+
+        tmp = Path(tempfile.mkdtemp(prefix="fanicon_prod4_"))
+        try:
+            fake_bin = tmp / "aria2c.exe"
+            fake_bin.write_bytes(b"stub")
+            db = Database(tmp / "p4.db", tool_root=tmp)
+            cfg = {
+                "_root": str(tmp),
+                "media_dir": str(tmp / "media"),
+                "download": {
+                    "workers": 4,
+                    "max_retries": 1,
+                    "aria2": {
+                        "enabled": True,
+                        "path": str(fake_bin),
+                        "mode": "auto",
+                        "max_concurrent": 2,
+                        "split": 4,
+                    },
+                },
+            }
+            store = MediaStore(cfg, db, requests.Session())
+
+            inflight = 0
+            peak_inflight = 0
+            stat_lock = threading.Lock()
+
+            def _mock_aria2(url, part_path, **kwargs):
+                nonlocal inflight, peak_inflight
+                with stat_lock:
+                    inflight += 1
+                    peak_inflight = max(peak_inflight, inflight)
+                try:
+                    time.sleep(0.08)
+                    if "v_404.mp4" in url:
+                        raise Aria2Error("not found", exit_code=3, http_status=404, permanent=True)
+                    if "v_fallback.mp4" in url:
+                        raise Aria2Error("transient reset", exit_code=2, permanent=False)
+                    part_path.write_bytes(vid_bytes)
+                    return part_path
+                finally:
+                    with stat_lock:
+                        inflight -= 1
+
+            jobs = [
+                {
+                    "url": f"{base}/img_{i}.jpg",
+                    "fanclub_id": 1,
+                    "fanclub_name": "Club",
+                    "source": "timeline",
+                    "ref_id": f"img_{i}",
+                    "media_kind": "image",
+                    "bucket": "timeline",
+                }
+                for i in range(4)
+            ] + [
+                {
+                    "url": f"{base}/{name}",
+                    "fanclub_id": 1,
+                    "fanclub_name": "Club",
+                    "source": "timeline",
+                    "ref_id": name,
+                    "media_kind": "video",
+                    "bucket": "timeline",
+                }
+                for name in ("v_ok1.mp4", "v_ok2.mp4", "v_404.mp4", "v_fallback.mp4")
+            ]
+
+            with mock.patch.object(store._aria2, "download_to_part", side_effect=_mock_aria2):
+                stats = store.download_many(jobs, label="mixed-prod")
+
+            self.assertLessEqual(peak_inflight, 2)
+            self.assertEqual(stats["total"], 8)
+            self.assertEqual(stats["ok"], 7)
+            self.assertEqual(stats["fail"], 1)
+            self.assertEqual(stats["skip"], 0)
+            pending_cnt = db.fetchone("SELECT COUNT(*) FROM media_files WHERE status='pending'")[0]
+            ok_cnt = db.fetchone("SELECT COUNT(*) FROM media_files WHERE status='ok'")[0]
+            fail_cnt = db.fetchone("SELECT COUNT(*) FROM media_files WHERE status='fail'")[0]
+            self.assertEqual(pending_cnt, 0)
+            self.assertEqual(ok_cnt, 7)
+            self.assertEqual(fail_cnt, 1)
+            db.close()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_prod_scenario_5_cross_engine_resume_integrity_no_sparse_corruption(self) -> None:
+        """Scenario 5: Switching requests<->aria2 mid-file preserves byte-exact SHA-256 without sparse holes."""
+        payload = os.urandom(96 * 1024)  # 96 KB (> MIN_MP4_BYTES)
+        expected_sha = hashlib.sha256(payload).hexdigest()
+        range_headers_seen: list[str | None] = []
+
+        class _RangeTrackHandler(BaseHTTPRequestHandler):
+            def log_message(self, *a) -> None:
+                pass
+
+            def do_GET(self) -> None:  # noqa: N802
+                rng = self.headers.get("Range")
+                range_headers_seen.append(rng)
+                total = len(payload)
+                if rng and rng.startswith("bytes="):
+                    start_s, end_s = rng[6:].split("-", 1)
+                    start = int(start_s) if start_s else 0
+                    end = int(end_s) if end_s else total - 1
+                    chunk = payload[start : end + 1]
+                    self.send_response(206)
+                    self.send_header("Accept-Ranges", "bytes")
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
+                    self.send_header("Content-Length", str(len(chunk)))
+                    self.end_headers()
+                    self.wfile.write(chunk)
+                    return
+                self.send_response(200)
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Length", str(total))
+                self.end_headers()
+                self.wfile.write(payload)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _RangeTrackHandler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+
+        tmp = Path(tempfile.mkdtemp(prefix="fanicon_prod5_"))
+        try:
+            fake_bin = tmp / "aria2c.exe"
+            fake_bin.write_bytes(b"stub")
+            db = Database(tmp / "p5.db", tool_root=tmp)
+            cfg = {
+                "_root": str(tmp),
+                "media_dir": str(tmp / "media"),
+                "download": {
+                    "max_retries": 1,
+                    "aria2": {"enabled": True, "path": str(fake_bin), "mode": "auto", "split": 4},
+                },
+            }
+            store = MediaStore(cfg, db, requests.Session())
+
+            # 5A: requests left first half as linear .part (no .aria2) -> aria2 enabled still resumes via HTTP 206
+            url_a = f"{base}/resume_linear.mp4"
+            dest_a = store.target_path(
+                fanclub_name="Club", bucket="timeline", created_at=None, url=url_a, ref_id="s5a"
+            )
+            dest_a.parent.mkdir(parents=True, exist_ok=True)
+            half = len(payload) // 2
+            dest_a.with_suffix(".mp4.part").write_bytes(payload[:half])
+            with mock.patch.object(
+                store._aria2, "download_to_part", side_effect=AssertionError("should resume linear .part via HTTP")
+            ):
+                out_a = store.download(
+                    url=url_a,
+                    fanclub_id=1,
+                    fanclub_name="Club",
+                    source="timeline",
+                    ref_id="s5a",
+                    media_kind="video",
+                    bucket="timeline",
+                )
+            self.assertIsNotNone(out_a)
+            assert out_a is not None
+            self.assertEqual(hashlib.sha256(out_a.read_bytes()).hexdigest(), expected_sha)
+            self.assertIn(f"bytes={half}-", range_headers_seen)
+
+            # 5B: aria2 crashed leaving sparse-zero .part (even WITHOUT .aria2 sidecar!) -> HTTP fallback wipes & re-fetches full file cleanly
+            range_headers_seen.clear()
+            url_b = f"{base}/sparse_fallback.mp4"
+
+            def _crash_leaving_sparse(url, part_path, **kwargs):
+                # Write a corrupted sparse-zero buffer of half size without creating .aria2
+                part_path.write_bytes(b"\x00" * half)
+                raise Aria2Error("killed before control flush", exit_code=1, permanent=False)
+
+            with mock.patch.object(store._aria2, "download_to_part", side_effect=_crash_leaving_sparse):
+                out_b = store.download(
+                    url=url_b,
+                    fanclub_id=1,
+                    fanclub_name="Club",
+                    source="timeline",
+                    ref_id="s5b",
+                    media_kind="video",
+                    bucket="timeline",
+                )
+            self.assertIsNotNone(out_b)
+            assert out_b is not None
+            self.assertEqual(hashlib.sha256(out_b.read_bytes()).hexdigest(), expected_sha)
+            # Must have fetched from byte 0 (Range: None), NEVER resumed from offset=half!
+            self.assertEqual(range_headers_seen, [None])
             db.close()
         finally:
             srv.shutdown()

@@ -22,6 +22,7 @@ from .aria2 import (
     Aria2Downloader,
     Aria2Error,
     aria2_control_path,
+    cookies_for_url,
     find_aria2,
 )
 from .cancel import CancelToken
@@ -547,7 +548,7 @@ class MediaStore:
                 self._thread_state.last_outcome = "ok"
                 return dest
             modes = self._http_modes() if not hls else [None]
-            use_aria2 = (not hls) and self._should_use_aria2(dest, media_kind)
+            use_aria2 = (not hls) and self._should_use_aria2(url, dest, media_kind)
             permanent_err = False
             for attempt in range(1, self.retries + 1):
                 # Walk the routing modes before spending a retry: a proxy that
@@ -767,13 +768,18 @@ class MediaStore:
         log.info("%s done: %s", label, stats)
         return stats
 
-    def _should_use_aria2(self, dest: Path, media_kind: str) -> bool:
+    def _should_use_aria2(self, url: str, dest: Path, media_kind: str) -> bool:
         """Smart routing: use aria2 for large/video HTTP files while keeping small files on requests."""
         if self._aria2 is None or self.aria2_mode == "off":
             return False
         suffix = dest.suffix.lower()
         # Extensionless / .bin files need response Content-Type sniffing in _download_http.
         if suffix in {"", ".bin"}:
+            return False
+        # Never pass URLs requiring session cookies to aria2c: aria2 forwards static
+        # manifest headers verbatim across 302 redirects, which could leak fanicon.net
+        # auth cookies to third-party CDNs. requests.Session strips cookies cross-domain.
+        if cookies_for_url(self.session, url):
             return False
         # If a linear .part left by requests exists without an .aria2 control file,
         # let requests finish resuming it instead of discarding progress.
@@ -817,14 +823,33 @@ class MediaStore:
         size = tmp.stat().st_size if tmp.exists() else 0
         if size <= 0:
             raise RuntimeError("empty body from aria2")
-        if size < 20_000:
-            head = tmp.read_bytes()[:16] if tmp.exists() else b""
-            if head.startswith(b"#EXTM3U"):
-                tmp.unlink(missing_ok=True)
-                ctrl.unlink(missing_ok=True)
-                self._untrack_partial(tmp)
-                self._untrack_partial(ctrl)
-                raise Aria2Error("got m3u8 playlist via http path; use ffmpeg", permanent=True)
+        head = b""
+        try:
+            with tmp.open("rb") as fh:
+                head = fh.read(64)
+        except OSError:
+            head = b""
+        if size < 20_000 and head.startswith(b"#EXTM3U"):
+            tmp.unlink(missing_ok=True)
+            ctrl.unlink(missing_ok=True)
+            self._untrack_partial(tmp)
+            self._untrack_partial(ctrl)
+            raise Aria2Error("got m3u8 playlist via http path; use ffmpeg", permanent=True)
+        head_low = head.lstrip().lower()
+        if dest.suffix.lower() in {
+            ".mp4", ".mov", ".m4v", ".mkv", ".webm",
+            ".jpg", ".jpeg", ".png", ".gif", ".webp",
+            ".m4a", ".mp3", ".aac",
+        } and (
+            head_low.startswith(b"<!doctype html")
+            or head_low.startswith(b"<html")
+            or head_low.startswith(b"<?xml")
+        ):
+            tmp.unlink(missing_ok=True)
+            ctrl.unlink(missing_ok=True)
+            self._untrack_partial(tmp)
+            self._untrack_partial(ctrl)
+            raise RuntimeError(f"got HTML/XML error page instead of {dest.suffix} media")
         if dest.suffix.lower() == ".mp4" and size < MIN_MP4_BYTES:
             tmp.unlink(missing_ok=True)
             ctrl.unlink(missing_ok=True)
