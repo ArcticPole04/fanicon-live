@@ -142,6 +142,7 @@ Windows 下也可直接使用根目录批处理脚本：`login.bat`、`sync.bat`
 
 - **登录凭据**：支持 `fanicon_id` + `password`，或推荐使用浏览器导出的 `cookies_path: "./cookies.txt"`。Windows 上 `password`、`notify.webhook_token` 与 `session.json` 的登录态经 DPAPI 加密落盘（绑定当前用户；旧明文自动迁移，拷到别的电脑/账号需重新登录），非 Windows 或 Windows 加密不可用、单次加密失败时会回退明文，请留意保存提示及日志。
 - **代理分流（`proxy`）**：通过 `enabled`、`url` 以及 `for_api` / `for_media` / `for_live` 分别控制接口、图片媒体与直播流是否走代理。
+- **可选 aria2 下载加速（`download.aria2`）**：默认关闭；启用后自动探测 `bin/aria2c.exe`、系统 `PATH` 或指定路径，在 `auto` 模式下仅对非直播视频/大文件启用多线程分片加速（小图与语音继续走内置连接池，HLS 回放仍由 `ffmpeg` 负责），找不到 `aria2c` 或遇瞬时故障时自动无缝回退内置下载器。
 - **直播与通知（`live` / `notify`）**：配置轮询间隔 `poll_seconds`、单轮页数 `page_limit`、自动录制 `auto_record`、分片时长 `segment_seconds`、气泡通知 `toast` 及 Webhook（`webhook_url` / `webhook_token` / `webhook_chat_id`）。
 - **定时同步与日志（`auto_sync` / `logging`）**：配置后台定时增量同步周期 `interval_minutes`（15–1440 分钟）、录播时顺延 `pause_when_recording`，以及会话日志保留数量 `keep_sessions` 与单文件轮转上限 `max_mb`。
 - **外部工具**：若 `ffmpeg` 不在系统 `PATH` 中，可设置 `ffmpeg_path`（例如 `C:\ffmpeg\bin\ffmpeg.exe`）。

@@ -29,6 +29,18 @@ def apply_cfg_to_window(win: Any, cfg: dict[str, Any]) -> None:
     dl = cfg.get("download") or {}
     win.sp_workers.setValue(int(dl.get("workers") or 4))
     win.sp_live_workers.setValue(int(dl.get("live_workers") or 2))
+    a2 = dl.get("aria2") if isinstance(dl.get("aria2"), dict) else {}
+    if hasattr(win, "chk_aria2_enabled"):
+        enabled = bool(a2.get("enabled", False))
+        win.chk_aria2_enabled.setChecked(enabled)
+        win.ed_aria2_path.setText(str(a2.get("path") or ""))
+        mode_val = str(a2.get("mode") or "auto").strip().lower()
+        idx = win.cmb_aria2_mode.findData(mode_val)
+        win.cmb_aria2_mode.setCurrentIndex(idx if idx >= 0 else 0)
+        win.sp_aria2_split.setValue(max(1, min(16, int(a2.get("split") or 4))))
+        win.sp_aria2_conc.setValue(max(1, min(8, int(a2.get("max_concurrent") or 2))))
+        if hasattr(win, "_on_aria2_toggled"):
+            win._on_aria2_toggled(enabled)
 
     syn = cfg.get("sync") or {}
     win.chk_def_timeline.setChecked(bool(syn.get("timeline", True)))
@@ -117,6 +129,21 @@ def collect_cfg_from_window(win: Any, base_cfg: dict[str, Any]) -> dict[str, Any
     dl = dict(cfg.get("download") or {})
     dl["workers"] = int(win.sp_workers.value())
     dl["live_workers"] = int(win.sp_live_workers.value())
+    prev_a2 = dl.get("aria2") if isinstance(dl.get("aria2"), dict) else {}
+    if hasattr(win, "chk_aria2_enabled"):
+        split_v = max(1, min(16, int(win.sp_aria2_split.value())))
+        dl["aria2"] = {
+            "enabled": win.chk_aria2_enabled.isChecked(),
+            "path": win.ed_aria2_path.text().strip(),
+            "mode": str(win.cmb_aria2_mode.currentData() or "auto"),
+            "max_concurrent": max(1, min(8, int(win.sp_aria2_conc.value()))),
+            "split": split_v,
+            "max_connection_per_server": split_v,
+            "min_split_size": str(prev_a2.get("min_split_size") or "1M"),
+            "max_overall_download_limit": str(prev_a2.get("max_overall_download_limit") or "0"),
+        }
+    else:
+        dl["aria2"] = dict(prev_a2)
     cfg["download"] = dl
 
     cfg["live"] = {

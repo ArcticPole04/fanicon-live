@@ -1722,6 +1722,51 @@ class MainWindow(QMainWindow):
                 "未找到 ffmpeg（包括内置 bin/ 与 PATH）。\n请安装后重试，或点浏览选择 ffmpeg.exe。",
             )
 
+    def _on_aria2_toggled(self, checked: bool) -> None:
+        on = bool(checked)
+        for name in (
+            "ed_aria2_path",
+            "btn_aria2_browse",
+            "btn_aria2_detect",
+            "cmb_aria2_mode",
+            "sp_aria2_split",
+            "sp_aria2_conc",
+        ):
+            w = getattr(self, name, None)
+            if w is not None:
+                w.setEnabled(on)
+
+    def _browse_aria2(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "选择 aria2c.exe",
+            str(self.root),
+            "Executable (*.exe);;All (*.*)",
+        )
+        if path:
+            self.ed_aria2_path.setText(path)
+
+    def _detect_aria2(self) -> None:
+        from fanicon_archive.aria2 import find_aria2
+
+        probe_cfg = dict(self.cfg or {})
+        dl = dict(probe_cfg.get("download") or {})
+        a2 = dict(dl.get("aria2") or {})
+        a2["path"] = self.ed_aria2_path.text().strip()
+        dl["aria2"] = a2
+        probe_cfg["download"] = dl
+        found = find_aria2(probe_cfg) or shutil.which("aria2c")
+        if found:
+            self.ed_aria2_path.setText(found)
+            self._set_status(f"找到 aria2c: {found}")
+            QMessageBox.information(self, "aria2", f"已填入：\n{found}")
+        else:
+            QMessageBox.information(
+                self,
+                "aria2",
+                "未找到 aria2c（包括内置 bin/、PATH 与默认安装目录）。\n请安装 aria2 后重试，或点浏览选择 aria2c.exe。",
+            )
+
     # ------------------------------------------------------------------ tray & auto-sync
     def _load_prefs_into_ui(self) -> None:
         self.prefs = load_prefs(self.root)

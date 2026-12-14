@@ -236,6 +236,12 @@ def load_config(
     dl = data.get("download") or {}
     if not isinstance(dl, dict):
         dl = {}
+    a2_raw = dl.get("aria2") or {}
+    if not isinstance(a2_raw, dict):
+        a2_raw = {}
+    a2_mode = str(a2_raw.get("mode") or "auto").strip().lower()
+    if a2_mode not in {"auto", "always", "off"}:
+        a2_mode = "auto"
     data["download"] = {
         "skip_existing": bool(dl.get("skip_existing", True)),
         "timeout_sec": int(dl.get("timeout_sec") or 60),
@@ -247,6 +253,17 @@ def load_config(
         "live_workers": int(dl.get("live_workers") or 2),
         # 兼容旧字段；优先用 proxy.for_live
         "live_via_proxy": bool(dl.get("live_via_proxy", False)),
+        # 可选 aria2c 加速（仅非直播 HTTP 媒体）
+        "aria2": {
+            "enabled": bool(a2_raw.get("enabled", False)),
+            "path": str(a2_raw.get("path") or "").strip(),
+            "mode": a2_mode,
+            "max_concurrent": max(1, min(8, int(a2_raw.get("max_concurrent") or 2))),
+            "split": max(1, min(16, int(a2_raw.get("split") or 4))),
+            "max_connection_per_server": max(1, min(16, int(a2_raw.get("max_connection_per_server") or 4))),
+            "min_split_size": str(a2_raw.get("min_split_size") or "1M").strip() or "1M",
+            "max_overall_download_limit": str(a2_raw.get("max_overall_download_limit") or "0").strip() or "0",
+        },
     }
     live = data.get("live") or {}
     if not isinstance(live, dict):
@@ -424,6 +441,7 @@ def save_config(
     else:
         lines.append("fanclub_ids: []")
 
+    a2 = dl.get("aria2") if isinstance(dl.get("aria2"), dict) else {}
     lines += [
         "",
         "download:",
@@ -435,6 +453,15 @@ def save_config(
         f"  live_workers: {int(dl.get('live_workers') or 2)}",
         # Written back so a hand-edited legacy flag survives one GUI save.
         f"  live_via_proxy: {y_bool(dl.get('live_via_proxy', False))}",
+        "  aria2:",
+        f"    enabled: {y_bool(a2.get('enabled', False))}",
+        f"    path: {y_str(a2.get('path') or '')}",
+        f"    mode: {y_str(a2.get('mode') or 'auto')}",
+        f"    max_concurrent: {max(1, min(8, int(a2.get('max_concurrent') or 2)))}",
+        f"    split: {max(1, min(16, int(a2.get('split') or 4)))}",
+        f"    max_connection_per_server: {max(1, min(16, int(a2.get('max_connection_per_server') or 4)))}",
+        f"    min_split_size: {y_str(a2.get('min_split_size') or '1M')}",
+        f"    max_overall_download_limit: {y_str(a2.get('max_overall_download_limit') or '0')}",
         "",
         "live:",
         f"  poll_seconds: {int(live.get('poll_seconds') or 30)}",

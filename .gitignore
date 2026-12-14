@@ -46,6 +46,7 @@ desktop.ini
 *.log
 *.part
 *.part.mp4
+*.aria2
 
 # runtime lock / exports / test artifacts
 exports/

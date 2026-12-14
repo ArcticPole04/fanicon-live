@@ -5,6 +5,7 @@ from __future__ import annotations
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QCheckBox,
+    QComboBox,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -199,6 +200,54 @@ def build_settings_tab(win) -> QWidget:
     grid.addWidget(make_stepper(win.sp_live_workers), 1, 1)
     grid.setColumnStretch(2, 1)
     cd.addLayout(grid)
+
+    # optional aria2 accelerator
+    cd.addWidget(make_section_title("aria2 加速（可选，仅非直播 HTTP 媒体）"))
+    cd.addWidget(
+        make_hint(
+            "对直链视频等大文件启用多线程分片加速；默认「自动」模式下小图/语音仍走内置连接池，HLS 回放仍由 ffmpeg 负责。"
+        )
+    )
+    win.chk_aria2_enabled = QCheckBox("启用 aria2c 加速（找不到 aria2c 时自动回退内置下载器）")
+    win.chk_aria2_enabled.toggled.connect(win._on_aria2_toggled)
+    cd.addWidget(win.chk_aria2_enabled)
+
+    a2_path_row = QHBoxLayout()
+    win.ed_aria2_path = QLineEdit()
+    win.ed_aria2_path.setPlaceholderText("留空自动查找 bin/aria2c.exe 或 PATH 中的 aria2c")
+    win.ed_aria2_path.setMinimumHeight(36)
+    win.btn_aria2_browse = QPushButton("浏览…")
+    win.btn_aria2_browse.setObjectName("GhostBtn")
+    win.btn_aria2_browse.clicked.connect(win._browse_aria2)
+    win.btn_aria2_detect = QPushButton("检测 aria2")
+    win.btn_aria2_detect.setObjectName("GhostBtn")
+    win.btn_aria2_detect.clicked.connect(win._detect_aria2)
+    a2_path_row.addWidget(win.ed_aria2_path, 1)
+    a2_path_row.addWidget(win.btn_aria2_browse)
+    a2_path_row.addWidget(win.btn_aria2_detect)
+    cd.addLayout(a2_path_row)
+
+    a2_grid = QGridLayout()
+    a2_grid.setHorizontalSpacing(20)
+    a2_grid.setVerticalSpacing(10)
+    a2_grid.addWidget(QLabel("加速模式"), 0, 0)
+    win.cmb_aria2_mode = QComboBox()
+    win.cmb_aria2_mode.addItem("自动（仅视频/大文件，推荐）", "auto")
+    win.cmb_aria2_mode.addItem("全部非直播 HTTP 媒体", "always")
+    win.cmb_aria2_mode.setMinimumHeight(34)
+    a2_grid.addWidget(win.cmb_aria2_mode, 0, 1)
+
+    a2_grid.addWidget(QLabel("单文件分片数 split"), 1, 0)
+    win.sp_aria2_split = QSpinBox()
+    win.sp_aria2_split.setRange(1, 16)
+    a2_grid.addWidget(make_stepper(win.sp_aria2_split), 1, 1)
+
+    a2_grid.addWidget(QLabel("同时任务数 max_concurrent"), 2, 0)
+    win.sp_aria2_conc = QSpinBox()
+    win.sp_aria2_conc.setRange(1, 8)
+    a2_grid.addWidget(make_stepper(win.sp_aria2_conc), 2, 1)
+    a2_grid.setColumnStretch(2, 1)
+    cd.addLayout(a2_grid)
     lay.addWidget(card_d)
 
     # live recording

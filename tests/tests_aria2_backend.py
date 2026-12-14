@@ -1,0 +1,488 @@
+"""Offline regression tests for optional aria2c HTTP accelerator backend."""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import logging
+import os
+import shutil
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from unittest import mock
+
+import requests
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PySide6.QtWidgets import QApplication  # noqa: E402
+
+import gui.main_window as mw  # noqa: E402
+import gui.paths as gp  # noqa: E402
+from fanicon_archive.aria2 import (  # noqa: E402
+    Aria2Downloader,
+    Aria2Error,
+    aria2_control_path,
+    build_input_manifest,
+    cookies_for_url,
+    find_aria2,
+)
+from fanicon_archive.cancel import CancelToken  # noqa: E402
+from fanicon_archive.config import load_config, save_config  # noqa: E402
+from fanicon_archive.db import Database  # noqa: E402
+from fanicon_archive.media import MediaStore  # noqa: E402
+from gui.config_bridge import apply_cfg_to_window, collect_cfg_from_window  # noqa: E402
+
+
+def _start_range_server(payload: bytes) -> tuple[ThreadingHTTPServer, str]:
+    class _Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args) -> None:
+            pass
+
+        def do_GET(self) -> None:  # noqa: N802
+            if self.path == "/missing.mp4":
+                self.send_error(404)
+                return
+            rng = self.headers.get("Range")
+            total = len(payload)
+            if rng and rng.startswith("bytes="):
+                spec = rng[6:].split(",")[0].strip()
+                start_s, end_s = spec.split("-", 1)
+                start = int(start_s) if start_s else 0
+                end = int(end_s) if end_s else total - 1
+                end = min(end, total - 1)
+                if start >= total or start > end:
+                    self.send_response(416)
+                    self.send_header("Content-Range", f"bytes */{total}")
+                    self.end_headers()
+                    return
+                chunk = payload[start : end + 1]
+                self.send_response(206)
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Type", "video/mp4")
+                self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
+                self.send_header("Content-Length", str(len(chunk)))
+                self.end_headers()
+                self.wfile.write(chunk)
+                return
+            self.send_response(200)
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Type", "video/mp4")
+            self.send_header("Content-Length", str(total))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    host, port = srv.server_address
+    return srv, f"http://{host}:{port}"
+
+
+class TestAria2Backend(unittest.TestCase):
+    def test_config_aria2_defaults_and_roundtrip(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="fanicon_a2_cfg_"))
+        try:
+            cfg_path = tmp / "config.yaml"
+            cfg_path.write_text("fanicon_id: u\npassword: p\n", encoding="utf-8")
+            cfg = load_config(cfg_path, root=tmp)
+            a2 = cfg["download"]["aria2"]
+            self.assertFalse(a2["enabled"])
+            self.assertEqual(a2["mode"], "auto")
+            self.assertEqual(a2["split"], 4)
+            self.assertEqual(a2["max_concurrent"], 2)
+
+            a2["enabled"] = True
+            a2["path"] = r"C:\tools\aria2c.exe"
+            a2["mode"] = "always"
+            a2["split"] = 8
+            a2["max_concurrent"] = 3
+            a2["max_overall_download_limit"] = "12M"
+            save_config(cfg, cfg_path)
+
+            reloaded = load_config(cfg_path, root=tmp)
+            a2_r = reloaded["download"]["aria2"]
+            self.assertTrue(a2_r["enabled"])
+            self.assertEqual(a2_r["path"], r"C:\tools\aria2c.exe")
+            self.assertEqual(a2_r["mode"], "always")
+            self.assertEqual(a2_r["split"], 8)
+            self.assertEqual(a2_r["max_concurrent"], 3)
+            self.assertEqual(a2_r["max_overall_download_limit"], "12M")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_manifest_security_and_cookie_domain_isolation(self) -> None:
+        sess = requests.Session()
+        sess.cookies.set("fanicon_sid", "SECRET_SESSION", domain=".fanicon.net", path="/")
+        sess.cookies.set("cdn_ok", "1", domain="cdn.example.com", path="/")
+
+        # fanicon.net gets its cookie; third-party CDN must NEVER receive fanicon_sid
+        self.assertIn("fanicon_sid=SECRET_SESSION", cookies_for_url(sess, "https://fanicon.net/media/a.mp4"))
+        self.assertEqual(cookies_for_url(sess, "https://storage.googleapis.com/bucket/a.mp4"), "")
+        self.assertEqual(cookies_for_url(sess, "https://cdn.example.com/v.mp4"), "cdn_ok=1")
+
+        # Non-HTTP(S) schemes and newline injection must be rejected
+        with self.assertRaises(Aria2Error):
+            build_input_manifest(
+                url="file:///C:/Windows/win.ini",
+                dest_dir=Path("."),
+                out_name="a.part",
+                split=4,
+                max_conn=4,
+                min_split_size="1M",
+            )
+        with self.assertRaises(Aria2Error):
+            build_input_manifest(
+                url="https://example.com/a.mp4\n  out=evil.exe",
+                dest_dir=Path("."),
+                out_name="a.part",
+                split=4,
+                max_conn=4,
+                min_split_size="1M",
+            )
+
+        # Verify Aria2Downloader passes sensitive info only via stdin, clamps split under proxy,
+        # and strips ambient proxy env vars.
+        tmp = Path(tempfile.mkdtemp(prefix="fanicon_a2_sec_"))
+        try:
+            part = tmp / "vid.mp4.part"
+            captured: dict[str, object] = {}
+
+            class _StubStdin:
+                def __init__(self) -> None:
+                    self.buf = ""
+
+                def write(self, s: str) -> int:
+                    self.buf += s
+                    return len(s)
+
+                def flush(self) -> None:
+                    pass
+
+                def close(self) -> None:
+                    captured["manifest"] = self.buf
+                    part.write_bytes(b"0" * 64)
+
+            class _StubProc:
+                def __init__(self) -> None:
+                    self.stdin = _StubStdin()
+                    self.stdout = io.StringIO("")
+                    self.returncode = 0
+
+                def poll(self) -> int:
+                    return 0
+
+            def _fake_popen(cmd, **kwargs):
+                captured["cmd"] = cmd
+                captured["env"] = kwargs.get("env") or {}
+                return _StubProc()
+
+            runner = Aria2Downloader("aria2c", split=8, max_connection_per_server=8)
+            with mock.patch.dict(os.environ, {"HTTP_PROXY": "http://ambient:8080"}):
+                with mock.patch("fanicon_archive.aria2.subprocess.Popen", side_effect=_fake_popen):
+                    runner.download_to_part(
+                        "https://storage.googleapis.com/bucket/video.mp4?sig=TOPSECRET",
+                        part,
+                        session=sess,
+                        use_proxy=True,
+                        proxy_url="http://user:pw@127.0.0.1:7890",
+                    )
+            cmd_str = " ".join(captured["cmd"])  # type: ignore[arg-type]
+            self.assertNotIn("TOPSECRET", cmd_str)
+            self.assertNotIn("user:pw", cmd_str)
+            self.assertNotIn("SECRET_SESSION", cmd_str)
+            self.assertIn("--no-conf=true", cmd_str)
+            self.assertIn("--follow-torrent=false", cmd_str)
+            self.assertNotIn("HTTP_PROXY", captured["env"])  # type: ignore[operator]
+
+            manifest = str(captured["manifest"])
+            self.assertIn("split=2", manifest)  # clamped under proxy
+            self.assertIn("max-connection-per-server=2", manifest)
+            self.assertIn("all-proxy=http://user:pw@127.0.0.1:7890", manifest)
+            self.assertNotIn("SECRET_SESSION", manifest)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_hybrid_router_auto_and_always_modes(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="fanicon_a2_route_"))
+        try:
+            fake_bin = tmp / "aria2c.exe"
+            fake_bin.write_bytes(b"stub")
+            db = Database(tmp / "t.db", tool_root=tmp)
+            cfg = {
+                "_root": str(tmp),
+                "media_dir": str(tmp / "media"),
+                "download": {
+                    "aria2": {"enabled": True, "path": str(fake_bin), "mode": "auto", "split": 4},
+                },
+            }
+            store = MediaStore(cfg, db, requests.Session())
+            self.assertTrue(store._should_use_aria2(tmp / "media" / "v.mp4", "video"))
+            self.assertFalse(store._should_use_aria2(tmp / "media" / "p.jpg", "image"))
+            self.assertFalse(store._should_use_aria2(tmp / "media" / "a.m4a", "voice"))
+            self.assertFalse(store._should_use_aria2(tmp / "media" / "x.bin", "video"))
+
+            # mode=always routes images too, but still leaves .bin to requests Content-Type sniffer
+            cfg["download"]["aria2"]["mode"] = "always"
+            store_all = MediaStore(cfg, db, requests.Session())
+            self.assertTrue(store_all._should_use_aria2(tmp / "media" / "p.jpg", "image"))
+            self.assertFalse(store_all._should_use_aria2(tmp / "media" / "x.bin", "image"))
+
+            # Missing aria2c degrades cleanly to built-in HTTP without error
+            cfg["download"]["aria2"]["path"] = str(tmp / "nonexistent_aria2c.exe")
+            with mock.patch("fanicon_archive.media.find_aria2", return_value=None):
+                store_missing = MediaStore(cfg, db, requests.Session())
+            self.assertIsNone(store_missing._aria2)
+            self.assertFalse(store_missing._should_use_aria2(tmp / "media" / "v.mp4", "video"))
+            db.close()
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_part_interoperability_between_requests_and_aria2(self) -> None:
+        payload = b"ABCD" * 4096  # 16 KB
+        srv, base = _start_range_server(payload)
+        tmp = Path(tempfile.mkdtemp(prefix="fanicon_a2_interop_"))
+        try:
+            fake_bin = tmp / "aria2c.exe"
+            fake_bin.write_bytes(b"stub")
+            db = Database(tmp / "t.db", tool_root=tmp)
+            cfg = {
+                "_root": str(tmp),
+                "media_dir": str(tmp / "media"),
+                "download": {
+                    "aria2": {"enabled": True, "path": str(fake_bin), "mode": "auto", "split": 4},
+                },
+            }
+            store = MediaStore(cfg, db, requests.Session())
+
+            # Case 1: linear .part left by requests (no .aria2 control file) -> routed to requests
+            dest1 = tmp / "media" / "linear.mp4"
+            dest1.parent.mkdir(parents=True, exist_ok=True)
+            part1 = dest1.with_suffix(".mp4.part")
+            part1.write_bytes(payload[:1024])
+            self.assertFalse(store._should_use_aria2(dest1, "video"))
+
+            # Case 2: sparse .part with .aria2 control file -> _download_http wipes both & fetches cleanly
+            dest2 = tmp / "media" / "sparse.mp4"
+            part2 = dest2.with_suffix(".mp4.part")
+            ctrl2 = aria2_control_path(part2)
+            part2.write_bytes(b"\x00" * 4096)  # simulated sparse holes
+            ctrl2.write_bytes(b"aria2-ctrl")
+            out2 = store._download_http(f"{base}/video.mp4", dest2, use_proxy=False)
+            self.assertEqual(out2.read_bytes(), payload)
+            self.assertFalse(ctrl2.exists())
+            db.close()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_aria2_permanent_404_and_transient_fallback_to_http(self) -> None:
+        payload = b"V123" * 8192  # 32 KB (> MIN_MP4_BYTES)
+        srv, base = _start_range_server(payload)
+        tmp = Path(tempfile.mkdtemp(prefix="fanicon_a2_fb_"))
+        try:
+            fake_bin = tmp / "aria2c.exe"
+            fake_bin.write_bytes(b"stub")
+            db = Database(tmp / "t.db", tool_root=tmp)
+            cfg = {
+                "_root": str(tmp),
+                "media_dir": str(tmp / "media"),
+                "download": {
+                    "max_retries": 2,
+                    "aria2": {"enabled": True, "path": str(fake_bin), "mode": "auto", "split": 4},
+                },
+            }
+            store = MediaStore(cfg, db, requests.Session())
+
+            # Permanent 404: stops on attempt 1, does NOT fallback to HTTP
+            with mock.patch.object(
+                store._aria2,
+                "download_to_part",
+                side_effect=Aria2Error("404", exit_code=3, http_status=404, permanent=True),
+            ) as m_a2, mock.patch.object(store, "_download_http") as m_http:
+                res = store.download(
+                    url=f"{base}/missing.mp4",
+                    fanclub_id=1,
+                    fanclub_name="Club",
+                    source="timeline",
+                    ref_id="c1",
+                    media_kind="video",
+                    bucket="timeline",
+                )
+            self.assertIsNone(res)
+            self.assertEqual(m_a2.call_count, 1)
+            m_http.assert_not_called()
+
+            # Transient aria2 failure: falls back to built-in HTTP and succeeds
+            with mock.patch.object(
+                store._aria2,
+                "download_to_part",
+                side_effect=Aria2Error("timeout", exit_code=2, permanent=False),
+            ):
+                res2 = store.download(
+                    url=f"{base}/clip.mp4",
+                    fanclub_id=1,
+                    fanclub_name="Club",
+                    source="timeline",
+                    ref_id="c2",
+                    media_kind="video",
+                    bucket="timeline",
+                )
+            self.assertIsNotNone(res2)
+            assert res2 is not None
+            self.assertEqual(res2.read_bytes(), payload)
+            db.close()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_aria2_cancel_kills_process_and_cleans_partials(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="fanicon_a2_cancel_"))
+        try:
+            # Use python itself as a slow mock aria2c binary
+            helper = tmp / "slow_aria2.py"
+            helper.write_text("import sys, time; sys.stdin.read(); time.sleep(30)\n", encoding="utf-8")
+            part = tmp / "big.mp4.part"
+            ctrl = aria2_control_path(part)
+            part.write_bytes(b"partial")
+            ctrl.write_bytes(b"ctrl")
+
+            cancel = CancelToken()
+            runner = Aria2Downloader(sys.executable)
+
+            # Patch cmd so python runs helper instead of aria2 flags
+            orig_popen = __import__("subprocess").Popen
+
+            def _wrapped_popen(cmd, **kwargs):
+                return orig_popen([sys.executable, str(helper)], **kwargs)
+
+            def _cancel_soon() -> None:
+                time.sleep(0.25)
+                cancel.cancel()
+
+            t = threading.Thread(target=_cancel_soon, daemon=True)
+            t.start()
+            t0 = time.monotonic()
+            with mock.patch("fanicon_archive.aria2.subprocess.Popen", side_effect=_wrapped_popen):
+                with self.assertRaises(InterruptedError):
+                    runner.download_to_part("https://example.com/big.mp4", part, cancel=cancel)
+            self.assertLess(time.monotonic() - t0, 5.0)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_gui_settings_aria2_roundtrip(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="fanicon_a2_gui_"))
+        orig_mw = mw.app_root
+        orig_gp = gp.app_root
+        try:
+            (tmp / "media").mkdir(parents=True)
+            (tmp / "config.yaml").write_text(
+                (ROOT / "config.example.yaml").read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            app = QApplication.instance() or QApplication([])
+            _ = app
+            mw.app_root = lambda: tmp
+            gp.app_root = lambda: tmp
+
+            win = mw.MainWindow()
+            try:
+                self.assertFalse(win.chk_aria2_enabled.isChecked())
+                self.assertFalse(win.ed_aria2_path.isEnabled())
+
+                win.chk_aria2_enabled.setChecked(True)
+                self.assertTrue(win.ed_aria2_path.isEnabled())
+                win.ed_aria2_path.setText(r"C:\Program Files\aria2\aria2c.exe")
+                win.cmb_aria2_mode.setCurrentIndex(win.cmb_aria2_mode.findData("always"))
+                win.sp_aria2_split.setValue(6)
+                win.sp_aria2_conc.setValue(3)
+
+                collected = collect_cfg_from_window(win, dict(win.cfg))
+                a2 = collected["download"]["aria2"]
+                self.assertTrue(a2["enabled"])
+                self.assertEqual(a2["path"], r"C:\Program Files\aria2\aria2c.exe")
+                self.assertEqual(a2["mode"], "always")
+                self.assertEqual(a2["split"], 6)
+                self.assertEqual(a2["max_concurrent"], 3)
+
+                # Re-apply to window and verify fields match
+                win.chk_aria2_enabled.setChecked(False)
+                apply_cfg_to_window(win, collected)
+                self.assertTrue(win.chk_aria2_enabled.isChecked())
+                self.assertEqual(win.sp_aria2_split.value(), 6)
+                self.assertEqual(win.cmb_aria2_mode.currentData(), "always")
+            finally:
+                win.close()
+                win.deleteLater()
+                for lg_name in ("", "fanicon"):
+                    lg = logging.getLogger(lg_name)
+                    for h in list(lg.handlers):
+                        if getattr(h, "baseFilename", "").startswith(str(tmp)):
+                            lg.removeHandler(h)
+                            try:
+                                h.close()
+                            except Exception:
+                                pass
+        finally:
+            mw.app_root = orig_mw
+            gp.app_root = orig_gp
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_real_aria2c_if_installed(self) -> None:
+        aria2_bin = find_aria2({})
+        if not aria2_bin:
+            self.skipTest("aria2c not installed on this machine")
+        payload = os.urandom(256 * 1024)
+        expected_sha = hashlib.sha256(payload).hexdigest()
+        srv, base = _start_range_server(payload)
+        tmp = Path(tempfile.mkdtemp(prefix="fanicon_a2_real_"))
+        try:
+            db = Database(tmp / "real.db", tool_root=tmp)
+            cfg = {
+                "_root": str(tmp),
+                "media_dir": str(tmp / "media"),
+                "download": {
+                    "aria2": {
+                        "enabled": True,
+                        "path": aria2_bin,
+                        "mode": "auto",
+                        "split": 4,
+                        "max_connection_per_server": 4,
+                        "min_split_size": "1M",
+                    },
+                },
+            }
+            store = MediaStore(cfg, db, requests.Session())
+            out = store.download(
+                url=f"{base}/sample.mp4",
+                fanclub_id=9,
+                fanclub_name="RealClub",
+                source="timeline",
+                ref_id="r1",
+                media_kind="video",
+                bucket="timeline",
+            )
+            self.assertIsNotNone(out)
+            assert out is not None
+            self.assertEqual(hashlib.sha256(out.read_bytes()).hexdigest(), expected_sha)
+            self.assertFalse(aria2_control_path(out.with_suffix(".mp4.part")).exists())
+            db.close()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

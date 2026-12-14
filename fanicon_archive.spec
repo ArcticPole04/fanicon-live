@@ -22,6 +22,7 @@ a = Analysis(
     ],
     hiddenimports=[
         "fanicon_archive",
+        "fanicon_archive.aria2",
         "fanicon_archive.cancel",
         "fanicon_archive.client",
         "fanicon_archive.config",

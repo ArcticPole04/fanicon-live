@@ -41,6 +41,16 @@ download:
   try_locked_thumbnails: true
   workers: 4
   live_workers: 2
+  # 可选 aria2c 多线程分片加速（仅非直播 HTTP 媒体，HLS 回放仍由 ffmpeg 负责）
+  aria2:
+    enabled: false
+    path: ""                       # 留空自动探测 bin/aria2c.exe、PATH、C:\Program Files\aria2\aria2c.exe
+    mode: "auto"                   # auto（仅视频/大文件，推荐）| always（全部非直播 HTTP）
+    max_concurrent: 2              # 同时运行的 aria2 任务数上限
+    split: 4                       # 直连单文件分片数（走代理时自动夹紧至 <= 2）
+    max_connection_per_server: 4
+    min_split_size: "1M"
+    max_overall_download_limit: "0"  # 可选限速，例如 "10M"；"0" 表示不限
 
 # ---------------------------------------------------------------------------
 # 以下是新增的「实时守望 + 录制」配置（原项目没有这一段）

@@ -17,6 +17,13 @@ from typing import Any, Callable
 import requests
 from requests.adapters import HTTPAdapter
 
+from .aria2 import (
+    LARGE_MEDIA_EXTS,
+    Aria2Downloader,
+    Aria2Error,
+    aria2_control_path,
+    find_aria2,
+)
 from .cancel import CancelToken
 from .db import Database
 from .util import (
@@ -169,6 +176,37 @@ class MediaStore:
         )
         self.ffmpeg = find_ffmpeg(cfg)
         self._local = threading.local()
+        a2_cfg = dl.get("aria2") if isinstance(dl.get("aria2"), dict) else {}
+        self.aria2_enabled = bool(a2_cfg.get("enabled", False))
+        a2_mode = str(a2_cfg.get("mode") or "auto").strip().lower()
+        self.aria2_mode = a2_mode if a2_mode in {"auto", "always", "off"} else "auto"
+        self.aria2_bin: str | None = (
+            find_aria2(cfg) if (self.aria2_enabled and self.aria2_mode != "off") else None
+        )
+        self._aria2: Aria2Downloader | None = None
+        self._aria2_sem: threading.Semaphore | None = None
+        if self.aria2_enabled and self.aria2_mode != "off":
+            if self.aria2_bin:
+                a2_conc = max(1, min(8, int(a2_cfg.get("max_concurrent") or 2)))
+                self._aria2 = Aria2Downloader(
+                    self.aria2_bin,
+                    split=int(a2_cfg.get("split") or 4),
+                    max_connection_per_server=int(a2_cfg.get("max_connection_per_server") or 4),
+                    min_split_size=str(a2_cfg.get("min_split_size") or "1M"),
+                    max_overall_download_limit=str(a2_cfg.get("max_overall_download_limit") or "0"),
+                    timeout_sec=self.timeout,
+                )
+                self._aria2_sem = threading.Semaphore(a2_conc)
+                log.info(
+                    "aria2: %s | mode=%s split=%s max_conn=%s max_concurrent=%s",
+                    self.aria2_bin,
+                    self.aria2_mode,
+                    self._aria2.split,
+                    self._aria2.max_connection_per_server,
+                    a2_conc,
+                )
+            else:
+                log.warning("aria2 已启用但未找到 aria2c 可执行文件，自动回退内置 HTTP 下载器")
         if self.ffmpeg:
             log.info(
                 "ffmpeg: %s | http_workers=%s live_workers=%s | media_proxy=%s live_proxy=%s",
@@ -505,6 +543,7 @@ class MediaStore:
                 self._thread_state.last_outcome = "ok"
                 return dest
             modes = self._http_modes() if not hls else [None]
+            use_aria2 = (not hls) and self._should_use_aria2(dest, media_kind)
             permanent_err = False
             for attempt in range(1, self.retries + 1):
                 # Walk the routing modes before spending a retry: a proxy that
@@ -515,6 +554,8 @@ class MediaStore:
                         self.cancel.check()
                         if hls:
                             out = self._download_hls(url, dest)
+                        elif use_aria2:
+                            out = self._download_aria2(url, dest, use_proxy=use_proxy)
                         else:
                             out = self._download_http(url, dest, use_proxy=use_proxy)
                         self.db.mark_media(fp, source, str(ref_id), status="ok", local_path=self._store_path(out))
@@ -525,6 +566,23 @@ class MediaStore:
                         self.db.mark_media(fp, source, str(ref_id), status=cancel_status, error="用户取消")
                         self._thread_state.last_outcome = "cancelled"
                         raise
+                    except Aria2Error as e:
+                        last_err = str(e)
+                        where = "proxy" if use_proxy else "direct"
+                        log.warning("aria2 fail attempt=%s (%s) %s: %s", attempt, where, url, e)
+                        if e.permanent:
+                            part = dest.with_suffix(dest.suffix + ".part")
+                            ctrl = aria2_control_path(part)
+                            part.unlink(missing_ok=True)
+                            ctrl.unlink(missing_ok=True)
+                            part.with_name(part.name + ".etag").unlink(missing_ok=True)
+                            self._untrack_partial(part)
+                            self._untrack_partial(ctrl)
+                            permanent_err = True
+                            break
+                        if mode_i + 1 < len(modes):
+                            log.info("switching route for %s: %s -> %s", dest.name, where,
+                                     "proxy" if modes[mode_i + 1] else "direct")
                     except requests.HTTPError as e:
                         last_err = str(e)
                         code = e.response.status_code if e.response is not None else None
@@ -556,6 +614,24 @@ class MediaStore:
                         self.db.mark_media(fp, source, str(ref_id), status=cancel_status, error="用户取消")
                         self._thread_state.last_outcome = "cancelled"
                         self.cancel.check()
+            # Graceful fallback: if aria2 failed due to a non-permanent error, try built-in HTTP once.
+            if use_aria2 and not permanent_err and not self.cancel.is_cancelled():
+                log.warning("aria2 failed for %s, falling back to built-in HTTP downloader", dest.name)
+                for use_proxy in modes:
+                    try:
+                        self.cancel.check()
+                        out = self._download_http(url, dest, use_proxy=use_proxy)
+                        self.db.mark_media(fp, source, str(ref_id), status="ok", local_path=self._store_path(out))
+                        log.info("download media (http fallback): %s -> %s (%s bytes)", url, out, out.stat().st_size)
+                        self._thread_state.last_outcome = "ok"
+                        return out
+                    except InterruptedError:
+                        self.db.mark_media(fp, source, str(ref_id), status=cancel_status, error="用户取消")
+                        self._thread_state.last_outcome = "cancelled"
+                        raise
+                    except Exception as e:
+                        last_err = str(e)
+                        log.warning("http fallback fail %s: %s", dest.name, e)
         self.db.mark_media(fp, source, str(ref_id), status="fail", error=last_err[:500])
         log.error("download give up: %s (%s)", url, last_err)
         self._thread_state.last_outcome = "fail"
@@ -669,6 +745,72 @@ class MediaStore:
         log.info("%s done: %s", label, stats)
         return stats
 
+    def _should_use_aria2(self, dest: Path, media_kind: str) -> bool:
+        """Smart routing: use aria2 for large/video HTTP files while keeping small files on requests."""
+        if self._aria2 is None or self.aria2_mode == "off":
+            return False
+        suffix = dest.suffix.lower()
+        # Extensionless / .bin files need response Content-Type sniffing in _download_http.
+        if suffix in {"", ".bin"}:
+            return False
+        # If a linear .part left by requests exists without an .aria2 control file,
+        # let requests finish resuming it instead of discarding progress.
+        tmp = dest.with_suffix(dest.suffix + ".part")
+        ctrl = aria2_control_path(tmp)
+        try:
+            if tmp.exists() and tmp.stat().st_size > 0 and not ctrl.exists():
+                return False
+        except OSError:
+            pass
+        if self.aria2_mode == "always":
+            return True
+        kind = str(media_kind or "").lower()
+        return kind == "video" or suffix in LARGE_MEDIA_EXTS
+
+    def _download_aria2(self, url: str, dest: Path, *, use_proxy: bool | None = None) -> Path:
+        assert self._aria2 is not None and self._aria2_sem is not None
+        tmp = dest.with_suffix(dest.suffix + ".part")
+        ctrl = aria2_control_path(tmp)
+        etag_file = tmp.with_name(tmp.name + ".etag")
+        self._track_partial(tmp)
+        self._track_partial(ctrl)
+        want_proxy = self.media_via_proxy if use_proxy is None else bool(use_proxy)
+        proxy_url = str((self.cfg.get("proxy") or {}).get("url") or "").strip() if want_proxy else ""
+        with self._aria2_sem:
+            self._aria2.download_to_part(
+                url,
+                tmp,
+                session=self.session,
+                use_proxy=want_proxy,
+                proxy_url=proxy_url,
+                cancel=self.cancel,
+                on_progress=self.on_progress,
+                display_name=dest.name,
+            )
+        size = tmp.stat().st_size if tmp.exists() else 0
+        if size <= 0:
+            raise RuntimeError("empty body from aria2")
+        if size < 20_000:
+            head = tmp.read_bytes()[:16] if tmp.exists() else b""
+            if head.startswith(b"#EXTM3U"):
+                tmp.unlink(missing_ok=True)
+                ctrl.unlink(missing_ok=True)
+                self._untrack_partial(tmp)
+                self._untrack_partial(ctrl)
+                raise Aria2Error("got m3u8 playlist via http path; use ffmpeg", permanent=True)
+        if dest.suffix.lower() == ".mp4" and size < MIN_MP4_BYTES:
+            tmp.unlink(missing_ok=True)
+            ctrl.unlink(missing_ok=True)
+            self._untrack_partial(tmp)
+            self._untrack_partial(ctrl)
+            raise RuntimeError(f"mp4 too small from aria2 ({size} bytes)")
+        tmp.replace(dest)
+        etag_file.unlink(missing_ok=True)
+        ctrl.unlink(missing_ok=True)
+        self._untrack_partial(tmp)
+        self._untrack_partial(ctrl)
+        return dest
+
     def _download_http(self, url: str, dest: Path, *, use_proxy: bool | None = None) -> Path:
         """Stream one file to disk, resuming a previous partial if possible.
 
@@ -688,6 +830,14 @@ class MediaStore:
         """
         tmp = dest.with_suffix(dest.suffix + ".part")
         etag_file = tmp.with_name(tmp.name + ".etag")
+        ctrl = aria2_control_path(tmp)
+        if ctrl.exists():
+            # An .aria2 sidecar means tmp was written sparsely in parallel chunks;
+            # never append linearly via HTTP Range onto a sparse file.
+            tmp.unlink(missing_ok=True)
+            ctrl.unlink(missing_ok=True)
+            etag_file.unlink(missing_ok=True)
+            self._untrack_partial(ctrl)
         self._track_partial(tmp)
         session = self._http(use_proxy)
         restarted = False
