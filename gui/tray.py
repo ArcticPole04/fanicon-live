@@ -107,7 +107,7 @@ def make_app_icon(state: str = "idle") -> QIcon:
 
 def format_tooltip(status_line: str, next_sync_line: str = "") -> str:
     """Format tray tooltip strictly within Windows' 127-char limit."""
-    lines = ["Fanicon Archive", status_line.strip() or "状态：空闲"]
+    lines = ["Fanicon Live", status_line.strip() or "状态：空闲"]
     if next_sync_line.strip():
         lines.append(next_sync_line.strip())
     text = "\n".join(lines)

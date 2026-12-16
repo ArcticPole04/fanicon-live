@@ -90,7 +90,7 @@ LOG_VIEW_MAX_BLOCKS = 5000
 class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("Fanicon Archive")
+        self.setWindowTitle("Fanicon Live")
         self.resize(1240, 820)
         self.setMinimumSize(1000, 680)
 
@@ -387,7 +387,7 @@ class MainWindow(QMainWindow):
         brand_row.addWidget(self._lbl_brand_logo, 0, Qt.AlignVCenter)
         brand_txt = QVBoxLayout()
         brand_txt.setSpacing(1)
-        brand = QLabel("Fanicon Archive")
+        brand = QLabel("Fanicon Live")
         brand.setObjectName("BrandTitle")
         sub = QLabel("个人媒体归档 · 桌面版")
         sub.setObjectName("BrandSub")
@@ -1889,7 +1889,7 @@ class MainWindow(QMainWindow):
         self.hide()
         if show_tip and not self.prefs.get("tray_hide_tip_shown"):
             if hasattr(self, "tray") and self.tray.notify(
-                "Fanicon Archive",
+                "Fanicon Live",
                 "程序已最小化到系统托盘继续运行；右键托盘图标可彻底退出。",
             ):
                 self.prefs["tray_hide_tip_shown"] = True

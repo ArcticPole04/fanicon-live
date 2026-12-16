@@ -19,7 +19,7 @@ def run() -> int:
         Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
     )
     app = QApplication(sys.argv)
-    app.setApplicationName("Fanicon Archive")
+    app.setApplicationName("Fanicon Live")
     app.setOrganizationName("FaniconArchive")
     app.setWindowIcon(make_app_icon("idle"))
     app.setStyle("Fusion")

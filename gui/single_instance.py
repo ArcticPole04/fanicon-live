@@ -77,7 +77,7 @@ def conflict_message(info: dict[str, Any]) -> str:
     pid = info.get("pid")
     host = str(info.get("host") or "")
     me = os.environ.get("COMPUTERNAME") or ""
-    parts = ["Fanicon Archive 已经有一个实例在运行。", ""]
+    parts = ["Fanicon Live 已经有一个实例在运行。", ""]
     if pid:
         parts.append(f"占用者：PID {pid}" + (f"（{host}）" if host and host != me else ""))
     parts.append(f"锁文件：{info.get('path')}")
@@ -211,7 +211,7 @@ def show_conflict(info: dict[str, Any]) -> None:
             import ctypes
 
             ctypes.windll.user32.MessageBoxW(  # type: ignore[attr-defined]
-                None, msg, "Fanicon Archive", 0x00000030 | 0x00040000  # MB_ICONWARNING | MB_SETFOREGROUND
+                None, msg, "Fanicon Live", 0x00000030 | 0x00040000  # MB_ICONWARNING | MB_SETFOREGROUND
             )
             return
         except Exception:  # noqa: BLE001 - console fallback below

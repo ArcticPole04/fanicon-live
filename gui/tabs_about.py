@@ -24,7 +24,7 @@ def build_about_tab(win) -> QWidget:
     cl = QVBoxLayout(card)
     cl.setContentsMargins(20, 18, 20, 18)
     cl.setSpacing(12)
-    t = QLabel("Fanicon Archive Desktop")
+    t = QLabel("Fanicon Live Desktop")
     t.setObjectName("PageTitle")
     cl.addWidget(t)
 
