@@ -27,10 +27,14 @@ from PySide6.QtGui import QAction
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
+    QDialog,
+    QDialogButtonBox,
     QFrame,
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QListWidget,
+    QListWidgetItem,
     QMenu,
     QMessageBox,
     QPushButton,
@@ -273,6 +277,56 @@ class _LiveTableSnapshotWorker(QThread):
                     pass
 
 
+class _LiveProbeConfirmDialog(QDialog):
+    """Pre-flight target selector shown before launching manual recording."""
+
+    def __init__(self, targets: list[dict[str, Any]], parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("预检在播直播 — 确认录制目标")
+        self.setMinimumWidth(460)
+        lay = QVBoxLayout(self)
+        lay.setSpacing(10)
+        lay.addWidget(
+            _hint(
+                "以下为当前预检到的在播流。勾选需要录制的场次后点「确认并开始录制」；"
+                "正式开录前会重新拉取最新播放地址，若目标已下播将明确报错而不自动替代。"
+            )
+        )
+        self.list_widget = QListWidget(self)
+        now = time.time()
+        for t in targets:
+            st_ts = t.get("started_at")
+            if isinstance(st_ts, (int, float)) and st_ts > 0:
+                mins = max(0, int((now - float(st_ts)) // 60))
+                age = f"已播约 {mins} 分钟"
+            else:
+                age = "开播时间未知"
+            label = f"[{t.get('fanclub_name') or t.get('fanclub_id')}] {t.get('title') or t.get('card_id')}  (card {t.get('card_id')} · {age})"
+            it = QListWidgetItem(label, self.list_widget)
+            it.setFlags(it.flags() | Qt.ItemIsUserCheckable)
+            it.setCheckState(Qt.Checked)
+            it.setData(Qt.UserRole, dict(t))
+        lay.addWidget(self.list_widget, 1)
+
+        btns = QDialogButtonBox(self)
+        btn_ok = btns.addButton("确认并开始录制", QDialogButtonBox.AcceptRole)
+        btn_ok.setObjectName("PrimaryBtn")
+        btns.addButton("取消", QDialogButtonBox.RejectRole)
+        btns.accepted.connect(self.accept)
+        btns.rejected.connect(self.reject)
+        lay.addWidget(btns)
+
+    def selected_targets(self) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for i in range(self.list_widget.count()):
+            it = self.list_widget.item(i)
+            if it is not None and it.checkState() == Qt.Checked:
+                data = it.data(Qt.UserRole)
+                if isinstance(data, dict):
+                    out.append(data)
+        return out
+
+
 class LiveTab(QWidget):
     """直播守望 + 录制。持有 MainWindow 引用以复用配置与勾选。"""
 
@@ -281,6 +335,9 @@ class LiveTab(QWidget):
         self.owner = owner
         self.watcher = None  # type: ignore[assignment]
         self.recorder = None  # type: ignore[assignment]
+        self.prober = None  # type: ignore[assignment]
+        self._probe_cfg: dict[str, Any] | None = None
+        self._shutting_down: bool = False
         self._db: Database | None = None
         self._db_path: Path | None = None
         self._last_table_sig: Any = None
@@ -317,7 +374,7 @@ class LiveTab(QWidget):
         )
 
         row = QHBoxLayout()
-        row.setSpacing(8)
+        row.setSpacing(6)
         self.btn_start = QPushButton("启动守望")
         self.btn_start.setObjectName("SuccessBtn")
         self.btn_start.clicked.connect(self.on_start_watch)
@@ -327,6 +384,10 @@ class LiveTab(QWidget):
         self.btn_stop.clicked.connect(self.on_stop)
         self.btn_record = QPushButton("立即录制在播")
         self.btn_record.clicked.connect(self.on_record_now)
+        self.btn_probe = QPushButton("预检录制")
+        self.btn_probe.setObjectName("GhostBtn")
+        self.btn_probe.setToolTip("先只读预检当前在播直播并勾选确认，开录前重新刷新最新播放地址")
+        self.btn_probe.clicked.connect(self.on_probe_and_record)
         self.btn_open_live = QPushButton("打开录制目录")
         self.btn_open_live.setObjectName("GhostBtn")
         self.btn_open_live.clicked.connect(self.on_open_live_dir)
@@ -341,6 +402,7 @@ class LiveTab(QWidget):
         row.addWidget(self.btn_start)
         row.addWidget(self.btn_stop)
         row.addWidget(self.btn_record)
+        row.addWidget(self.btn_probe)
         row.addWidget(self.btn_open_live)
         row.addWidget(self.btn_merge_partial)
         row.addWidget(self.btn_refresh)
@@ -686,7 +748,7 @@ class LiveTab(QWidget):
         return cfg
 
     def _running(self) -> bool:
-        for w in (self.watcher, self.recorder):
+        for w in (self.watcher, self.recorder, self.prober):
             if w is not None:
                 try:
                     if w.isRunning():
@@ -738,10 +800,42 @@ class LiveTab(QWidget):
         self._active_rec_flag = False
         self.btn_start.setEnabled(False)
         self.btn_record.setEnabled(False)
+        self.btn_probe.setEnabled(False)
         self.btn_stop.setEnabled(True)
         self.lbl_state.setText(f"守望中 · 每 {self.sp_interval.value()} 秒轮询")
         self.owner._set_status("直播守望已启动")
         log.info("live watch started")
+        self._notify_owner_tray()
+        w.start()
+
+    def _start_record_worker(
+        self,
+        cfg: dict[str, Any],
+        *,
+        selected_targets: list[dict[str, Any]] | None = None,
+        verify_targets: bool = False,
+    ) -> None:
+        from .workers import RecordNowWorker
+
+        w = RecordNowWorker(
+            cfg,
+            selected_targets=selected_targets,
+            verify_targets=verify_targets,
+        )
+        w.event.connect(self._on_event)
+        w.done.connect(self._on_record_done)
+        w.failed.connect(self._on_failed)
+        w.finished.connect(lambda w_ref=w: self._clear_worker("recorder", w_ref))
+        w.finished.connect(w.deleteLater)
+        self.recorder = w
+        self._active_rec_flag = True
+        self.btn_start.setEnabled(False)
+        self.btn_record.setEnabled(False)
+        self.btn_probe.setEnabled(False)
+        self.btn_stop.setEnabled(True)
+        self.lbl_state.setText("正在刷新目标并启动录制…" if verify_targets else "扫描在播直播…")
+        self.owner._set_status("正在刷新目标并启动录制" if verify_targets else "正在扫描在播直播")
+        log.info("live record-now started (verify_targets=%s)", verify_targets)
         self._notify_owner_tray()
         w.start()
 
@@ -753,28 +847,85 @@ class LiveTab(QWidget):
         cfg = self._job_cfg()
         if cfg is None:
             return
-        from .workers import RecordNowWorker
+        self._start_record_worker(cfg)
 
-        w = RecordNowWorker(cfg)
-        w.event.connect(self._on_event)
-        w.done.connect(self._on_record_done)
-        w.failed.connect(self._on_failed)
-        w.finished.connect(lambda w_ref=w: self._clear_worker("recorder", w_ref))
+    @Slot()
+    def on_probe_and_record(self) -> None:
+        if self._running():
+            QMessageBox.information(self, "直播", "守望、预检或录制已在运行。")
+            return
+        cfg = self._job_cfg()
+        if cfg is None:
+            return
+        from .workers import LiveProbeWorker
+
+        self._probe_cfg = cfg
+        w = LiveProbeWorker(cfg)
+        w.done.connect(self._on_probe_done)
+        w.failed.connect(self._on_probe_failed)
+        w.finished.connect(lambda w_ref=w: self._clear_worker("prober", w_ref))
         w.finished.connect(w.deleteLater)
-        self.recorder = w
-        self._active_rec_flag = True
+        self.prober = w
         self.btn_start.setEnabled(False)
         self.btn_record.setEnabled(False)
+        self.btn_probe.setEnabled(False)
         self.btn_stop.setEnabled(True)
-        self.lbl_state.setText("扫描在播直播…")
-        self.owner._set_status("正在扫描在播直播")
-        log.info("live record-now started")
-        self._notify_owner_tray()
+        self.lbl_state.setText("正在预检在播直播…")
+        self.owner._set_status("正在预检在播直播")
+        log.info("live pre-flight probe started")
         w.start()
+
+    @Slot(object)
+    def _on_probe_done(self, targets_obj: object) -> None:
+        self.prober = None
+        cfg = self._probe_cfg
+        self._probe_cfg = None
+        if self._shutting_down:
+            return
+        if isinstance(targets_obj, dict):
+            cancelled = bool(targets_obj.get("cancelled", False))
+            raw_targets = targets_obj.get("targets")
+            targets = raw_targets if isinstance(raw_targets, list) else []
+        else:
+            cancelled = False
+            targets = targets_obj if isinstance(targets_obj, list) else []
+        if cancelled:
+            self._reset_buttons("预检已取消")
+            return
+        self._reset_buttons("预检完成")
+        if not targets:
+            self.lbl_state.setText("当前没有在播的直播")
+            QMessageBox.information(self, "预检结果", "预检完成：当前没有正在直播的流。")
+            return
+        dlg = _LiveProbeConfirmDialog(targets, self)
+        if dlg.exec() != QDialog.Accepted or self._shutting_down:
+            self.lbl_state.setText("已取消录制")
+            return
+        chosen = dlg.selected_targets()
+        if not chosen:
+            self.lbl_state.setText("未勾选任何录制目标")
+            return
+        if self._running():
+            QMessageBox.information(self, "直播", "守望或录制已在运行，请先停止后再启动。")
+            return
+        if cfg is None:
+            cfg = self._job_cfg()
+            if cfg is None:
+                return
+        self._start_record_worker(cfg, selected_targets=chosen, verify_targets=True)
+
+    @Slot(str)
+    def _on_probe_failed(self, msg: str) -> None:
+        self.prober = None
+        self._probe_cfg = None
+        self._reset_buttons("未启动")
+        self.owner._set_status(f"直播预检失败: {msg}")
+        log.error("live probe failed: %s", msg)
+        QMessageBox.warning(self, "直播预检失败", msg)
 
     @Slot()
     def on_stop(self) -> None:
-        w = self.watcher if self._alive(self.watcher) else self.recorder
+        w = self.watcher if self._alive(self.watcher) else (self.recorder if self._alive(self.recorder) else self.prober)
         if w is None:
             return
         try:
@@ -825,6 +976,11 @@ class LiveTab(QWidget):
             self.owner._set_status(f"直播录制错误：{err[:60]}")
             self._notify_owner_tray()
             QMessageBox.warning(self, "直播录制错误", err)
+        elif kind == "record_partial_warning":
+            err = str(data.get("error") or "部分录制目标已失效")
+            log.warning("live partial record warning: %s", err)
+            self.owner._set_status("部分目标已失效，其余目标继续录制")
+            QMessageBox.warning(self, "部分目标未启动", err)
         elif kind == "auth_expired":
             self._auth_expired_flag = True
             self.lbl_state.setText("告警：登录会话已过期，请到「账号登录」重新登录或更新 Cookie")
@@ -875,6 +1031,7 @@ class LiveTab(QWidget):
     def _reset_buttons(self, state: str) -> None:
         self.btn_start.setEnabled(True)
         self.btn_record.setEnabled(True)
+        self.btn_probe.setEnabled(True)
         self.btn_stop.setEnabled(False)
         self.lbl_state.setText(state)
         self.owner._set_status(state)
@@ -899,14 +1056,22 @@ class LiveTab(QWidget):
         """Called from MainWindow.closeEvent so ffmpeg children are not orphaned."""
         from .workers import retain_orphan_worker
 
+        self._shutting_down = True
         try:
             self._timer.stop()
         except Exception:  # noqa: BLE001
             pass
-        for attr in ("watcher", "recorder"):
+        for attr in ("watcher", "recorder", "prober"):
             w = getattr(self, attr, None)
             if w is None:
                 continue
+            if attr == "prober":
+                for sig in (getattr(w, "done", None), getattr(w, "failed", None)):
+                    if sig is not None:
+                        try:
+                            sig.disconnect()
+                        except Exception:  # noqa: BLE001
+                            pass
             try:
                 w.request_cancel()
                 if w.isRunning() and not w.wait(5000):

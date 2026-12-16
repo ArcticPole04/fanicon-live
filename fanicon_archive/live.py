@@ -198,6 +198,155 @@ def live_title_of(card: dict) -> str:
     return f"live-{card.get('id')}"
 
 
+def live_started_at_of(card: dict) -> float | None:
+    """Return tz-aware broadcast start epoch seconds from card metadata, or None."""
+    media = card.get("media") if isinstance(card.get("media"), dict) else {}
+    return _parse_card_ts(media.get("startedAt") or media.get("liveStartedAt") or card.get("createdAt"))
+
+
+def scan_fanclub_live_cards(
+    client: FaniconClient,
+    fanclub_id: int,
+    fanclub_name: str,
+    *,
+    page_limit: int = 1,
+    cancel: CancelToken | None = None,
+) -> list[dict[str, Any]]:
+    """Scan one community's recent cards and return normalized on-air targets."""
+    fid = int(fanclub_id)
+    fname = str(fanclub_name or fid)
+    found: list[dict[str, Any]] = []
+    if cancel is not None:
+        cancel.check()
+    cards = list(client.iter_cards(fid, page_limit=max(1, int(page_limit or 1))))
+    for card in cards:
+        if cancel is not None:
+            cancel.check()
+        if not isinstance(card, dict) or card.get("id") is None:
+            continue
+        url = live_url_of(card)
+        if not url:
+            media = card.get("media")
+            if isinstance(media, dict) and media.get("isOnLive"):
+                url = live_url_from_detail(client, card, fid)
+        if not url:
+            continue
+        found.append(
+            {
+                "fanclub_id": fid,
+                "fanclub_name": fname,
+                "card_id": str(card.get("id")),
+                "title": live_title_of(card),
+                "url": url,
+                "started_at": live_started_at_of(card),
+                "is_on_live": True,
+                "card": card,
+            }
+        )
+    return found
+
+
+def probe_live_targets(
+    client: FaniconClient,
+    *,
+    fanclub_ids: list[Any] | None = None,
+    page_limit: int = 2,
+    cancel: CancelToken | None = None,
+) -> list[dict[str, Any]]:
+    """Probe joined communities (read-only) and return all currently on-air targets."""
+    want: set[int] = set()
+    if fanclub_ids:
+        for raw_id in fanclub_ids:
+            try:
+                want.add(int(raw_id))
+            except (TypeError, ValueError):
+                log.debug("ignoring malformed fanclub_id in probe filter: %r", raw_id)
+    targets: list[dict[str, Any]] = []
+    seen_cards: set[tuple[int, str]] = set()
+    attempted = 0
+    succeeded = 0
+    last_api_err: ApiError | None = None
+    for it in client.list_my_fanclubs():
+        if cancel is not None:
+            cancel.check()
+        fc = it.get("fanclub") if isinstance(it, dict) else None
+        fc = fc if isinstance(fc, dict) else (it if isinstance(it, dict) else {})
+        fid = fc.get("id")
+        if fid is None:
+            continue
+        try:
+            fid_int = int(fid)
+        except (TypeError, ValueError):
+            log.debug("ignoring malformed fanclub id from API: %r", fid)
+            continue
+        if want and fid_int not in want:
+            continue
+        fname = str(fc.get("name") or fid_int)
+        attempted += 1
+        try:
+            items = scan_fanclub_live_cards(
+                client, fid_int, fname, page_limit=page_limit, cancel=cancel
+            )
+            succeeded += 1
+        except ApiError as e:
+            if is_auth_error(e):
+                raise
+            last_api_err = e
+            log.warning("probe cards failed for fanclub %s: %s", fid_int, redact_text(e))
+            continue
+        for item in items:
+            key = (fid_int, item["card_id"])
+            if key in seen_cards:
+                continue
+            seen_cards.add(key)
+            targets.append(item)
+        if cancel is not None:
+            cancel.check()
+    if attempted > 0 and succeeded == 0 and last_api_err is not None:
+        raise last_api_err
+    return targets
+
+
+def refresh_live_target(
+    client: FaniconClient,
+    *,
+    fanclub_id: int,
+    card_id: str,
+    fanclub_name: str = "",
+) -> dict[str, Any]:
+    """Re-fetch card detail right before recording to lock the live playback URL.
+
+    Raises ``LiveError`` if the stream has ended or no valid playbackUrl is
+    available (never silently falls back to a stale URL or alternate stream).
+    """
+    fid = int(fanclub_id)
+    cid = str(card_id or "").strip()
+    if not cid:
+        raise LiveError("缺少直播卡片 ID，无法刷新录制目标。")
+    try:
+        card = client.get_card(int(cid), fid)
+    except (ApiError, ValueError, TypeError) as e:
+        raise LiveError(f"刷新直播目标失败（card {cid}）：{redact_text(e)}") from e
+    if not isinstance(card, dict):
+        raise LiveError(f"刷新直播目标失败（card {cid}）：接口未返回有效卡片数据。")
+    url = live_url_of(card)
+    if not url:
+        raise LiveError(
+            f"目标直播已下播或播放地址已失效（card {cid}，isOnLive 为假或无有效 playbackUrl），"
+            "已取消启动（不自动降级替代）。"
+        )
+    return {
+        "fanclub_id": fid,
+        "fanclub_name": str(fanclub_name or fid),
+        "card_id": str(card.get("id") or cid),
+        "title": live_title_of(card),
+        "url": url,
+        "started_at": live_started_at_of(card),
+        "is_on_live": True,
+        "card": card,
+    }
+
+
 _PROBED_DURATIONS: dict[tuple[str, int, int], float] = {}
 _PROBED_DURATIONS_LOCK = threading.Lock()
 
@@ -1407,46 +1556,39 @@ class LiveWatcher:
             self.cancel.check()
             fid, name = fc["id"], fc["name"]
             try:
-                cards = list(
-                    self.client.iter_cards(fid, page_limit=self.page_limit)
-                )
+                items = scan_fanclub_live_cards(self.client, fid, name, page_limit=self.page_limit)
                 self._record_api_success()
             except ApiError as e:
                 log.warning("cards %s: %s", fid, redact_text(e))
                 self._record_api_error(e)
                 continue
-            for card in cards:
-                url = live_url_of(card)
-                if not url:
-                    media = card.get("media")
-                    if isinstance(media, dict) and media.get("isOnLive"):
-                        url = live_url_from_detail(self.client, card, fid)
-                if not url:
-                    continue
-                cid = str(card.get("id"))
+            for item in items:
+                card = item["card"]
+                url = item["url"]
+                cid = item["card_id"]
+                title = item["title"]
                 found.append(
                     {
                         "fanclub_id": fid,
                         "fanclub_name": name,
                         "card_id": cid,
-                        "title": live_title_of(card),
+                        "title": title,
                         "url": url,
                     }
                 )
                 if cid in self._seen_live:
                     continue
                 self._seen_live.add(cid)
-                log.info("LIVE ON AIR: %s / %s (card %s)", name, live_title_of(card), cid)
-                self._emit(type="live_start", fanclub=name, card_id=cid, title=live_title_of(card))
+                log.info("LIVE ON AIR: %s / %s (card %s)", name, title, cid)
+                self._emit(type="live_start", fanclub=name, card_id=cid, title=title)
                 if self.auto_record:
                     self._start_recording(fc, card, url)
-                notify(self.cfg, f"[Fanicon] {name} 正在直播", live_title_of(card))
+                notify(self.cfg, f"[Fanicon] {name} 正在直播", title)
         return found
 
     def _is_broadcast_open(self, card: dict) -> bool:
         """True only when tz-aware card metadata places broadcast start within a tight window."""
-        media = card.get("media") if isinstance(card.get("media"), dict) else {}
-        ts = _parse_card_ts(media.get("startedAt") or media.get("liveStartedAt") or card.get("createdAt"))
+        ts = live_started_at_of(card)
         if ts is None:
             return False
         # Cap maximum age at 90s regardless of poll_seconds: a slow 600s poll

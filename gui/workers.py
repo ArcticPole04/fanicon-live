@@ -351,7 +351,7 @@ class WatcherWorker(QThread):
             from fanicon_archive.db import Database
             from fanicon_archive.live import LiveWatcher
 
-            client = FaniconClient(self.cfg)
+            client = FaniconClient(self.cfg, cancel=self._token)
             try:
                 me = client.ensure_login()
             except ApiError as e:
@@ -395,12 +395,10 @@ class WatcherWorker(QThread):
             self.failed.emit(str(e))
 
 
-class RecordNowWorker(QThread):
-    """Scan the selected communities once, record every stream on air, hold it
-    until the user stops. One-shot (not a service) but still long-running.
-    """
+class LiveProbeWorker(QThread):
+    """Pre-flight probe of currently on-air streams in GUI (never writes DB or spawns ffmpeg;
+    refreshes session cache on success while the GUI holds DataDirWriteLock)."""
 
-    event = Signal(str, object)
     done = Signal(object)
     failed = Signal(str)
 
@@ -409,6 +407,85 @@ class RecordNowWorker(QThread):
         self.cfg = copy.deepcopy(cfg)
         if fanclub_ids:
             self.cfg["fanclub_ids"] = list(fanclub_ids)
+        self._token = CancelToken()
+
+    def request_cancel(self) -> None:
+        try:
+            self._token.cancel()
+        except Exception:
+            pass
+
+    def run(self) -> None:
+        try:
+            from fanicon_archive.client import ApiError, FaniconClient
+            from fanicon_archive.live import probe_live_targets
+            from fanicon_archive.util import redact_text
+
+            client = FaniconClient(self.cfg, cancel=self._token)
+            try:
+                client.ensure_login()
+            except ApiError as e:
+                self.failed.emit(f"登录失败：{redact_text(e)}")
+                return
+            self._token.check()
+            raw_targets = probe_live_targets(
+                client,
+                fanclub_ids=self.cfg.get("fanclub_ids") or None,
+                page_limit=2,
+                cancel=self._token,
+            )
+            # Strip playback URLs/raw cards from pre-flight UI payload; formal
+            # recording always refreshes the live URL right before launch.
+            preview = [
+                {
+                    "fanclub_id": int(t["fanclub_id"]),
+                    "fanclub_name": str(t.get("fanclub_name") or t["fanclub_id"]),
+                    "card_id": str(t["card_id"]),
+                    "title": str(t.get("title") or ""),
+                    "started_at": t.get("started_at"),
+                }
+                for t in raw_targets
+            ]
+            try:
+                client.save_session(Path(self.cfg["session_path"]))
+            except Exception:
+                pass
+            self.done.emit({"cancelled": False, "targets": preview})
+        except InterruptedError:
+            self.done.emit({"cancelled": True, "targets": []})
+        except Exception as e:
+            from fanicon_archive.util import redact_text
+
+            log.error("live probe failed: %s\n%s", redact_text(e), redact_text(traceback.format_exc()))
+            self.failed.emit(redact_text(e))
+
+
+class RecordNowWorker(QThread):
+    """Scan the selected communities once (or use confirmed pre-flight targets),
+    record every stream on air, hold it until the user stops.
+    """
+
+    event = Signal(str, object)
+    done = Signal(object)
+    failed = Signal(str)
+
+    def __init__(
+        self,
+        cfg: dict[str, Any],
+        *,
+        fanclub_ids: list[Any] | None = None,
+        selected_targets: list[dict[str, Any]] | None = None,
+        verify_targets: bool = False,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self.cfg = copy.deepcopy(cfg)
+        if fanclub_ids:
+            self.cfg["fanclub_ids"] = list(fanclub_ids)
+        self._selected_targets = (
+            [dict(t) for t in selected_targets] if selected_targets is not None else None
+        )
+        self._verify_targets = bool(verify_targets)
         self._token = CancelToken()
         self._recorders: list[Any] = []
 
@@ -422,66 +499,83 @@ class RecordNowWorker(QThread):
         try:
             from fanicon_archive.client import ApiError, FaniconClient
             from fanicon_archive.db import Database
-            from fanicon_archive.live import LiveRecorder, live_title_of, live_url_from_detail, live_url_of
+            from fanicon_archive.live import (
+                LiveError,
+                LiveRecorder,
+                probe_live_targets,
+                refresh_live_target,
+            )
+            from fanicon_archive.util import redact_text
 
-            client = FaniconClient(self.cfg)
+            client = FaniconClient(self.cfg, cancel=self._token)
             try:
                 me = client.ensure_login()
             except ApiError as e:
-                self.failed.emit(f"登录失败：{e}")
+                self.failed.emit(f"登录失败：{redact_text(e)}")
                 return
             self.event.emit("login", {"user": me.get("name") or me.get("id")})
 
-            ids = self.cfg.get("fanclub_ids") or []
-            want = {int(x) for x in ids} if ids else set()
             db = Database(Path(self.cfg["db_path"]), tool_root=Path(self.cfg["_root"]))
             try:
-                targets: list[dict[str, Any]] = []
-                for it in client.list_my_fanclubs():
-                    fc = it.get("fanclub") if isinstance(it, dict) else None
-                    fc = fc if isinstance(fc, dict) else (it if isinstance(it, dict) else {})
-                    fid = fc.get("id")
-                    if fid is None:
-                        continue
-                    if want and int(fid) not in want:
-                        continue
-                    for card in client.iter_cards(int(fid), page_limit=2):
-                        url = live_url_of(card)
-                        if not url:
-                            media = card.get("media")
-                            if isinstance(media, dict) and media.get("isOnLive"):
-                                url = live_url_from_detail(client, card, int(fid))
-                        if url:
-                            targets.append(
-                                {
-                                    "fanclub_id": int(fid),
-                                    "card_id": str(card.get("id")),
-                                    "title": live_title_of(card),
-                                    "url": url,
-                                }
-                            )
-                    self._token.check()
+                if self._selected_targets is not None:
+                    targets = list(self._selected_targets)
+                else:
+                    targets = probe_live_targets(
+                        client,
+                        fanclub_ids=self.cfg.get("fanclub_ids") or None,
+                        page_limit=2,
+                        cancel=self._token,
+                    )
                 if not targets:
                     self.done.emit({"empty": True})
                     return
+                refresh_errors: list[str] = []
                 for t in targets:
                     self._token.check()
+                    final_t = t
+                    if self._verify_targets:
+                        try:
+                            final_t = refresh_live_target(
+                                client,
+                                fanclub_id=int(t["fanclub_id"]),
+                                card_id=str(t["card_id"]),
+                                fanclub_name=str(t.get("fanclub_name") or ""),
+                            )
+                        except LiveError as e:
+                            msg = str(e)
+                            refresh_errors.append(msg)
+                            log.warning("target refresh rejected %s: %s", t.get("card_id"), msg)
+                            continue
+                    if not final_t.get("url"):
+                        msg = f"目标缺少有效播放地址（card {final_t.get('card_id')}），已取消启动。"
+                        refresh_errors.append(msg)
+                        continue
                     rec = LiveRecorder(
                         self.cfg,
                         db,
-                        fanclub_id=t["fanclub_id"],
-                        card_id=t["card_id"],
-                        title=t["title"],
-                        url=t["url"],
+                        fanclub_id=int(final_t["fanclub_id"]),
+                        card_id=str(final_t["card_id"]),
+                        title=str(final_t.get("title") or f"live-{final_t['card_id']}"),
+                        url=str(final_t["url"]),
                         cancel=self._token,
                     )
                     try:
                         rec.start()
                     except Exception as e:  # noqa: BLE001
-                        log.warning("record start failed %s: %s", t["card_id"], e)
+                        log.warning("record start failed %s: %s", final_t["card_id"], redact_text(e))
+                        refresh_errors.append(redact_text(e))
                         continue
                     self._recorders.append(rec)
-                    self.event.emit("record_start", t)
+                    self.event.emit("record_start", final_t)
+                if not self._recorders:
+                    err_text = "；".join(refresh_errors) if refresh_errors else "目标直播已下播或无法启动录制。"
+                    self.failed.emit(err_text)
+                    return
+                if refresh_errors:
+                    self.event.emit(
+                        "record_partial_warning",
+                        {"error": "部分目标已失效未启动：" + "；".join(refresh_errors)},
+                    )
                 # hold: live streams have no natural end for us to detect here
                 while not self._token.is_cancelled():
                     if not any(r.is_alive() for r in self._recorders):
@@ -492,7 +586,7 @@ class RecordNowWorker(QThread):
                         rec.stop()
                     except Exception:
                         pass
-                self.done.emit({"cancelled": self._token.is_cancelled(), "n": len(targets)})
+                self.done.emit({"cancelled": self._token.is_cancelled(), "n": len(self._recorders)})
             finally:
                 db.close()
                 try:
@@ -502,8 +596,10 @@ class RecordNowWorker(QThread):
         except InterruptedError:
             self.done.emit({"cancelled": True})
         except Exception as e:
-            log.error("record failed: %s\n%s", e, traceback.format_exc())
-            self.failed.emit(str(e))
+            from fanicon_archive.util import redact_text
+
+            log.error("record failed: %s\n%s", redact_text(e), redact_text(traceback.format_exc()))
+            self.failed.emit(redact_text(e))
 
     def _token_wait(self, seconds: float) -> None:
         """Sleep in small slices so cancel is felt quickly."""

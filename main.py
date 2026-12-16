@@ -215,81 +215,103 @@ def cmd_watch(cfg: dict, args: argparse.Namespace) -> int:
 
 
 def cmd_record(cfg: dict, args: argparse.Namespace) -> int:
-    """手动录制：给定卡片 id，或 --on-air 自动找当前在播的流。"""
-    from fanicon_archive.live import LiveRecorder, live_title_of, live_url_from_detail, live_url_of
+    """手动录制：给定卡片 id，或 --on-air 自动找当前在播的流；支持 --probe-only 仅预检。"""
+    from fanicon_archive.live import (
+        LiveError,
+        LiveRecorder,
+        probe_live_targets,
+        refresh_live_target,
+    )
+
+    probe_only = bool(getattr(args, "probe_only", False))
+    on_air = bool(getattr(args, "on_air", False))
+    has_card = bool(getattr(args, "card_id", None))
+    has_fc = getattr(args, "fanclub_id", None) is not None
+
+    if has_card and not has_fc:
+        print("指定 --card-id 时必须同时提供 --fanclub-id。", file=sys.stderr)
+        return 2
+    if not (on_air or probe_only or (has_card and has_fc)):
+        print("需要 --card-id 与 --fanclub-id，或使用 --on-air / --probe-only", file=sys.stderr)
+        return 2
 
     client = FaniconClient(cfg)
     me = client.ensure_login()
     logging.getLogger("fanicon").info("record as id=%s name=%s", me.get("id"), me.get("name"))
 
+    targets: list[dict] = []
+    if has_card and has_fc:
+        try:
+            targets.append(
+                refresh_live_target(
+                    client,
+                    fanclub_id=int(args.fanclub_id),
+                    card_id=str(args.card_id),
+                )
+            )
+        except LiveError as e:
+            print(f"该卡片当前不在直播中或目标刷新失败：{e}", file=sys.stderr)
+            return 1
+    else:
+        probe_fids = [int(args.fanclub_id)] if has_fc else (cfg.get("fanclub_ids") or None)
+        targets = probe_live_targets(
+            client,
+            fanclub_ids=probe_fids,
+            page_limit=2,
+        )
+        if not targets:
+            print("当前没有正在直播的流。")
+            return 0
+
+    if probe_only:
+        now = time.time()
+        print(f"预检发现 {len(targets)} 场正在直播（仅探测，未启动录制）：")
+        for idx, t in enumerate(targets, 1):
+            st_ts = t.get("started_at")
+            if isinstance(st_ts, (int, float)) and st_ts > 0:
+                mins = max(0, int((now - float(st_ts)) // 60))
+                age_txt = f"已播约 {mins} 分钟"
+            else:
+                age_txt = "开播时间未知"
+            print(
+                f"  {idx}. [{t.get('fanclub_name') or t['fanclub_id']}] {t['title']} "
+                f"(card={t['card_id']}, fanclub={t['fanclub_id']}, {age_txt})"
+            )
+        return 0
+
     db = Database(Path(cfg["db_path"]), tool_root=Path(cfg["_root"]))
     fixed = db.mark_live_interrupted()
     if fixed:
         logging.getLogger("fanicon").info("reconciled %s stale recording row(s)", fixed)
-    targets: list[dict] = []
     try:
-        if getattr(args, "on_air", False):
-            ids = cfg.get("fanclub_ids") or []
-            items = client.list_my_fanclubs()
-            for it in items:
-                fc = it.get("fanclub") if isinstance(it, dict) else None
-                fc = fc if isinstance(fc, dict) else (it if isinstance(it, dict) else {})
-                fid = fc.get("id")
-                if fid is None:
-                    continue
-                if ids and int(fid) not in {int(x) for x in ids}:
-                    continue
-                for card in client.iter_cards(int(fid), page_limit=2):
-                    url = live_url_of(card)
-                    if not url:
-                        media = card.get("media")
-                        if isinstance(media, dict) and media.get("isOnLive"):
-                            url = live_url_from_detail(client, card, int(fid))
-                    if url:
-                        targets.append(
-                            {
-                                "fanclub_id": int(fid),
-                                "card_id": str(card.get("id")),
-                                "title": live_title_of(card),
-                                "url": url,
-                            }
-                        )
-            if not targets:
-                print("当前没有正在直播的流。")
-                return 0
-        else:
-            if not (args.card_id and args.fanclub_id):
-                print("需要 --card-id 与 --fanclub-id，或使用 --on-air", file=sys.stderr)
-                return 2
-            card = client.get_card(int(args.card_id), int(args.fanclub_id))
-            # Same gate the watcher uses: a playbackUrl on a card that is not on
-            # air points at an IVS channel that has already been torn down.
-            url = live_url_of(card)
-            if not url:
-                print("该卡片当前不在直播中（isOnLive 为假或无播放地址）。", file=sys.stderr)
-                return 1
-            targets.append(
-                {
-                    "fanclub_id": int(args.fanclub_id),
-                    "card_id": str(args.card_id),
-                    "title": live_title_of(card),
-                    "url": url,
-                }
-            )
-
         recs = []
         for t in targets:
-            print(f"录制中: {t['title']} (card {t['card_id']}) – Ctrl+C 停止")
+            final_t = t
+            if getattr(args, "on_air", False) and callable(getattr(client, "get_card", None)):
+                try:
+                    final_t = refresh_live_target(
+                        client,
+                        fanclub_id=int(t["fanclub_id"]),
+                        card_id=str(t["card_id"]),
+                        fanclub_name=str(t.get("fanclub_name") or ""),
+                    )
+                except LiveError as e:
+                    print(f"跳过已失效目标: {e}", file=sys.stderr)
+                    continue
+            print(f"录制中: {final_t['title']} (card {final_t['card_id']}) – Ctrl+C 停止")
             r = LiveRecorder(
                 cfg,
                 db,
-                fanclub_id=t["fanclub_id"],
-                card_id=t["card_id"],
-                title=t["title"],
-                url=t["url"],
+                fanclub_id=final_t["fanclub_id"],
+                card_id=final_t["card_id"],
+                title=final_t["title"],
+                url=final_t["url"],
             )
             r.start()
             recs.append(r)
+        if not recs:
+            print("未启动任何录制（目标可能均已下播或失效）。", file=sys.stderr)
+            return 1
         try:
             while any(r.is_alive() for r in recs):
                 for _ in range(5):
@@ -450,6 +472,7 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--card-id", default=None, help="卡片 id")
     r.add_argument("--fanclub-id", dest="fanclub_id", type=int, default=None, help="社区 id")
     r.add_argument("--on-air", action="store_true", dest="on_air", help="自动找当前正在直播的流")
+    r.add_argument("--probe-only", action="store_true", dest="probe_only", help="仅预检并列出当前在播流，不启动录制")
 
     ex = sub.add_parser("export", help="导出离线 HTML 或 Markdown 归档")
     ex.add_argument("--format", choices=("html", "md"), default="html", help="导出格式（默认 html）")
@@ -505,6 +528,8 @@ def main(argv: list[str] | None = None) -> int:
             with DataDirWriteLock(Path(cfg["_root"]), role="cli:watch"):
                 return cmd_watch(cfg, args)
         if args.cmd == "record":
+            if getattr(args, "probe_only", False):
+                return cmd_record(cfg, args)
             with DataDirWriteLock(Path(cfg["_root"]), role="cli:record"):
                 return cmd_record(cfg, args)
         if args.cmd == "export":
