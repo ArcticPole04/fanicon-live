@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -58,6 +59,7 @@ OFFLINE_SCRIPTS = [
     "tests_live_safety_and_coverage.py",
     "tests_structured_errors_and_diag.py",
     "tests_live_probe_and_confirm.py",
+    "tests_architecture_guards.py",
 ]
 
 INTEGRATION_SCRIPTS = [
@@ -86,6 +88,7 @@ def _run(cmd: list[str], env: dict[str, str], *, verbose: bool) -> tuple[bool, f
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run fanicon-live test suites")
     parser.add_argument("--all", action="store_true", help="Include live/ffmpeg integration scripts")
+    parser.add_argument("--no-lint", action="store_true", help="Skip pre-flight compileall / ruff lint check")
     parser.add_argument("-v", "--verbose", action="store_true", help="Stream test output")
     args = parser.parse_args(argv)
 
@@ -95,9 +98,44 @@ def main(argv: list[str] | None = None) -> int:
     env["PYTHONPATH"] = f"{ROOT}{os.pathsep}{py_path}" if py_path else str(ROOT)
 
     failures: list[tuple[str, str]] = []
+    total = 0
     t_total = time.monotonic()
 
+    # 0. Pre-flight static syntax & ruff lint gate (matches CI pyproject.toml)
+    if not args.no_lint:
+        total += 1
+        ok, dt, out = _run(
+            [
+                sys.executable,
+                "-m",
+                "compileall",
+                "-q",
+                "fanicon_archive",
+                "gui",
+                "main.py",
+                "gui_main.py",
+                "run_tests.py",
+                "tests",
+                "tools",
+            ],
+            env,
+            verbose=args.verbose,
+        )
+        print(f"[{'PASS' if ok else 'FAIL'}] compileall  {dt:.2f}s")
+        if not ok:
+            failures.append(("compileall", out))
+        ruff_bin = shutil.which("ruff")
+        if ruff_bin:
+            total += 1
+            ok, dt, out = _run([ruff_bin, "check", "."], env, verbose=args.verbose)
+            print(f"[{'PASS' if ok else 'FAIL'}] ruff check .  {dt:.2f}s")
+            if not ok:
+                failures.append(("ruff", out))
+        else:
+            print("[SKIP] ruff check . (ruff not installed)")
+
     # 1. Standard unittest suites in one invocation
+    total += 1
     unittest_targets = [f"tests.{m}" for m in UNITTEST_MODULES]
     ok, dt, out = _run([sys.executable, "-m", "unittest", *unittest_targets], env, verbose=args.verbose)
     print(f"[{'PASS' if ok else 'FAIL'}] unittest ({', '.join(UNITTEST_MODULES)})  {dt:.2f}s")
@@ -109,7 +147,6 @@ def main(argv: list[str] | None = None) -> int:
     if args.all:
         scripts.extend(INTEGRATION_SCRIPTS)
 
-    total = 1
     for script in scripts:
         path = TESTS_DIR / script
         if not path.exists():

@@ -1264,7 +1264,6 @@ class RecentSyncTab(QWidget):
         fc_name = str(item.get("fanclub_name") or item.get("fanclub_id") or "")
         src_zh = _SOURCE_LABEL.get(str(item.get("source") or ""), str(item.get("source") or ""))
         kind_key = str(item.get("media_kind") or "")
-        kind_zh = _KIND_LABEL.get(kind_key, kind_key or "—")
         st_key = str(item.get("status") or "")
         st_zh = _STATUS_LABEL.get(st_key, st_key)
         size_str = _fmt_size(int(item.get("_size") or 0))

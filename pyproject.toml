@@ -1,0 +1,30 @@
+[tool.ruff]
+target-version = "py312"
+line-length = 120
+include = [
+    "fanicon_archive/**/*.py",
+    "gui/**/*.py",
+    "tests/**/*.py",
+    "tools/**/*.py",
+    "main.py",
+    "gui_main.py",
+    "run_tests.py",
+]
+
+[tool.ruff.lint]
+# High-signal correctness & bug-prevention rules (zero stylistic churn):
+#   E9:   syntax/IO errors
+#   F63:  invalid print/syntax assertions
+#   F7:   syntax errors in forward annotations/statements
+#   F82:  undefined names / duplicate arguments
+#   F401: unused imports
+#   F841: unused local variables
+#   B006: mutable default arguments
+#   B007: unused loop control variables
+#   B018: useless expressions
+#   B023: function definition does not bind loop variable
+select = ["E9", "F63", "F7", "F82", "F401", "F841", "B006", "B007", "B018", "B023"]
+
+[tool.ruff.lint.per-file-ignores]
+# Allow intentional test fixture assignments / loop placeholders where needed
+"tests/**/*.py" = ["B007", "B018"]

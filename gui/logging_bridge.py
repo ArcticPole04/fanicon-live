@@ -10,6 +10,8 @@ from typing import Callable
 
 from PySide6.QtCore import QObject, Signal
 
+from fanicon_archive.util import RedactingFormatter
+
 # Sessions used to pile up forever: one file per window open, never pruned.
 # `session_20261122_120047.log` etc. were 198-byte stubs (window opened, no task
 # run) sitting next to the real logs and making the directory unreadable.
@@ -151,7 +153,7 @@ def install_qt_logging(
     """
     # Panel + console format carries the month-day: a watch session left running
     # overnight used to be unreadable because only the clock was shown.
-    fmt = logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s", "%m-%d %H:%M:%S")
+    fmt = RedactingFormatter("%(asctime)s %(levelname)s %(name)s: %(message)s", "%m-%d %H:%M:%S")
     root = logging.getLogger()
     root.setLevel(level)
 
@@ -175,7 +177,7 @@ def install_qt_logging(
     if log_file is not None:
         file_path = Path(log_file)
         file_path.parent.mkdir(parents=True, exist_ok=True)
-        file_fmt = logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s", "%Y-%m-%d %H:%M:%S")
+        file_fmt = RedactingFormatter("%(asctime)s %(levelname)s %(name)s: %(message)s", "%Y-%m-%d %H:%M:%S")
         if max_mb and max_mb > 0:
             fh: logging.Handler = logging.handlers.RotatingFileHandler(
                 file_path,

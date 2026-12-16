@@ -821,8 +821,6 @@ class Syncer:
         movie = msg.get("movie") or {}
         voice = msg.get("voice") or {}
         telephone = msg.get("telephone") or {}
-        stamp = msg.get("stamp") or {}
-        gift = msg.get("gift") or {}
 
         pull(image.get("fileUrl"), "image")
         pull(movie.get("fileUrl") or movie.get("url"), "video")

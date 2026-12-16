@@ -34,7 +34,15 @@ from .client import ApiError, FaniconClient, is_auth_error
 from .db import Database
 from .lock import PROCESS_OWNER_TOKEN
 from .media import find_ffmpeg
-from .util import ensure_dir, redact_text, resolve_under_root, safe_name, to_rel_under_root, url_fingerprint
+from .util import (
+    ensure_dir,
+    redact_text,
+    resolve_under_root,
+    safe_finite_float,
+    safe_name,
+    to_rel_under_root,
+    url_fingerprint,
+)
 
 log = logging.getLogger("fanicon.live")
 
@@ -370,7 +378,10 @@ def _parse_card_ts(val: Any) -> float | None:
     if val is None or val == "" or isinstance(val, bool):
         return None
     if isinstance(val, (int, float)):
-        v = float(val)
+        try:
+            v = float(val)
+        except OverflowError:
+            return None
         if not math.isfinite(v) or v <= 0:
             return None
         return v / 1000.0 if v > 1e12 else v
@@ -437,12 +448,7 @@ def evaluate_live_coverage(
     reason = str(stop_reason or "").strip().lower()
     seq = max(1, int(attempt_seq or 1))
     segs = max(0, int(segments_count or 0))
-    try:
-        dur = float(media_duration_sec or 0.0)
-    except (TypeError, ValueError):
-        dur = 0.0
-    if not math.isfinite(dur) or dur < 0.0:
-        dur = 0.0
+    dur = safe_finite_float(media_duration_sec, 0.0, min_val=0.0)
 
     if manual_merge:
         return "partial"
@@ -1201,11 +1207,11 @@ def _concat_ts_to_mp4(
         registered = False
         err_chunks: list[bytes] = []
 
-        def _drain_stderr() -> None:
-            if proc.stderr is None:
+        def _drain_stderr(stream=proc.stderr, chunks=err_chunks) -> None:
+            if stream is None:
                 return
             try:
-                err_chunks.append(proc.stderr.read() or b"")
+                chunks.append(stream.read() or b"")
             except Exception:  # noqa: BLE001
                 pass
 

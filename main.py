@@ -16,12 +16,24 @@ from fanicon_archive.sync import Syncer
 
 
 def setup_log(verbose: bool = False) -> None:
+    from fanicon_archive.util import RedactingFormatter
+
     level = logging.DEBUG if verbose else logging.INFO
-    logging.basicConfig(
-        level=level,
-        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-        datefmt="%Y-%m-%d %H:%M:%S",
-    )
+    root = logging.getLogger()
+    root.setLevel(level)
+    # Remove only previously installed CLI handlers so foreign test/GUI handlers
+    # (e.g. unittest.assertLogs, caplog, QtLogHandler) stay intact.
+    for h in list(root.handlers):
+        if getattr(h, "_fanicon_cli_handler", False):
+            root.removeHandler(h)
+    if not root.handlers:
+        handler = logging.StreamHandler()
+        handler.setLevel(level)
+        handler.setFormatter(
+            RedactingFormatter("%(asctime)s %(levelname)s %(name)s: %(message)s", "%Y-%m-%d %H:%M:%S")
+        )
+        handler._fanicon_cli_handler = True  # type: ignore[attr-defined]
+        root.addHandler(handler)
 
 
 def cmd_login(cfg: dict) -> int:

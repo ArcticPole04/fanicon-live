@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import hashlib
+import logging
+import math
 import re
 import time
 from pathlib import Path
@@ -181,6 +183,60 @@ def redact_url(text: str) -> str:
     return s
 
 
+def safe_int(
+    val: Any,
+    default: int,
+    *,
+    min_val: int | None = None,
+    max_val: int | None = None,
+) -> int:
+    """Parse an integer safely: rejects bool/NaN/Inf, preserves explicit 0, and clamps."""
+    if val is None or val == "" or isinstance(val, bool):
+        n = int(default)
+    elif isinstance(val, int):
+        n = val
+    elif isinstance(val, float):
+        n = int(val) if math.isfinite(val) else int(default)
+    else:
+        try:
+            n = int(str(val).strip())
+        except (TypeError, ValueError):
+            n = int(default)
+    if min_val is not None:
+        n = max(int(min_val), n)
+    if max_val is not None:
+        n = min(int(max_val), n)
+    return n
+
+
+def safe_finite_float(
+    val: Any,
+    default: float = 0.0,
+    *,
+    min_val: float | None = None,
+) -> float:
+    """Parse a finite float safely: rejects bool, NaN, +/-Inf, overflow, and values < min_val.
+
+    Values below ``min_val`` are rejected and fall back to ``default`` (unlike
+    ``safe_int`` which clamps into ``[min_val, max_val]``); ``-0.0`` is
+    normalized to ``0.0``.
+    """
+    if val is None or val == "" or isinstance(val, bool):
+        f = float(default)
+    else:
+        try:
+            f = float(val)
+        except (TypeError, ValueError, OverflowError):
+            f = float(default)
+    if not math.isfinite(f):
+        f = float(default)
+    if min_val is not None and f < min_val:
+        f = float(default)
+    if f == 0.0:
+        f = 0.0
+    return f
+
+
 def redact_text(text: Any) -> str:
     """Redact credentials, signed URL params, and auth headers in arbitrary error/log text."""
     s = str(text or "")
@@ -189,3 +245,11 @@ def redact_text(text: Any) -> str:
     s = _RE_URL_IN_TEXT.sub(lambda m: redact_url(m.group(0)), s)
     s = _RE_AUTH_HEADER.sub(r"\1\2***", s)
     return s
+
+
+class RedactingFormatter(logging.Formatter):
+    """Logging formatter that guarantees URL credentials, tokens, and auth headers
+    (including inside formatted exception tracebacks) are always redacted before emission."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        return redact_text(super().format(record))

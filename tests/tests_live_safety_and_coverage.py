@@ -290,7 +290,7 @@ class TestLiveSafetyAndCoverage(unittest.TestCase):
                 f"http error via http://huser:HPass88@127.0.0.1:7890 opening {hls_url}\n"
             )
             with mock.patch.object(
-                subprocess_mod := __import__("fanicon_archive.media", fromlist=["subprocess"]).subprocess,
+                __import__("fanicon_archive.media", fromlist=["subprocess"]).subprocess,
                 "Popen",
                 side_effect=lambda *a, **kw: _DummyProc(rc=1, stderr_text=hls_stderr),
             ):

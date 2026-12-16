@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import datetime as dt
 import json
-import math
 import os
 import platform
 import re
@@ -17,7 +16,7 @@ from urllib.parse import urlparse
 from . import __version__
 from .db import Database
 from .errors import classify_error, error_meta
-from .util import redact_text, resolve_under_root
+from .util import redact_text, resolve_under_root, safe_finite_float, safe_int
 
 
 @dataclass
@@ -332,20 +331,11 @@ _RE_POSIX_USER_HOME = re.compile(r"(?:/(?:home|Users)/)[^/\s'\"<>|]+")
 
 
 def _safe_int(val: Any, default: int) -> int:
-    if val is None or val == "" or isinstance(val, bool):
-        return int(default)
-    try:
-        return int(val)
-    except (TypeError, ValueError):
-        return int(default)
+    return safe_int(val, default)
 
 
 def _safe_finite_float(val: Any) -> float:
-    try:
-        v = float(val or 0.0)
-    except (TypeError, ValueError):
-        return 0.0
-    return v if (math.isfinite(v) and v >= 0.0) else 0.0
+    return safe_finite_float(val, 0.0, min_val=0.0)
 
 
 def _sanitize_diag_text(text: Any, *, max_len: int = 300) -> str:

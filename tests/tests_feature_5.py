@@ -32,8 +32,8 @@ from PySide6.QtWidgets import QApplication, QMessageBox
 from fanicon_archive.config import load_config, save_config
 from gui.prefs import load_prefs, save_prefs
 from gui.scheduler import AutoSyncScheduler
-from gui.single_instance import WakeServer, try_activate_existing
-from gui.tray import TrayController, format_tooltip, make_app_icon
+from gui.single_instance import WakeServer
+from gui.tray import format_tooltip, make_app_icon
 
 
 class TestFeature5(unittest.TestCase):

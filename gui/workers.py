@@ -10,6 +10,7 @@ from typing import Any
 from PySide6.QtCore import QThread, Signal
 
 from fanicon_archive.cancel import CancelToken
+from fanicon_archive.util import redact_text
 
 log = logging.getLogger("fanicon.gui")
 
@@ -129,8 +130,8 @@ class LoginWorker(BaseWorker):
         except InterruptedError as e:
             self.fail.emit(str(e))
         except Exception as e:
-            log.error("login failed: %s\n%s", e, traceback.format_exc())
-            self.fail.emit(str(e))
+            log.error("login failed: %s\n%s", redact_text(e), redact_text(traceback.format_exc()))
+            self.fail.emit(redact_text(e))
 
 
 class CommunitiesWorker(BaseWorker):
@@ -176,8 +177,8 @@ class CommunitiesWorker(BaseWorker):
         except InterruptedError as e:
             self.fail.emit(str(e))
         except Exception as e:
-            log.error("list communities failed: %s\n%s", e, traceback.format_exc())
-            self.fail.emit(str(e))
+            log.error("list communities failed: %s\n%s", redact_text(e), redact_text(traceback.format_exc()))
+            self.fail.emit(redact_text(e))
 
 
 class StatusWorker(BaseWorker):
@@ -229,8 +230,8 @@ class StatusWorker(BaseWorker):
                 db.close()
             self.ok.emit(payload)
         except Exception as e:
-            log.error("status failed: %s\n%s", e, traceback.format_exc())
-            self.fail.emit(str(e))
+            log.error("status failed: %s\n%s", redact_text(e), redact_text(traceback.format_exc()))
+            self.fail.emit(redact_text(e))
 
 
 class SyncWorker(BaseWorker):
@@ -305,8 +306,8 @@ class SyncWorker(BaseWorker):
         except InterruptedError:
             self._finish_cancelled()
         except Exception as e:
-            log.error("sync failed: %s\n%s", e, traceback.format_exc())
-            self.fail.emit(str(e))
+            log.error("sync failed: %s\n%s", redact_text(e), redact_text(traceback.format_exc()))
+            self.fail.emit(redact_text(e))
 
 
 class WatcherWorker(QThread):
@@ -355,7 +356,7 @@ class WatcherWorker(QThread):
             try:
                 me = client.ensure_login()
             except ApiError as e:
-                self.failed.emit(f"登录失败：{e}")
+                self.failed.emit(f"登录失败：{redact_text(e)}")
                 return
             self.event.emit("login", {"user": me.get("name") or me.get("id")})
 
@@ -391,8 +392,8 @@ class WatcherWorker(QThread):
         except InterruptedError:
             self.done.emit({"cancelled": True})
         except Exception as e:
-            log.error("watch failed: %s\n%s", e, traceback.format_exc())
-            self.failed.emit(str(e))
+            log.error("watch failed: %s\n%s", redact_text(e), redact_text(traceback.format_exc()))
+            self.failed.emit(redact_text(e))
 
 
 class LiveProbeWorker(QThread):
@@ -419,7 +420,6 @@ class LiveProbeWorker(QThread):
         try:
             from fanicon_archive.client import ApiError, FaniconClient
             from fanicon_archive.live import probe_live_targets
-            from fanicon_archive.util import redact_text
 
             client = FaniconClient(self.cfg, cancel=self._token)
             try:
@@ -454,8 +454,6 @@ class LiveProbeWorker(QThread):
         except InterruptedError:
             self.done.emit({"cancelled": True, "targets": []})
         except Exception as e:
-            from fanicon_archive.util import redact_text
-
             log.error("live probe failed: %s\n%s", redact_text(e), redact_text(traceback.format_exc()))
             self.failed.emit(redact_text(e))
 
@@ -505,7 +503,6 @@ class RecordNowWorker(QThread):
                 probe_live_targets,
                 refresh_live_target,
             )
-            from fanicon_archive.util import redact_text
 
             client = FaniconClient(self.cfg, cancel=self._token)
             try:
@@ -542,7 +539,7 @@ class RecordNowWorker(QThread):
                                 fanclub_name=str(t.get("fanclub_name") or ""),
                             )
                         except LiveError as e:
-                            msg = str(e)
+                            msg = redact_text(e)
                             refresh_errors.append(msg)
                             log.warning("target refresh rejected %s: %s", t.get("card_id"), msg)
                             continue
@@ -596,8 +593,6 @@ class RecordNowWorker(QThread):
         except InterruptedError:
             self.done.emit({"cancelled": True})
         except Exception as e:
-            from fanicon_archive.util import redact_text
-
             log.error("record failed: %s\n%s", redact_text(e), redact_text(traceback.format_exc()))
             self.failed.emit(redact_text(e))
 
@@ -669,8 +664,8 @@ class FixLiveWorker(BaseWorker):
         except InterruptedError:
             self._finish_cancelled()
         except Exception as e:
-            log.error("fix-live failed: %s\n%s", e, traceback.format_exc())
-            self.fail.emit(str(e))
+            log.error("fix-live failed: %s\n%s", redact_text(e), redact_text(traceback.format_exc()))
+            self.fail.emit(redact_text(e))
 
 
 class RetryFailedWorker(BaseWorker):
@@ -738,8 +733,8 @@ class RetryFailedWorker(BaseWorker):
         except InterruptedError:
             self._finish_cancelled()
         except Exception as e:
-            log.error("retry-failed error: %s\n%s", e, traceback.format_exc())
-            self.fail.emit(str(e))
+            log.error("retry-failed error: %s\n%s", redact_text(e), redact_text(traceback.format_exc()))
+            self.fail.emit(redact_text(e))
 
 
 class MergeLiveWorker(BaseWorker):
@@ -769,8 +764,8 @@ class MergeLiveWorker(BaseWorker):
         except InterruptedError:
             self._finish_cancelled()
         except Exception as e:
-            log.error("merge live parts failed: %s\n%s", e, traceback.format_exc())
-            self.fail.emit(str(e))
+            log.error("merge live parts failed: %s\n%s", redact_text(e), redact_text(traceback.format_exc()))
+            self.fail.emit(redact_text(e))
 
 
 class ProxyTestWorker(QThread):
@@ -826,7 +821,7 @@ class ProxyTestWorker(QThread):
                 self.done.emit(res)
         except Exception as e:  # noqa: BLE001
             if not self._cancel_ev.is_set():
-                self.failed.emit(str(e))
+                self.failed.emit(redact_text(e))
 
 
 class ExportArchiveWorker(BaseWorker):
@@ -880,8 +875,8 @@ class ExportArchiveWorker(BaseWorker):
         except InterruptedError:
             self._finish_cancelled()
         except Exception as e:  # noqa: BLE001
-            log.debug("export archive error\n%s", traceback.format_exc())
-            self.fail.emit(str(e))
+            log.debug("export archive error\n%s", redact_text(traceback.format_exc()))
+            self.fail.emit(redact_text(e))
 
 
 class ArchiveSearchWorker(QThread):
@@ -912,7 +907,7 @@ class ArchiveSearchWorker(QThread):
                 db.close()
             self.done.emit(self.seq_id, hits, truncated)
         except Exception as e:  # noqa: BLE001
-            self.failed.emit(self.seq_id, str(e))
+            self.failed.emit(self.seq_id, redact_text(e))
 
 
 class DoctorScanWorker(QThread):
@@ -941,4 +936,4 @@ class DoctorScanWorker(QThread):
                 db.close()
             self.done.emit(report)
         except Exception as e:  # noqa: BLE001
-            self.failed.emit(str(e))
+            self.failed.emit(redact_text(e))

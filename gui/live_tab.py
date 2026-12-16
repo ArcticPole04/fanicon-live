@@ -14,7 +14,6 @@ own the FaniconClient. This widget only starts/stops them and reads the
 
 import datetime as dt
 import logging
-import math
 import os
 import subprocess
 import sys
@@ -47,6 +46,7 @@ from PySide6.QtWidgets import (
 
 from fanicon_archive.db import Database
 from fanicon_archive.live import find_parts_dir_for_recording
+from fanicon_archive.util import safe_finite_float
 
 log = logging.getLogger("fanicon.gui")
 
@@ -81,11 +81,7 @@ _STOP_REASON_TEXT = {
 
 
 def _safe_finite_dur(val: Any) -> float:
-    try:
-        dur = float(val or 0.0)
-    except (TypeError, ValueError):
-        return 0.0
-    return dur if (math.isfinite(dur) and dur > 0.0) else 0.0
+    return safe_finite_float(val, 0.0, min_val=0.0)
 
 
 def _fmt_coverage_tooltip(row: dict[str, Any]) -> str:

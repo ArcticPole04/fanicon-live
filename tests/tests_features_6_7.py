@@ -275,7 +275,6 @@ class TestFeatures67(unittest.TestCase):
             owner.deleteLater()
 
     def test_text_sync_delta_summary_and_recent_tab_display(self) -> None:
-        from unittest import mock
         import requests
         from fanicon_archive.media import MediaStore
         from fanicon_archive.sync import Syncer
@@ -580,7 +579,6 @@ class TestFeatures67(unittest.TestCase):
         self.assertEqual(kwargs["env"]["FANICON_TOAST_MSG"], evil_msg)
 
     def test_log_redaction_for_webhook_and_proxy(self) -> None:
-        import logging
         from unittest import mock
         import requests
         from fanicon_archive.client import FaniconClient

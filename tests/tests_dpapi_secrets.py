@@ -334,8 +334,6 @@ def test_legacy_session(tmp: Path) -> None:
 
 def test_chmod600_on_posix(tmp: Path) -> None:
     print("test_chmod600_on_posix (B5)")
-    import fanicon_archive.client as client_mod
-    import fanicon_archive.config as config_mod
 
     cfg_path = tmp / "config_chmod.yaml"
     cfg_path.write_text(MINIMAL.format(pw=PW, tok=TOKEN), encoding="utf-8")

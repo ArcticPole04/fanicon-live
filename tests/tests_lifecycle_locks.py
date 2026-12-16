@@ -39,9 +39,8 @@ from PySide6.QtWidgets import QApplication
 from fanicon_archive.cancel import CancelToken
 from fanicon_archive.db import Database
 from fanicon_archive.live import LiveWatcher
-from fanicon_archive.lock import DataDirWriteLock, PROCESS_OWNER_TOKEN, WriteLockError
+from fanicon_archive.lock import DataDirWriteLock, PROCESS_OWNER_TOKEN
 from fanicon_archive.media import MediaStore
-from fanicon_archive.util import url_fingerprint
 from gui.workers import _ORPHAN_WORKERS, retain_orphan_worker
 
 

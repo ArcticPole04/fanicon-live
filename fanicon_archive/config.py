@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any
 
 from .secret_store import is_protected, protect_with_status, unprotect_secret, write_private_text
+from .util import safe_int as _util_safe_int
 
 # Sentinel keys (memory-only): raw undecryptable ciphertext preserved by
 # load_config so an unrelated save cannot silently erase a foreign/corrupt
@@ -155,11 +156,7 @@ def _load_yaml(path: Path) -> dict[str, Any]:
 
 
 def _safe_int(val: Any, default: int, lo: int, hi: int) -> int:
-    try:
-        n = int(val) if val not in (None, "") else default
-    except (TypeError, ValueError):
-        n = default
-    return max(lo, min(hi, n))
+    return _util_safe_int(val, default, min_val=lo, max_val=hi)
 
 
 def _rel_or_abs(path: Path | str | None, root: Path) -> str:

@@ -29,6 +29,7 @@ a = Analysis(
         "fanicon_archive.secret_store",
         "fanicon_archive.db",
         "fanicon_archive.doctor",
+        "fanicon_archive.errors",
         "fanicon_archive.exporter",
         "fanicon_archive.live",
         "fanicon_archive.lock",

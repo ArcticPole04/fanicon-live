@@ -26,8 +26,8 @@ jobs:
           python -m pip install -r requirements.txt ruff pip-audit
       - name: Static syntax & lint check
         run: |
-          python -m compileall -q fanicon_archive gui main.py gui_main.py run_tests.py tests
-          ruff check --select E9,F63,F7,F82,F401 fanicon_archive gui main.py gui_main.py run_tests.py
+          python -m compileall -q fanicon_archive gui main.py gui_main.py run_tests.py tests tools
+          ruff check .
       - name: Dependency vulnerability audit
         run: python -m pip_audit -r requirements.txt
       - name: Secret & sensitive-file guard
@@ -37,7 +37,14 @@ jobs:
           from pathlib import Path
 
           tracked = [p for p in subprocess.check_output(['git', 'ls-files'], text=True).splitlines() if p.strip()]
-          bad_names = [p for p in tracked if re.search(r'(^|/)(config\.yaml|session\.json|cookies\.(txt|json)|sqlite\.db|\.env)$', p, re.I)]
+          bad_names = [
+              p for p in tracked
+              if re.search(
+                  r'(^|/)(config\.ya?ml(\.[^/]+)?|config[^/]*\.bak|session\.json[^/]*|cookies[^/]*\.(txt|json)[^/]*|[^/]+\.(db|sqlite|sqlite3)(-(wal|shm|journal))?|\.env(\.[^/]+)?)$',
+                  p,
+                  re.I,
+              ) and not p.lower().endswith('.env.example')
+          ]
           assert not bad_names, f'Sensitive files tracked in git: {bad_names}'
 
           rx_list = [
@@ -77,4 +84,4 @@ jobs:
       - name: Run full test suite
         env:
           QT_QPA_PLATFORM: offscreen
-        run: python run_tests.py --all
+        run: python run_tests.py --all --no-lint
