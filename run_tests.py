@@ -56,6 +56,7 @@ OFFLINE_SCRIPTS = [
     "tests_p4_batch_b.py",
     "tests_aria2_backend.py",
     "tests_live_safety_and_coverage.py",
+    "tests_structured_errors_and_diag.py",
 ]
 
 INTEGRATION_SCRIPTS = [

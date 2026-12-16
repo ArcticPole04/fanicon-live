@@ -348,16 +348,19 @@ def cmd_doctor(cfg: dict, args: argparse.Namespace) -> int:
     """扫描本地归档空间占用、残留临时文件与缺失记录。"""
     from fanicon_archive.doctor import (
         clean_residuals,
+        export_diagnostic_report,
         mark_missing_for_retry,
         recover_cancelled_skips,
         scan_archive_health,
     )
+    from fanicon_archive.errors import error_meta
 
     db_path = Path(cfg["db_path"])
     if not db_path.exists():
         print("尚无数据库，先运行: python main.py sync", file=sys.stderr)
         return 1
-    db = Database(db_path, tool_root=Path(cfg["_root"]))
+    root = Path(cfg["_root"])
+    db = Database(db_path, tool_root=root)
     try:
         rep = scan_archive_health(db, cfg)
         print(f"空间统计: {len(rep.storage)} 个社区, {rep.total_files} 个文件, 总计 {rep.total_bytes} bytes")
@@ -368,6 +371,9 @@ def cmd_doctor(cfg: dict, args: argparse.Namespace) -> int:
             )
         print(f"残留项: {len(rep.residuals)} ({rep.residual_bytes} bytes)")
         print(f"缺失项: {len(rep.missing)}")
+        if rep.error_counts:
+            parts = [f"{code}({error_meta(code)['label']})={cnt}" for code, cnt in rep.error_counts.items()]
+            print(f"错误分类汇总: {', '.join(parts)}")
         if getattr(args, "clean", False) and rep.residuals:
             c_res = clean_residuals(rep.residuals, rep.media_root)
             print(f"已清理: files={c_res['removed_files']} dirs={c_res['removed_dirs']} freed={c_res['freed_bytes']}")
@@ -379,6 +385,16 @@ def cmd_doctor(cfg: dict, args: argparse.Namespace) -> int:
         if getattr(args, "recover_cancelled", False) and rec_dry["candidates"] > 0:
             rec_res = recover_cancelled_skips(db, dry_run=False)
             print(f"已恢复历史取消记录为待补拉: {rec_res['updated']}")
+        export_diag = getattr(args, "export_diag", None)
+        if export_diag is not None:
+            if str(export_diag).strip():
+                raw_out = Path(str(export_diag).strip())
+                out_p = raw_out if raw_out.is_absolute() else (root / raw_out).resolve()
+            else:
+                stamp = time.strftime("%Y%m%d_%H%M%S", time.localtime())
+                out_p = (root / "exports" / f"diagnostic_{stamp}.json").resolve()
+            written = export_diagnostic_report(db, cfg, out_p)
+            print(f"已导出脱敏诊断摘要: {written}")
     finally:
         db.close()
     return 0
@@ -448,6 +464,14 @@ def build_parser() -> argparse.ArgumentParser:
     doc.add_argument("--clean", action="store_true", help="清理残留 .part/.tmp 文件与空分片目录")
     doc.add_argument("--mark-missing", action="store_true", help="将本地缺失的 ok 记录标记为待补拉")
     doc.add_argument("--recover-cancelled", action="store_true", help="将历史误标 skip 的取消记录恢复为待补拉")
+    doc.add_argument(
+        "--export-diag",
+        nargs="?",
+        const="",
+        default=None,
+        metavar="PATH",
+        help="导出脱敏结构化诊断摘要（支持 .json/.md，默认写入 exports/diagnostic_*.json）",
+    )
     return p
 
 

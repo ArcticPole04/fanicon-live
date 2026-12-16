@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import logging
+import time
 from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import Qt, Slot
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QFileDialog,
     QFrame,
     QHBoxLayout,
     QHeaderView,
@@ -23,7 +25,13 @@ from PySide6.QtWidgets import (
 )
 
 from fanicon_archive.db import Database
-from fanicon_archive.doctor import DoctorReport, clean_residuals, mark_missing_for_retry
+from fanicon_archive.doctor import (
+    DoctorReport,
+    clean_residuals,
+    export_diagnostic_report,
+    mark_missing_for_retry,
+)
+from fanicon_archive.errors import error_meta
 
 from .widgets import make_card, make_hint, make_section_title
 from .workers import DoctorScanWorker
@@ -78,6 +86,13 @@ class DoctorPanel(QWidget):
         head = QHBoxLayout()
         head.addWidget(make_section_title("社区空间占用分析"))
         head.addStretch(1)
+        self.btn_export_diag = QPushButton("导出诊断摘要")
+        self.btn_export_diag.setObjectName("GhostBtn")
+        self.btn_export_diag.setToolTip(
+            "导出脱敏后的结构化诊断清单（JSON/Markdown），不含原始日志、数据库、账号密码或 Cookie"
+        )
+        self.btn_export_diag.clicked.connect(self.on_export_diagnostic)
+        head.addWidget(self.btn_export_diag)
         self.btn_scan = QPushButton("开始体检扫描")
         self.btn_scan.setObjectName("PrimaryBtn")
         self.btn_scan.clicked.connect(self.on_scan)
@@ -192,10 +207,17 @@ class DoctorPanel(QWidget):
         if not isinstance(report_obj, DoctorReport):
             return
         self._report = report_obj
-        self.lbl_summary.setText(
+        summary_txt = (
             f"共 {len(report_obj.storage)} 个社区 · {report_obj.total_files} 个文件 · "
             f"总占用 {_fmt_bytes(report_obj.total_bytes)}"
         )
+        if report_obj.error_counts:
+            err_parts = [
+                f"{error_meta(code)['label']} {cnt}"
+                for code, cnt in list(report_obj.error_counts.items())[:4]
+            ]
+            summary_txt += f" · 异常分布：{' / '.join(err_parts)}"
+        self.lbl_summary.setText(summary_txt)
 
         self.tbl_storage.setRowCount(0)
         total_b = max(1, report_obj.total_bytes)
@@ -302,6 +324,51 @@ class DoctorPanel(QWidget):
             self.owner.recent_tab.refresh(force=True)
         QMessageBox.information(self, "已标记", f"已将 {n} 条记录标记为待补拉。")
         self.on_scan()
+
+    @Slot()
+    def on_export_diagnostic(self) -> None:
+        root = Path(getattr(self.owner, "root", "."))
+        cfg = dict(getattr(self.owner, "cfg", None) or {})
+        cfg.setdefault("_root", str(root))
+        db_path = Path(cfg.get("db_path") or (root / "sqlite.db"))
+        if not db_path.exists():
+            QMessageBox.information(self, "导出诊断摘要", "尚无本地数据库，请先执行一次同步或录制。")
+            return
+        stamp = time.strftime("%Y%m%d_%H%M%S", time.localtime())
+        default_dir = root / "exports"
+        default_path = default_dir / f"diagnostic_{stamp}.json"
+        chosen, flt = QFileDialog.getSaveFileName(
+            self,
+            "导出脱敏诊断摘要",
+            str(default_path),
+            "JSON 诊断清单 (*.json);;Markdown 诊断报告 (*.md)",
+        )
+        if not chosen:
+            return
+        target = Path(chosen)
+        fmt: str | None = None
+        if not target.suffix and "markdown" in str(flt or "").lower():
+            target = target.with_suffix(".md")
+            fmt = "md"
+        db: Database | None = None
+        try:
+            db = Database(db_path, tool_root=root)
+            written = export_diagnostic_report(db, cfg, target, fmt=fmt)
+        except Exception as e:  # noqa: BLE001
+            log.warning("export diagnostic failed: %s", e)
+            QMessageBox.warning(self, "导出失败", f"导出诊断摘要失败：{e}")
+            return
+        finally:
+            if db is not None:
+                try:
+                    db.close()
+                except Exception:  # noqa: BLE001
+                    pass
+        QMessageBox.information(
+            self,
+            "导出完成",
+            f"已导出脱敏诊断摘要：\n{written}\n\n（已排除原始日志、sqlite.db、config.yaml、session.json 与 cookies.txt）",
+        )
 
     def shutdown(self) -> None:
         still_running: set[DoctorScanWorker] = set()
