@@ -14,6 +14,7 @@ own the FaniconClient. This widget only starts/stops them and reads the
 
 import datetime as dt
 import logging
+import math
 import os
 import subprocess
 import sys
@@ -45,7 +46,7 @@ from fanicon_archive.live import find_parts_dir_for_recording
 
 log = logging.getLogger("fanicon.gui")
 
-# status -> (label, colour key)
+# status -> label
 _STATUS_TEXT = {
     "recording": "录制中",
     "completed": "完成",
@@ -53,6 +54,72 @@ _STATUS_TEXT = {
     "stopped": "已停止",
     "failed": "失败",
 }
+
+# coverage -> label (orthogonal to task completion status)
+_COVERAGE_TEXT = {
+    "proven": "已证实完整",
+    "partial": "部分片段",
+    "unknown": "未证实",
+}
+
+_STOP_REASON_TEXT = {
+    "eof": "流正常结束 (EOF)",
+    "manual_stop": "手动停止",
+    "limit_seconds": "达到录制时长上限",
+    "limit_bytes": "达到录制大小上限",
+    "error_exit": "录制进程异常退出",
+    "stall_timeout": "拉流超时卡顿",
+    "startup_timeout": "起播无数据超时",
+    "interrupted": "异常退出中断",
+    "manual_merge": "手动补合并中断分片",
+    "legacy": "旧版本历史记录",
+}
+
+
+def _safe_finite_dur(val: Any) -> float:
+    try:
+        dur = float(val or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+    return dur if (math.isfinite(dur) and dur > 0.0) else 0.0
+
+
+def _fmt_coverage_tooltip(row: dict[str, Any]) -> str:
+    st = str(row.get("status") or "").strip().lower()
+    if st == "recording":
+        seq = int(row.get("attempt_seq") or 1)
+        lines = ["状态：录制进行中", "完整度将在录制结束并完成分片校验后评估。"]
+        if seq > 1:
+            lines.append(f"录制尝试：第 {seq} 次（存在重连/补录）")
+        return "\n".join(lines)
+    cov = str(row.get("coverage") or "unknown").lower()
+    cov_lbl = _COVERAGE_TEXT.get(cov, cov or "未证实")
+    reason = str(row.get("stop_reason") or "").strip().lower()
+    reason_lbl = _STOP_REASON_TEXT.get(reason, reason or "无")
+    segs = int(row.get("segments_count") or 0)
+    dur = _safe_finite_dur(row.get("media_duration_sec"))
+    seq = int(row.get("attempt_seq") or 1)
+    lines = [
+        f"完整度：{cov_lbl}（{cov.upper()}）",
+        f"结束原因：{reason_lbl}",
+    ]
+    if seq > 1:
+        lines.append(f"录制尝试：第 {seq} 次（存在重连/补录）")
+    if segs > 0:
+        lines.append(f"已写分片：{segs} 个 TS 分片")
+    if dur > 0:
+        mins, secs = divmod(int(round(dur)), 60)
+        hrs, mins = divmod(mins, 60)
+        dur_txt = f"{hrs} 时 {mins} 分 {secs} 秒" if hrs else (f"{mins} 分 {secs} 秒" if mins else f"{secs} 秒")
+        lines.append(f"实测媒体时长：{dur_txt}")
+    if cov == "unknown":
+        lines.append("说明：MP4 封装完成不等于已证实整场无缺口。")
+    elif cov == "partial":
+        lines.append("说明：已知存在中断、重连、限额或手动补合并，仅包含部分片段。")
+    err = str(row.get("error") or "").strip()
+    if err:
+        lines.append(f"备注/错误：{err}")
+    return "\n".join(lines)
 
 
 def _open_path(path: Path) -> None:
@@ -311,9 +378,9 @@ class LiveTab(QWidget):
         head.addWidget(self.lbl_summary)
         lay.addLayout(head)
 
-        self.tbl = QTableWidget(0, 6)
+        self.tbl = QTableWidget(0, 7)
         self.tbl.setHorizontalHeaderLabels(
-            ["状态", "标题", "社区", "大小", "时长", "开始"]
+            ["状态", "标题", "社区", "大小", "时长", "开始", "完整度"]
         )
         hh = self.tbl.horizontalHeader()
         hh.setSectionResizeMode(0, QHeaderView.ResizeToContents)
@@ -322,6 +389,7 @@ class LiveTab(QWidget):
         hh.setSectionResizeMode(3, QHeaderView.ResizeToContents)
         hh.setSectionResizeMode(4, QHeaderView.ResizeToContents)
         hh.setSectionResizeMode(5, QHeaderView.ResizeToContents)
+        hh.setSectionResizeMode(6, QHeaderView.ResizeToContents)
         self.tbl.verticalHeader().setVisible(False)
         self.tbl.setAlternatingRowColors(True)
         self.tbl.setSelectionBehavior(QAbstractItemView.SelectRows)
@@ -335,8 +403,8 @@ class LiveTab(QWidget):
 
         lay.addWidget(
             _hint(
-                "双击某行打开所在文件夹。录制中异常退出会留下「部分」记录，"
-                "选中后点「合并选中分片」或右键即可一键合并为 MP4。"
+                "双击某行打开所在文件夹。「完成」仅表示 MP4 封装可播放，是否整场录全以「完整度」列为准。"
+                "录制中异常退出会留下「部分」记录，选中后点「合并选中分片」或右键即可合并为 MP4。"
             )
         )
         self.refresh_table()
@@ -455,6 +523,10 @@ class LiveTab(QWidget):
                     else r.get("finished_at"),
                     r.get("error"),
                     r.get("local_path"),
+                    r.get("coverage"),
+                    r.get("stop_reason"),
+                    r.get("segments_count"),
+                    round(_safe_finite_dur(r.get("media_duration_sec")), 1),
                     fc_names.get(int(r["fanclub_id"]), "") if r.get("fanclub_id") is not None else "",
                 )
                 for r in rows
@@ -475,9 +547,9 @@ class LiveTab(QWidget):
             if prev_rec_id is not None and rid == prev_rec_id:
                 selected_row = row
             st = str(r.get("status") or "")
+            tip = _fmt_coverage_tooltip(r)
             status_item = QTableWidgetItem(_STATUS_TEXT.get(st, st or "—"))
-            if st == "failed":
-                status_item.setToolTip(str(r.get("error") or ""))
+            status_item.setToolTip(tip)
             self.tbl.setItem(row, 0, status_item)
             title = str(r.get("title") or "") or str(r.get("card_id") or "")
             if st == "failed" and r.get("error"):
@@ -495,6 +567,11 @@ class LiveTab(QWidget):
                 QTableWidgetItem(_fmt_duration(r.get("started_at"), disp_end)),
             )
             self.tbl.setItem(row, 5, QTableWidgetItem(_fmt_time(r.get("started_at"))))
+            cov = str(r.get("coverage") or "unknown").lower()
+            cov_text = "—" if st == "recording" else _COVERAGE_TEXT.get(cov, cov or "未证实")
+            cov_item = QTableWidgetItem(cov_text)
+            cov_item.setToolTip(tip)
+            self.tbl.setItem(row, 6, cov_item)
             # stash local_path on UserRole and full row dict on UserRole+1
             status_item.setData(Qt.UserRole, str(r.get("local_path") or ""))
             status_item.setData(Qt.UserRole + 1, dict(r))

@@ -29,14 +29,13 @@ from urllib.parse import urlparse
 import requests
 
 from .cancel import CancelToken
-from .util import redact_url
+from .util import redact_text, redact_url
 
 log = logging.getLogger("fanicon.aria2")
 
 ProgressCb = Callable[[dict[str, Any]], None]
 
 _SIZE_RE = re.compile(r"^(\d+)([KMGkmg])?$")
-_URL_IN_TEXT_RE = re.compile(r"[a-z][a-z0-9+.-]*://[^\s'\"<>|]+", re.IGNORECASE)
 # Match only 4xx/5xx error status codes so normal HTTP 200/206 lines never mask failures.
 _STATUS_RE = re.compile(r"status=([45]\d{2})\b|HTTP(?:/\d(?:\.\d)?)?\s+([45]\d{2})\b", re.IGNORECASE)
 _PROGRESS_RE = re.compile(
@@ -127,8 +126,8 @@ def normalize_speed_limit(val: Any) -> str:
 
 
 def _redact_text(text: str) -> str:
-    """Redact any HTTP(S) URLs (credentials/query tokens) embedded in aria2 output."""
-    return _URL_IN_TEXT_RE.sub(lambda m: redact_url(m.group(0)), text)
+    """Redact credentials, signed query params, and auth headers in aria2 output."""
+    return redact_text(text)
 
 
 def find_aria2(cfg: dict[str, Any] | None = None) -> str | None:

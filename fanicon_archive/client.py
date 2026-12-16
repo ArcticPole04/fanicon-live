@@ -13,7 +13,7 @@ from urllib.parse import urlencode
 import requests
 
 from .secret_store import decode_session_payload, encode_session_payload, write_private_text
-from .util import sleep_rate, redact_url
+from .util import redact_text, redact_url, sleep_rate
 
 log = logging.getLogger("fanicon.client")
 
@@ -118,8 +118,14 @@ class FaniconClient:
 
     # ---------- session persistence ----------
     def save_session(self, path: Path) -> None:
+        cookies = self.session.cookies.get_dict()
+        if not cookies:
+            # Never create an empty session file or clobber an existing file
+            # on disk (including DPAPI-encrypted files) with an empty jar.
+            log.warning("skip saving empty session (no cookies): %s", path)
+            return
         data = {
-            "cookies": self.session.cookies.get_dict(),
+            "cookies": cookies,
             "csrf_token": self.csrf_token,
             "saved_at": int(time.time()),
         }
@@ -145,9 +151,15 @@ class FaniconClient:
         if not isinstance(data, dict):
             log.warning("bad session file: %s", path)
             return False
-        for k, v in (data.get("cookies") or {}).items():
+        raw_cookies = data.get("cookies")
+        if not isinstance(raw_cookies, dict) or not raw_cookies:
+            log.warning("session file has no cookies (preserving current state): %s", path)
+            return False
+        for k, v in raw_cookies.items():
             self.session.cookies.set(k, v, domain="fanicon.net")
-        self.csrf_token = data.get("csrf_token")
+        tok = data.get("csrf_token")
+        if tok:
+            self.csrf_token = tok
         log.info("session loaded: %s", path)
         return True
 
@@ -313,9 +325,9 @@ class FaniconClient:
                 raise
             except Exception as e:
                 last_err = e
-                log.warning("request failed %s %s attempt=%s: %s", method, path, attempt, e)
+                log.warning("request failed %s %s attempt=%s: %s", method, path, attempt, redact_text(e))
                 sleep_rate(min(2.0 * attempt, 6.0))
-        raise ApiError(f"request failed after retries: {last_err}")
+        raise ApiError(f"request failed after retries: {redact_text(last_err)}")
 
     def get(self, path: str, **params) -> dict:
         return self.request("GET", path, params=params or None)
@@ -327,20 +339,26 @@ class FaniconClient:
     def login_with_password(self, fanicon_id: str, password: str) -> dict:
         if not fanicon_id or not password:
             raise ApiError("config 里需要 fanicon_id 和 password")
-        self.refresh_csrf()
-        log.info("login as %s ...", fanicon_id)
-        data = self.post(
-            "/fan/accounts/findFromFaniconId",
-            {"faniconId": fanicon_id, "password": password},
-        )
-        # refresh csrf after login (cookie may rotate)
         try:
             self.refresh_csrf()
+            log.info("login as %s ...", fanicon_id)
+            self.post(
+                "/fan/accounts/findFromFaniconId",
+                {"faniconId": fanicon_id, "password": password},
+            )
+            # refresh csrf after login (cookie may rotate)
+            try:
+                self.refresh_csrf()
+            except Exception:
+                pass
+            me = self.get_me()
+            log.info("login ok: id=%s name=%s", dig_user(me, "id"), dig_user(me, "name"))
+            return me
         except Exception:
-            pass
-        me = self.get_me()
-        log.info("login ok: id=%s name=%s", dig_user(me, "id"), dig_user(me, "name"))
-        return me
+            # Drop any guest/CSRF cookies acquired during /web/signin so a
+            # later finally: save_session() cannot overwrite a valid session.
+            self._clear_auth()
+            raise
 
     def _clear_auth(self) -> None:
         clear = getattr(self.session.cookies, "clear", None)
@@ -360,7 +378,7 @@ class FaniconClient:
                 try:
                     self.refresh_csrf()
                 except Exception as e:
-                    log.warning("csrf refresh after cookies: %s", e)
+                    log.warning("csrf refresh after cookies: %s", redact_text(e))
                 me = self.get_me()
                 self.save_session(session_path)
                 return me
@@ -693,7 +711,7 @@ def probe_connectivity(
             return ok, int(r.status_code), ms, "" if ok else f"HTTP {r.status_code}"
         except requests.RequestException as e:
             ms = int((time.monotonic() - t0) * 1000)
-            return False, None, ms, str(e)[:200]
+            return False, None, ms, redact_text(e)[:200]
         finally:
             if callable(on_session):
                 on_session(None)
@@ -702,7 +720,7 @@ def probe_connectivity(
     ok, status, ms, err = _hit(via_proxy=proxy_url if use_proxy else None, t_sec=timeout)
     result: dict[str, Any] = {
         "route": "proxy" if use_proxy else "direct",
-        "proxy_url": proxy_url if use_proxy else "",
+        "proxy_url": redact_url(proxy_url) if use_proxy else "",
         "ok": ok,
         "status": status,
         "ms": ms,

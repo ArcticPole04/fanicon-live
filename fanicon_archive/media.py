@@ -32,6 +32,7 @@ from .util import (
     ensure_dir,
     ext_from_url,
     filename_from_url,
+    redact_text,
     redact_url,
     resolve_under_root,
     safe_name,
@@ -244,7 +245,12 @@ class MediaStore:
         if s is not None:
             return s
         s = requests.Session()
-        s.headers.update(dict(self.session.headers))
+        # Copy benign client headers (UA/Accept/Referer) but strip auth-bearing
+        # headers so CDN/cross-origin media downloads never receive site tokens.
+        for hk, hv in dict(self.session.headers).items():
+            if hk.lower() in {"authorization", "cookie", "x-csrf-token"}:
+                continue
+            s.headers[hk] = hv
         try:
             s.cookies.update(self.session.cookies)
         except Exception:
@@ -462,7 +468,7 @@ class MediaStore:
                 status="skip",
                 error="realtime IVS playbackUrl (expired after live)",
             )
-            log.info("skip expired live playbackUrl: %s", url[:120])
+            log.info("skip expired live playbackUrl: %s", redact_url(url)[:120])
             self._thread_state.last_outcome = "skip"
             return None
 
@@ -470,7 +476,7 @@ class MediaStore:
         hls = is_hls_url(url)
 
         if not force and self.skip_existing and self.db.media_done(fp, source, str(ref_id)):
-            log.info("skip existing media: %s", url)
+            log.info("skip existing media: %s", redact_url(url))
             self._thread_state.last_outcome = "skip"
             return None
 
@@ -564,7 +570,7 @@ class MediaStore:
                         else:
                             out = self._download_http(url, dest, use_proxy=use_proxy)
                         self.db.mark_media(fp, source, str(ref_id), status="ok", local_path=self._store_path(out))
-                        log.info("download media: %s -> %s (%s bytes)", url, out, out.stat().st_size)
+                        log.info("download media: %s -> %s (%s bytes)", redact_url(url), out, out.stat().st_size)
                         self._thread_state.last_outcome = "ok"
                         return out
                     except InterruptedError:
@@ -572,9 +578,9 @@ class MediaStore:
                         self._thread_state.last_outcome = "cancelled"
                         raise
                     except Aria2Error as e:
-                        last_err = str(e)
+                        last_err = redact_text(e)
                         where = "proxy" if use_proxy else "direct"
-                        log.warning("aria2 fail attempt=%s (%s) %s: %s", attempt, where, redact_url(url), e)
+                        log.warning("aria2 fail attempt=%s (%s) %s: %s", attempt, where, redact_url(url), last_err)
                         if e.permanent:
                             part = dest.with_suffix(dest.suffix + ".part")
                             ctrl = aria2_control_path(part)
@@ -589,10 +595,10 @@ class MediaStore:
                             log.info("switching route for %s: %s -> %s", dest.name, where,
                                      "proxy" if modes[mode_i + 1] else "direct")
                     except requests.HTTPError as e:
-                        last_err = str(e)
+                        last_err = redact_text(e)
                         code = e.response.status_code if e.response is not None else None
                         where = "proxy" if use_proxy else "direct"
-                        log.warning("download fail attempt=%s (%s) %s: %s", attempt, where, url, e)
+                        log.warning("download fail attempt=%s (%s) %s: %s", attempt, where, redact_url(url), last_err)
                         if code in {403, 404, 410}:
                             # Permanent client error: don't burn retries or leave an empty .part.
                             part = dest.with_suffix(dest.suffix + ".part")
@@ -605,9 +611,9 @@ class MediaStore:
                             log.info("switching route for %s: %s -> %s", dest.name, where,
                                      "proxy" if modes[mode_i + 1] else "direct")
                     except Exception as e:
-                        last_err = str(e)
+                        last_err = redact_text(e)
                         where = "proxy" if use_proxy else "direct"
-                        log.warning("download fail attempt=%s (%s) %s: %s", attempt, where, url, e)
+                        log.warning("download fail attempt=%s (%s) %s: %s", attempt, where, redact_url(url), last_err)
                         if mode_i + 1 < len(modes):
                             log.info("switching route for %s: %s -> %s", dest.name, where,
                                      "proxy" if modes[mode_i + 1] else "direct")
@@ -635,7 +641,7 @@ class MediaStore:
                         self.cancel.check()
                         out = self._download_http(url, dest, use_proxy=use_proxy)
                         self.db.mark_media(fp, source, str(ref_id), status="ok", local_path=self._store_path(out))
-                        log.info("download media (http fallback): %s -> %s (%s bytes)", url, out, out.stat().st_size)
+                        log.info("download media (http fallback): %s -> %s (%s bytes)", redact_url(url), out, out.stat().st_size)
                         self._thread_state.last_outcome = "ok"
                         return out
                     except InterruptedError:
@@ -643,9 +649,9 @@ class MediaStore:
                         self._thread_state.last_outcome = "cancelled"
                         raise
                     except requests.HTTPError as e:
-                        last_err = str(e)
+                        last_err = redact_text(e)
                         code = e.response.status_code if e.response is not None else None
-                        log.warning("http fallback fail %s: %s", dest.name, e)
+                        log.warning("http fallback fail %s: %s", dest.name, last_err)
                         if code in {403, 404, 410}:
                             part = dest.with_suffix(dest.suffix + ".part")
                             part.unlink(missing_ok=True)
@@ -653,10 +659,10 @@ class MediaStore:
                             self._untrack_partial(part)
                             break
                     except Exception as e:
-                        last_err = str(e)
-                        log.warning("http fallback fail %s: %s", dest.name, e)
-        self.db.mark_media(fp, source, str(ref_id), status="fail", error=last_err[:500])
-        log.error("download give up: %s (%s)", url, last_err)
+                        last_err = redact_text(e)
+                        log.warning("http fallback fail %s: %s", dest.name, last_err)
+        self.db.mark_media(fp, source, str(ref_id), status="fail", error=redact_text(last_err)[:500])
+        log.error("download give up: %s (%s)", redact_url(url), redact_text(last_err))
         self._thread_state.last_outcome = "fail"
         return None
 
@@ -743,7 +749,7 @@ class MediaStore:
                         _bump("cancel")
                     except Exception as e:
                         _bump("fail")
-                        log.warning("%s worker error: %s", tag, e)
+                        log.warning("%s worker error: %s", tag, redact_text(e))
             finally:
                 try:
                     ex.shutdown(wait=True, cancel_futures=True)
@@ -1113,7 +1119,7 @@ class MediaStore:
             log.info(
                 "ffmpeg HLS -> mp4 (%s) start: %s -> %s",
                 "proxy" if use_proxy else "direct",
-                url,
+                redact_url(url),
                 tmp.name,
             )
             # stderr=PIPE so we can parse -stats; hide console on Windows
@@ -1139,7 +1145,7 @@ class MediaStore:
             def _on_hls_timeout() -> None:
                 nonlocal timed_out
                 timed_out = True
-                log.warning("ffmpeg HLS wall-clock timeout after %ss: %s", hls_max_sec, url)
+                log.warning("ffmpeg HLS wall-clock timeout after %ss: %s", hls_max_sec, redact_url(url))
                 self.cancel.kill_child(proc)
 
             timer = threading.Timer(hls_max_sec, _on_hls_timeout)
@@ -1180,7 +1186,7 @@ class MediaStore:
                                 "ffmpeg progress %s | out=%.1fMB | %s",
                                 tmp.name,
                                 sz / (1024 * 1024),
-                                f"time={last_time_pos}" if last_time_pos else line[:120],
+                                f"time={last_time_pos}" if last_time_pos else redact_text(line)[:120],
                             )
                             last_log = now
                 rc = proc.wait()
@@ -1224,13 +1230,14 @@ class MediaStore:
                     self._untrack_partial(tmp)
                     raise
                 except Exception as e:
-                    last_err = f"ffmpeg exec failed: {e}"
+                    last_err = redact_text(f"ffmpeg exec failed: {e}")
                     continue
                 if rc == 0 and ok_out(produced):
                     good, why = self.decodes_cleanly(tmp)
                     if not good:
-                        last_err = f"ffprobe rejected product: {why}"
-                        log.warning("discarding corrupt capture %s: %s", tmp.name, why)
+                        safe_why = redact_text(why)
+                        last_err = f"ffprobe rejected product: {safe_why}"
+                        log.warning("discarding corrupt capture %s: %s", tmp.name, safe_why)
                         try:
                             tmp.unlink(missing_ok=True)
                         except Exception:
@@ -1240,7 +1247,7 @@ class MediaStore:
                     self._untrack_partial(tmp)
                     log.info("ffmpeg saved: %s (%.1fMB)", dest, dest.stat().st_size / (1024 * 1024))
                     return dest
-                last_err = (err_text or "").strip()[-800:] or "unknown"
+                last_err = redact_text((err_text or "").strip())[-800:] or "unknown"
                 if tmp.exists():
                     tmp.unlink(missing_ok=True)
                     self._untrack_partial(tmp)
@@ -1268,5 +1275,5 @@ class MediaStore:
         self._untrack_partial(tmp)
         raise RuntimeError(
             f"ffmpeg failed (proxy/network?). "
-            f"可把 live_workers 降到 1~2，或 proxy.for_live=false。详情: {last_err or 'unknown'}"
+            f"可把 live_workers 降到 1~2，或 proxy.for_live=false。详情: {redact_text(last_err) or 'unknown'}"
         )

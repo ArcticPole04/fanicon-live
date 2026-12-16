@@ -3,6 +3,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import logging
+import math
 import sqlite3
 import threading
 import time
@@ -14,7 +15,9 @@ from .util import MIN_MP4_BYTES, to_rel_under_root
 
 log = logging.getLogger("fanicon.db")
 
-CURRENT_SCHEMA_VERSION = 1
+CURRENT_SCHEMA_VERSION = 2
+
+LIVE_COVERAGE_VALUES = frozenset({"unknown", "partial", "proven"})
 
 
 SCHEMA = """
@@ -83,7 +86,10 @@ CREATE TABLE IF NOT EXISTS live_recordings (
     owner_pid INTEGER NOT NULL DEFAULT 0,
     owner_token TEXT NOT NULL DEFAULT '',
     stop_reason TEXT NOT NULL DEFAULT '',
-    attempt_seq INTEGER NOT NULL DEFAULT 1
+    attempt_seq INTEGER NOT NULL DEFAULT 1,
+    coverage TEXT NOT NULL DEFAULT 'unknown',
+    segments_count INTEGER NOT NULL DEFAULT 0,
+    media_duration_sec REAL NOT NULL DEFAULT 0
 );
 
 CREATE INDEX IF NOT EXISTS idx_cards_fc ON cards(fanclub_id);
@@ -151,70 +157,115 @@ class Database:
             if ver >= CURRENT_SCHEMA_VERSION:
                 return
 
-            msg_cols = self.conn.execute("PRAGMA table_info(messages)").fetchall()
-            msg_pk_cols = [c for c in msg_cols if int(c["pk"] or 0) > 0]
-            need_msg_pk = len(msg_pk_cols) == 1
+            if ver < 1:
+                msg_cols = self.conn.execute("PRAGMA table_info(messages)").fetchall()
+                msg_pk_cols = [c for c in msg_cols if int(c["pk"] or 0) > 0]
+                need_msg_pk = len(msg_pk_cols) == 1
 
-            live_cols = {c["name"] for c in self.conn.execute("PRAGMA table_info(live_recordings)").fetchall()}
-            missing_live_cols = [
-                (col, ddl)
-                for col, ddl in (
-                    ("owner_pid", "INTEGER NOT NULL DEFAULT 0"),
-                    ("owner_token", "TEXT NOT NULL DEFAULT ''"),
-                    ("stop_reason", "TEXT NOT NULL DEFAULT ''"),
-                    ("attempt_seq", "INTEGER NOT NULL DEFAULT 1"),
-                )
-                if col not in live_cols
-            ]
+                live_cols = {c["name"] for c in self.conn.execute("PRAGMA table_info(live_recordings)").fetchall()}
+                missing_v1_cols = [
+                    (col, ddl)
+                    for col, ddl in (
+                        ("owner_pid", "INTEGER NOT NULL DEFAULT 0"),
+                        ("owner_token", "TEXT NOT NULL DEFAULT ''"),
+                        ("stop_reason", "TEXT NOT NULL DEFAULT ''"),
+                        ("attempt_seq", "INTEGER NOT NULL DEFAULT 1"),
+                    )
+                    if col not in live_cols
+                ]
 
-            has_rows = False
-            if need_msg_pk or missing_live_cols:
-                cnt_m = int(self.conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0])
-                cnt_l = int(self.conn.execute("SELECT COUNT(*) FROM live_recordings").fetchone()[0])
-                has_rows = (cnt_m + cnt_l) > 0
+                has_rows = False
+                if need_msg_pk or missing_v1_cols:
+                    cnt_m = int(self.conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0])
+                    cnt_l = int(self.conn.execute("SELECT COUNT(*) FROM live_recordings").fetchone()[0])
+                    has_rows = (cnt_m + cnt_l) > 0
 
-            if has_rows:
-                self._backup_before_migration("pre_v1")
+                if has_rows:
+                    self._backup_before_migration("pre_v1")
 
-            try:
-                self.conn.execute("BEGIN")
-                if need_msg_pk:
-                    self.conn.execute(
-                        """
-                        CREATE TABLE messages_v1 (
-                            id TEXT NOT NULL,
-                            source TEXT NOT NULL,
-                            fanclub_id INTEGER NOT NULL,
-                            thread_id TEXT NOT NULL DEFAULT '',
-                            msg_type INTEGER,
-                            created_at TEXT,
-                            raw_json TEXT NOT NULL DEFAULT '',
-                            synced_at INTEGER NOT NULL DEFAULT 0,
-                            PRIMARY KEY (source, fanclub_id, id)
+                try:
+                    self.conn.execute("BEGIN")
+                    if need_msg_pk:
+                        self.conn.execute(
+                            """
+                            CREATE TABLE messages_v1 (
+                                id TEXT NOT NULL,
+                                source TEXT NOT NULL,
+                                fanclub_id INTEGER NOT NULL,
+                                thread_id TEXT NOT NULL DEFAULT '',
+                                msg_type INTEGER,
+                                created_at TEXT,
+                                raw_json TEXT NOT NULL DEFAULT '',
+                                synced_at INTEGER NOT NULL DEFAULT 0,
+                                PRIMARY KEY (source, fanclub_id, id)
+                            )
+                            """
                         )
-                        """
+                        self.conn.execute(
+                            """
+                            INSERT OR REPLACE INTO messages_v1(id, source, fanclub_id, thread_id, msg_type, created_at, raw_json, synced_at)
+                            SELECT id, source, fanclub_id, thread_id, msg_type, created_at, raw_json, synced_at FROM messages
+                            """
+                        )
+                        self.conn.execute("DROP TABLE messages")
+                        self.conn.execute("ALTER TABLE messages_v1 RENAME TO messages")
+                        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_fc ON messages(fanclub_id, source)")
+
+                    for col, ddl in missing_v1_cols:
+                        self.conn.execute(f"ALTER TABLE live_recordings ADD COLUMN {col} {ddl}")
+
+                    self.conn.execute(
+                        "UPDATE live_recordings SET stop_reason='legacy' WHERE status='completed' AND (stop_reason IS NULL OR stop_reason='')"
                     )
+                    self.conn.execute("PRAGMA user_version = 1")
+                    self.conn.commit()
+                except Exception:
+                    self.conn.rollback()
+                    raise
+                ver = 1
+
+            if ver < 2:
+                live_cols = {c["name"] for c in self.conn.execute("PRAGMA table_info(live_recordings)").fetchall()}
+                missing_v2_cols = [
+                    (col, ddl)
+                    for col, ddl in (
+                        ("coverage", "TEXT NOT NULL DEFAULT 'unknown'"),
+                        ("segments_count", "INTEGER NOT NULL DEFAULT 0"),
+                        ("media_duration_sec", "REAL NOT NULL DEFAULT 0"),
+                    )
+                    if col not in live_cols
+                ]
+
+                if missing_v2_cols:
+                    cnt_l = int(self.conn.execute("SELECT COUNT(*) FROM live_recordings").fetchone()[0])
+                    if cnt_l > 0:
+                        self._backup_before_migration("pre_v2")
+
+                try:
+                    self.conn.execute("BEGIN")
+                    for col, ddl in missing_v2_cols:
+                        self.conn.execute(f"ALTER TABLE live_recordings ADD COLUMN {col} {ddl}")
+                    # Existing interrupted/stopped/reconnected rows are known partial;
+                    # historical 'completed' rows stay 'unknown' because full-broadcast
+                    # boundaries were never proven.
                     self.conn.execute(
                         """
-                        INSERT OR REPLACE INTO messages_v1(id, source, fanclub_id, thread_id, msg_type, created_at, raw_json, synced_at)
-                        SELECT id, source, fanclub_id, thread_id, msg_type, created_at, raw_json, synced_at FROM messages
+                        UPDATE live_recordings
+                        SET coverage='partial'
+                        WHERE (coverage IS NULL OR coverage='' OR coverage='unknown')
+                          AND (status != 'failed' OR bytes > 0)
+                          AND (
+                            status IN ('partial', 'stopped')
+                            OR stop_reason IN ('manual_stop', 'limit_seconds', 'limit_bytes', 'error_exit', 'stall_timeout', 'interrupted', 'manual_merge')
+                            OR attempt_seq > 1
+                          )
                         """
                     )
-                    self.conn.execute("DROP TABLE messages")
-                    self.conn.execute("ALTER TABLE messages_v1 RENAME TO messages")
-                    self.conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_fc ON messages(fanclub_id, source)")
-
-                for col, ddl in missing_live_cols:
-                    self.conn.execute(f"ALTER TABLE live_recordings ADD COLUMN {col} {ddl}")
-
-                self.conn.execute(
-                    "UPDATE live_recordings SET stop_reason='legacy' WHERE status='completed' AND (stop_reason IS NULL OR stop_reason='')"
-                )
-                self.conn.execute(f"PRAGMA user_version = {CURRENT_SCHEMA_VERSION}")
-                self.conn.commit()
-            except Exception:
-                self.conn.rollback()
-                raise
+                    self.conn.execute("PRAGMA user_version = 2")
+                    self.conn.commit()
+                except Exception:
+                    self.conn.rollback()
+                    raise
 
     def migrate_local_paths_to_relative(self) -> int:
         """Rewrite absolute local_path rows under tool_root to relative paths, preserving external paths."""
@@ -596,13 +647,46 @@ class Database:
         error: str = "",
         finished_at: int | None = None,
         stop_reason: str = "",
+        coverage: str | None = None,
+        segments_count: int | None = None,
+        media_duration_sec: float | None = None,
     ) -> None:
         fin = int(time.time()) if finished_at is None else int(finished_at)
+        cov_val: str | None = None
+        if coverage is not None:
+            cand = str(coverage).strip().lower()
+            cov_val = cand if cand in LIVE_COVERAGE_VALUES else "unknown"
+        elif status in {"partial", "stopped"}:
+            cov_val = "partial"
         with self._lock:
+            sets = [
+                "status=?",
+                "local_path=?",
+                "bytes=?",
+                "error=?",
+                "finished_at=?",
+                "stop_reason=?",
+            ]
+            params: list[Any] = [status, local_path, int(bytes), error[:500], fin, str(stop_reason or "")]
+            if cov_val is not None:
+                sets.append("coverage=?")
+                params.append(cov_val)
+            if segments_count is not None:
+                sets.append("segments_count=?")
+                params.append(max(0, int(segments_count)))
+            if media_duration_sec is not None:
+                try:
+                    dur_v = float(media_duration_sec)
+                except (TypeError, ValueError):
+                    dur_v = 0.0
+                if not math.isfinite(dur_v) or dur_v < 0.0:
+                    dur_v = 0.0
+                sets.append("media_duration_sec=?")
+                params.append(dur_v)
+            params.append(int(rec_id))
             self.conn.execute(
-                "UPDATE live_recordings SET status=?, local_path=?, bytes=?, error=?,"
-                " finished_at=?, stop_reason=? WHERE id=?",
-                (status, local_path, int(bytes), error[:500], fin, str(stop_reason or ""), int(rec_id)),
+                f"UPDATE live_recordings SET {', '.join(sets)} WHERE id=?",
+                tuple(params),
             )
             self.conn.commit()
 
@@ -664,7 +748,8 @@ class Database:
         with self._lock:
             rows = self.conn.execute(
                 "SELECT id, fanclub_id, card_id, title, url, local_path, status, error,"
-                " bytes, started_at, finished_at"
+                " bytes, started_at, finished_at, stop_reason, attempt_seq,"
+                " coverage, segments_count, media_duration_sec"
                 " FROM live_recordings ORDER BY id DESC LIMIT ?",
                 (int(limit),),
             ).fetchall()
@@ -680,8 +765,9 @@ class Database:
         with self._lock:
             if force:
                 cur = self.conn.execute(
-                    "UPDATE live_recordings SET status='partial', error=?,"
-                    " finished_at=? WHERE status='recording'",
+                    "UPDATE live_recordings SET status='partial', coverage='partial',"
+                    " stop_reason=CASE WHEN stop_reason='' THEN 'interrupted' ELSE stop_reason END,"
+                    " error=?, finished_at=? WHERE status='recording'",
                     ("interrupted (app closed mid-recording)", now),
                 )
                 self.conn.commit()
@@ -704,7 +790,9 @@ class Database:
                 return 0
             placeholders = ",".join("?" for _ in to_fix)
             cur = self.conn.execute(
-                f"UPDATE live_recordings SET status='partial', error=?, finished_at=? "
+                f"UPDATE live_recordings SET status='partial', coverage='partial',"
+                f" stop_reason=CASE WHEN stop_reason='' THEN 'interrupted' ELSE stop_reason END,"
+                f" error=?, finished_at=? "
                 f"WHERE id IN ({placeholders}) AND status='recording'",
                 ("interrupted (app closed mid-recording)", now, *to_fix),
             )

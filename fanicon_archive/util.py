@@ -153,18 +153,39 @@ def resolve_under_root(stored: str | Path | None, root: Path) -> Path | None:
     return p
 
 
-_RE_URL_USERINFO = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)([^\s/@]+@)")
-_RE_BOT_TOKEN = re.compile(r"(/bot)[^/\s]+(/)", re.IGNORECASE)
+_RE_URL_USERINFO = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)([^\s/?#'\"<>|]+@)")
+_RE_BOT_TOKEN = re.compile(r"(/bot)[^/\s'\"<>|]+(/)", re.IGNORECASE)
+_RE_DISCORD_WEBHOOK = re.compile(r"(/api/webhooks/[^/\s'\"<>|]+/)[^/\s?'\"<>|]+", re.IGNORECASE)
+_RE_SLACK_WEBHOOK = re.compile(r"(/services/[^/\s'\"<>|]+/[^/\s'\"<>|]+/)[^/\s?'\"<>|]+", re.IGNORECASE)
 _RE_SENSITIVE_QS = re.compile(
-    r"([?&](?:token|key|sig|auth|password|secret|access_token)=)[^&\s]+",
+    r"([?&](?:token|key|sig|signature|auth|authorization|password|passwd|pwd|secret|"
+    r"access_token|id_token|refresh_token|session|cookie|policy|key-pair-id|"
+    r"x-amz-signature|x-amz-credential|x-amz-security-token|googleaccessid|"
+    r"credential|api_key|apikey)=)[^&\s'\"<>|)\]]+",
     re.IGNORECASE,
+)
+_RE_URL_IN_TEXT = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s'\"<>|]+")
+_RE_AUTH_HEADER = re.compile(
+    r"(?i)\b(authorization|cookie|set-cookie|x-csrf-token)(\s*[:=]\s*)([^\r\n]+)"
 )
 
 
 def redact_url(text: str) -> str:
-    """Mask URL userinfo, Telegram bot tokens, and sensitive query params for logging."""
+    """Mask URL userinfo, webhook/bot tokens, and sensitive query params for logging."""
     s = str(text or "")
     s = _RE_URL_USERINFO.sub(r"\1***@", s)
     s = _RE_BOT_TOKEN.sub(r"\1***\2", s)
+    s = _RE_DISCORD_WEBHOOK.sub(r"\1***", s)
+    s = _RE_SLACK_WEBHOOK.sub(r"\1***", s)
     s = _RE_SENSITIVE_QS.sub(r"\1***", s)
+    return s
+
+
+def redact_text(text: Any) -> str:
+    """Redact credentials, signed URL params, and auth headers in arbitrary error/log text."""
+    s = str(text or "")
+    if not s:
+        return ""
+    s = _RE_URL_IN_TEXT.sub(lambda m: redact_url(m.group(0)), s)
+    s = _RE_AUTH_HEADER.sub(r"\1\2***", s)
     return s

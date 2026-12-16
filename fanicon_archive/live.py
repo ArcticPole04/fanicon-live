@@ -15,7 +15,9 @@ Nothing here bypasses the paywall: it only reads cards the logged-in account can
 already see, and records the URL the API already handed us.
 """
 
+import datetime as dt
 import logging
+import math
 import os
 import shutil
 import subprocess
@@ -23,7 +25,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import requests
 
@@ -32,7 +34,7 @@ from .client import ApiError, FaniconClient, is_auth_error
 from .db import Database
 from .lock import PROCESS_OWNER_TOKEN
 from .media import find_ffmpeg
-from .util import ensure_dir, redact_url, resolve_under_root, safe_name, to_rel_under_root, url_fingerprint
+from .util import ensure_dir, redact_text, redact_url, resolve_under_root, safe_name, to_rel_under_root, url_fingerprint
 
 log = logging.getLogger("fanicon.live")
 
@@ -119,7 +121,7 @@ def _webhook_notify(cfg: dict, title: str, message: str) -> bool:
         r.raise_for_status()
         return True
     except requests.RequestException as e:
-        msg = redact_url(str(e))
+        msg = redact_text(e)
         if token:
             msg = msg.replace(str(token), "***")
         log.warning("webhook failed: %s", msg)
@@ -176,7 +178,7 @@ def live_url_from_detail(client: FaniconClient, card: dict, fanclub_id: int) -> 
     try:
         detail = client.get_card(int(card.get("id")), int(fanclub_id))
     except (ApiError, ValueError, TypeError) as e:
-        log.warning("live detail lookup failed for card %s: %s", card.get("id"), e)
+        log.warning("live detail lookup failed for card %s: %s", card.get("id"), redact_text(e))
         return None
     dmedia = detail.get("media") if isinstance(detail.get("media"), dict) else {}
     for candidate in (dmedia.get("playbackUrl"), media.get("playbackUrl")):
@@ -194,6 +196,140 @@ def live_title_of(card: dict) -> str:
         if v:
             return str(v)[:120]
     return f"live-{card.get('id')}"
+
+
+_PROBED_DURATIONS: dict[tuple[str, int, int], float] = {}
+_PROBED_DURATIONS_LOCK = threading.Lock()
+
+
+def _parse_part_seq(name: str) -> int | None:
+    low = name.lower()
+    if not (low.startswith("part_") and low.endswith(".ts")):
+        return None
+    digits = low[5:-3]
+    if not digits or not digits.isascii() or not digits.isdecimal():
+        return None
+    return int(digits)
+
+
+def _parse_card_ts(val: Any) -> float | None:
+    """Parse card/media timestamp (unix s/ms or tz-aware ISO-8601) into epoch seconds.
+
+    Timezone-naive ISO strings return None so cross-timezone clock assumptions
+    can never falsely promote a late-joined capture to ``proven``.
+    """
+    if val is None or val == "" or isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)):
+        v = float(val)
+        if not math.isfinite(v) or v <= 0:
+            return None
+        return v / 1000.0 if v > 1e12 else v
+    s = str(val).strip()
+    if not s:
+        return None
+    if s.isascii() and s.isdecimal():
+        try:
+            v = float(s)
+        except ValueError:
+            return None
+        if not math.isfinite(v) or v <= 0:
+            return None
+        return v / 1000.0 if v > 1e12 else v
+    try:
+        iso = s[:-1] + "+00:00" if s.endswith("Z") else s
+        parsed = dt.datetime.fromisoformat(iso)
+        if parsed.tzinfo is None:
+            return None
+        ts = parsed.timestamp()
+        return ts if (math.isfinite(ts) and ts > 0) else None
+    except ValueError:
+        return None
+
+
+def _parts_are_contiguous(parts: list[Path]) -> bool:
+    """Verify part_0000.ts..part_N.ts form an unbroken zero-based non-empty sequence."""
+    if not parts:
+        return False
+    seqs: list[int] = []
+    for p in parts:
+        seq = _parse_part_seq(p.name)
+        if seq is None:
+            return False
+        try:
+            if not p.exists() or p.stat().st_size <= 0:
+                return False
+        except OSError:
+            return False
+        seqs.append(seq)
+    seqs.sort()
+    return seqs == list(range(len(seqs)))
+
+
+def evaluate_live_coverage(
+    *,
+    status: str,
+    stop_reason: str,
+    merged: bool,
+    attempt_seq: int = 1,
+    segments_count: int = 0,
+    parts_contiguous: bool = False,
+    media_duration_sec: float = 0.0,
+    started_at_broadcast_open: bool = False,
+    stream_confirmed_ended: bool = False,
+    manual_merge: bool = False,
+) -> str:
+    """Evaluate broadcast coverage orthogonally to task completion status.
+
+    Returns one of ``'proven'``, ``'partial'``, or ``'unknown'``.
+    A playable MP4 or ffmpeg EOF alone is NEVER sufficient for ``'proven'``.
+    """
+    st = str(status or "").strip().lower()
+    reason = str(stop_reason or "").strip().lower()
+    seq = max(1, int(attempt_seq or 1))
+    segs = max(0, int(segments_count or 0))
+    try:
+        dur = float(media_duration_sec or 0.0)
+    except (TypeError, ValueError):
+        dur = 0.0
+    if not math.isfinite(dur) or dur < 0.0:
+        dur = 0.0
+
+    if manual_merge:
+        return "partial"
+    if st in {"partial", "stopped"}:
+        return "partial"
+    if st == "failed":
+        return "partial" if segs > 0 else "unknown"
+    if not merged:
+        return "partial" if segs > 0 else "unknown"
+    if reason in {
+        "manual_stop",
+        "limit_seconds",
+        "limit_bytes",
+        "error_exit",
+        "stall_timeout",
+        "interrupted",
+        "manual_merge",
+    }:
+        return "partial"
+    if seq > 1:
+        return "partial"
+    if segs > 0 and not parts_contiguous:
+        return "partial"
+    if (
+        st == "completed"
+        and merged
+        and reason == "eof"
+        and seq == 1
+        and segs >= 1
+        and parts_contiguous
+        and dur > 0.0
+        and started_at_broadcast_open
+        and stream_confirmed_ended
+    ):
+        return "proven"
+    return "unknown"
 
 
 # ---------------------------------------------------------------- the recorder
@@ -215,6 +351,8 @@ class Recording:
     error: str = ""
     stop_reason: str = ""
     last_rc: int | None = None
+    attempt_seq: int = 1
+    started_at_broadcast_open: bool = False
 
 
 class LiveRecorder:
@@ -230,6 +368,8 @@ class LiveRecorder:
         title: str,
         url: str,
         cancel: CancelToken | None = None,
+        started_at_broadcast_open: bool = False,
+        end_verifier: Callable[[], bool] | None = None,
     ):
         self.cfg = cfg
         self.db = db
@@ -238,6 +378,8 @@ class LiveRecorder:
         self.title = title
         self.url = url
         self.cancel = cancel or CancelToken()
+        self.started_at_broadcast_open = bool(started_at_broadcast_open)
+        self.end_verifier = end_verifier
         self.ffmpeg = find_ffmpeg(cfg)
         live_cfg = cfg.get("live") or {}
         self.segment_seconds = max(2, int(live_cfg.get("segment_seconds") or 10))
@@ -274,6 +416,15 @@ class LiveRecorder:
             owner_pid=os.getpid(),
             owner_token=PROCESS_OWNER_TOKEN,
         )
+        attempt_seq = 1
+        fetchone = getattr(self.db, "fetchone", None)
+        if callable(fetchone):
+            try:
+                r = fetchone("SELECT attempt_seq FROM live_recordings WHERE id=?", (rec_id,))
+                if r is not None:
+                    attempt_seq = max(1, int(r["attempt_seq"] or 1))
+            except Exception:  # noqa: BLE001
+                attempt_seq = 1
         rec = Recording(
             rec_id=rec_id,
             fanclub_id=self.fanclub_id,
@@ -282,6 +433,8 @@ class LiveRecorder:
             url=self.url,
             parts_dir=self.parts_dir,
             ffmpeg=self.ffmpeg or "",
+            attempt_seq=attempt_seq,
+            started_at_broadcast_open=self.started_at_broadcast_open,
         )
         self.rec = rec
         return rec
@@ -376,7 +529,7 @@ class LiveRecorder:
                 **_hidden_kwargs(),
             )
         except Exception as e:  # noqa: BLE001
-            rec.error = f"spawn failed: {e}"
+            rec.error = redact_text(f"spawn failed: {e}")[:200]
             return 0
         rec.proc = proc
         t: threading.Thread | None = None
@@ -394,8 +547,9 @@ class LiveRecorder:
                         if not line:
                             continue
                         if "error" in line.lower() or "failed" in line.lower():
-                            log.debug("ffmpeg: %s", line[:200])
-                            rec.error = line[:200]
+                            safe_line = redact_text(line)[:200]
+                            log.debug("ffmpeg: %s", safe_line)
+                            rec.error = safe_line
                 except ValueError:
                     pass
 
@@ -469,21 +623,23 @@ class LiveRecorder:
                     stdin.close()
                 except OSError:
                     pass
+            if t is not None:
+                t.join(timeout=2.0)
             if proc.stderr is not None:
                 try:
                     proc.stderr.close()
                 except OSError:
                     pass
-            if t is not None:
-                t.join(timeout=2.0)
+            if t is not None and t.is_alive():
+                t.join(timeout=1.0)
         return _dir_size(self.parts_dir)
 
     def _run(self, rec: Recording) -> None:
         try:
             ensure_dir(self.parts_dir)
         except Exception as e:  # noqa: BLE001
-            rec.error = f"prepare failed: {e}"
-            self.db.finish_live_recording(rec.rec_id, status="failed", error=rec.error)
+            rec.error = redact_text(f"prepare failed: {e}")[:200]
+            self.db.finish_live_recording(rec.rec_id, status="failed", error=rec.error, coverage="unknown")
             return
         log.info("live record start card=%s -> %s", self.card_id, self.parts_dir)
         modes = self._proxy_modes()
@@ -491,7 +647,16 @@ class LiveRecorder:
             for idx, use_proxy in enumerate(modes):
                 route = "proxy" if use_proxy else "direct"
                 if idx:
-                    log.info("retrying card=%s via %s (%s)", self.card_id, route, rec.error or "no data")
+                    # Falling back to a secondary route after a failed attempt
+                    # means capture did not cleanly start at broadcast open;
+                    # drop any tiny stale fragments from the failed route too.
+                    rec.started_at_broadcast_open = False
+                    for stale in self.parts_dir.glob("part_*.ts"):
+                        try:
+                            stale.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                    log.info("retrying card=%s via %s (%s)", self.card_id, route, redact_text(rec.error) or "no data")
                 captured = self._attempt(rec, use_proxy=use_proxy)
                 # A run that pulled real bytes is the answer, even if it then dropped:
                 # switching routes mid-broadcast would duplicate or truncate footage.
@@ -502,8 +667,9 @@ class LiveRecorder:
         except InterruptedError:
             log.info("live record cancelled card=%s", self.card_id)
         except Exception as e:  # noqa: BLE001
-            rec.error = rec.error or str(e)
-            log.warning("live record error card=%s: %s", self.card_id, e)
+            safe_e = redact_text(e)
+            rec.error = rec.error or safe_e[:200]
+            log.warning("live record error card=%s: %s", self.card_id, safe_e)
         finally:
             self._finalize(rec)
 
@@ -511,14 +677,27 @@ class LiveRecorder:
     def _finalize(self, rec: Recording) -> None:
         parts = sorted(self.parts_dir.glob("part_*.ts"))
         total = sum(p.stat().st_size for p in parts if p.exists())
+        seg_count = len(parts)
+        contiguous = _parts_are_contiguous(parts)
         if not parts or total < 200 * 1024:
             self._status = "stopped" if rec.stop_reason == "manual_stop" else "failed"
+            cov = evaluate_live_coverage(
+                status=self._status,
+                stop_reason=rec.stop_reason,
+                merged=False,
+                attempt_seq=rec.attempt_seq,
+                segments_count=seg_count,
+                parts_contiguous=contiguous,
+            )
             self.db.finish_live_recording(
                 rec.rec_id,
                 status=self._status,
-                error=rec.error or ("manual stop" if self._status == "stopped" else "no data"),
+                error=redact_text(rec.error) or ("manual stop" if self._status == "stopped" else "no data"),
                 bytes=total,
                 stop_reason=rec.stop_reason,
+                coverage=cov,
+                segments_count=seg_count,
+                media_duration_sec=0.0,
             )
             log.warning("live record empty card=%s (%s bytes)", self.card_id, total)
             return
@@ -532,11 +711,13 @@ class LiveRecorder:
             merged = None
             rec.error = rec.error or "merge cancelled, parts kept"
         final_bytes = int(total)
+        media_dur = 0.0
         if merged:
             try:
                 final_bytes = int(merged.stat().st_size)
             except OSError:
                 pass
+            media_dur = _probe_mp4_duration(self.ffmpeg or "", merged)
         # Parts exist here (empty/tiny runs returned above), so a missing
         # merge means recoverable "partial" footage regardless of how the
         # recording stopped -- including a manual stop, whose TS parts stay
@@ -553,12 +734,42 @@ class LiveRecorder:
             self._status = "completed"
         else:
             self._status = "completed" if (merged and not rec.stop_reason) else "partial"
+
+        stream_ended = False
+        if (
+            self._status == "completed"
+            and merged
+            and rec.stop_reason == "eof"
+            and rec.attempt_seq == 1
+            and rec.started_at_broadcast_open
+            and contiguous
+            and media_dur > 0.0
+            and callable(self.end_verifier)
+        ):
+            try:
+                stream_ended = bool(self.end_verifier())
+            except Exception:  # noqa: BLE001
+                stream_ended = False
+
+        coverage = evaluate_live_coverage(
+            status=self._status,
+            stop_reason=rec.stop_reason,
+            merged=bool(merged),
+            attempt_seq=rec.attempt_seq,
+            segments_count=seg_count,
+            parts_contiguous=contiguous,
+            media_duration_sec=media_dur,
+            started_at_broadcast_open=rec.started_at_broadcast_open,
+            stream_confirmed_ended=stream_ended,
+        )
+
         if merged:
             persist_error = ""
         elif rec.error:
             # Merge failure stays visible ahead of the recording-phase error
             # instead of being masked by it.
-            persist_error = f"merge failed: parts kept; record: {rec.error}" if "merge cancelled" not in rec.error else rec.error
+            safe_rec_err = redact_text(rec.error)
+            persist_error = f"merge failed: parts kept; record: {safe_rec_err}" if "merge cancelled" not in safe_rec_err else safe_rec_err
         else:
             persist_error = "merge failed, parts kept"
         self.db.finish_live_recording(
@@ -568,6 +779,9 @@ class LiveRecorder:
             bytes=final_bytes,
             error=persist_error,
             stop_reason=rec.stop_reason,
+            coverage=coverage,
+            segments_count=seg_count,
+            media_duration_sec=media_dur,
         )
         if merged:
             # Record-first: only delete the TS parts once the merged file
@@ -583,10 +797,12 @@ class LiveRecorder:
             except OSError:
                 pass
         log.info(
-            "live record done card=%s status=%s reason=%s | %.1fMB | %s",
+            "live record done card=%s status=%s coverage=%s reason=%s | segs=%s | %.1fMB | %s",
             self.card_id,
             self._status,
+            coverage,
             rec.stop_reason or "-",
+            seg_count,
             final_bytes / 1048576,
             "mp4" if merged else "ts parts kept",
         )
@@ -675,26 +891,60 @@ def _unique_live_out_path(live_root: Path, title: str, card_id: str) -> Path:
     return candidate
 
 
+def _cache_duration_key(path: Path) -> tuple[str, int, int] | None:
+    try:
+        st = path.stat()
+        return (str(path.resolve()), int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        return None
+
+
+def _store_probed_duration(path: Path, dur: float) -> None:
+    if not math.isfinite(dur) or dur <= 0.0:
+        return
+    key = _cache_duration_key(path)
+    if key is None:
+        return
+    with _PROBED_DURATIONS_LOCK:
+        if len(_PROBED_DURATIONS) >= 256:
+            _PROBED_DURATIONS.clear()
+        _PROBED_DURATIONS[key] = float(dur)
+
+
+def _lookup_probed_duration(path: Path) -> float | None:
+    key = _cache_duration_key(path)
+    if key is None:
+        return None
+    with _PROBED_DURATIONS_LOCK:
+        return _PROBED_DURATIONS.get(key)
+
+
+def _find_ffprobe_for(ffmpeg: str) -> str | None:
+    probe: str | None = None
+    if ffmpeg:
+        try:
+            p = Path(ffmpeg)
+            cand = p.with_name("ffprobe" + p.suffix)
+            if cand.exists():
+                probe = str(cand)
+            elif p.suffix.lower() == ".exe":
+                for alt in ("ffprobe.exe", "ffprobe"):
+                    c2 = p.with_name(alt)
+                    if c2.exists():
+                        probe = str(c2)
+                        break
+        except OSError:
+            pass
+    if not probe:
+        probe = shutil.which("ffprobe")
+    return probe
+
+
 def _probe_mp4_clean(ffmpeg: str, path: Path) -> tuple[bool, str]:
     """Verify a merged MP4 has a valid demuxable duration via ffprobe."""
     if not path.exists():
         return False, "missing output file"
-    probe: str | None = None
-    try:
-        p = Path(ffmpeg)
-        cand = p.with_name("ffprobe" + p.suffix)
-        if cand.exists():
-            probe = str(cand)
-        elif p.suffix.lower() == ".exe":
-            for alt in ("ffprobe.exe", "ffprobe"):
-                c2 = p.with_name(alt)
-                if c2.exists():
-                    probe = str(c2)
-                    break
-    except OSError:
-        pass
-    if not probe:
-        probe = shutil.which("ffprobe")
+    probe = _find_ffprobe_for(ffmpeg)
     if not probe:
         return True, ""
     try:
@@ -708,12 +958,32 @@ def _probe_mp4_clean(ffmpeg: str, path: Path) -> tuple[bool, str]:
             **_hidden_kwargs(),
         )
     except Exception as e:  # noqa: BLE001
-        return True, f"ffprobe unavailable: {e}"
+        return True, f"ffprobe unavailable: {redact_text(e)}"
     dur = (r.stdout or "").strip()
-    err = (r.stderr or "").strip()
+    err = redact_text((r.stderr or "").strip())
     if r.returncode != 0 or not dur or dur.startswith("N/A"):
         return False, err[:300] or f"ffprobe rc={r.returncode} no duration"
+    try:
+        dur_val = float(dur)
+    except ValueError:
+        return False, err[:300] or f"ffprobe invalid duration: {dur[:60]}"
+    if not math.isfinite(dur_val) or dur_val <= 0.0:
+        return False, err[:300] or f"ffprobe non-positive duration: {dur[:60]}"
+    _store_probed_duration(path, dur_val)
     return True, err[:300]
+
+
+def _probe_mp4_duration(ffmpeg: str, path: Path) -> float:
+    """Return probed MP4 duration in seconds (0.0 if ffprobe unavailable or failed)."""
+    if not path.exists():
+        return 0.0
+    cached = _lookup_probed_duration(path)
+    if cached is not None:
+        return cached
+    ok, _why = _probe_mp4_clean(ffmpeg, path)
+    if not ok:
+        return 0.0
+    return float(_lookup_probed_duration(path) or 0.0)
 
 
 def _concat_ts_to_mp4(
@@ -832,12 +1102,14 @@ def _concat_ts_to_mp4(
                     stdin.close()
                 except OSError:
                     pass
+            t_err.join(timeout=2.0)
             if proc.stderr is not None:
                 try:
                     proc.stderr.close()
                 except OSError:
                     pass
-            t_err.join(timeout=2.0)
+            if t_err.is_alive():
+                t_err.join(timeout=1.0)
             if cleanup_tmp:
                 try:
                     tmp.unlink(missing_ok=True)
@@ -845,21 +1117,25 @@ def _concat_ts_to_mp4(
                     pass
 
         stderr_bytes = b"".join(err_chunks)
+        stderr_text = redact_text(stderr_bytes.decode("utf-8", errors="replace").strip())
         if rc != 0 or not tmp.exists() or tmp.stat().st_size < min_bytes:
-            log.warning("merge attempt rc=%s size=%s: %s", rc, tmp.stat().st_size if tmp.exists() else 0, stderr_bytes[-400:])
+            log.warning("merge attempt rc=%s size=%s: %s", rc, tmp.stat().st_size if tmp.exists() else 0, stderr_text[-400:])
             tmp.unlink(missing_ok=True)
             continue
         ok_probe, why_probe = _probe_mp4_clean(ffmpeg, tmp)
         if not ok_probe:
-            log.warning("merge ffprobe rejected output: %s", why_probe)
+            log.warning("merge ffprobe rejected output: %s", redact_text(why_probe))
             tmp.unlink(missing_ok=True)
             continue
+        probed_dur = _lookup_probed_duration(tmp)
         try:
             tmp.replace(out)
         except OSError as e:
-            log.warning("merge rename failed: %s", e)
+            log.warning("merge rename failed: %s", redact_text(e))
             tmp.unlink(missing_ok=True)
             return None
+        if probed_dur is not None and probed_dur > 0.0:
+            _store_probed_duration(out, probed_dur)
         return out
     return None
 
@@ -955,7 +1231,7 @@ def merge_live_parts(
     rec_id = int(rec_row["id"])
     fresh = db.fetchone(
         "SELECT id, fanclub_id, card_id, title, url, local_path, status, error,"
-        " bytes, started_at, finished_at FROM live_recordings WHERE id=?",
+        " bytes, started_at, finished_at, stop_reason, attempt_seq FROM live_recordings WHERE id=?",
         (rec_id,),
     )
     if fresh is None:
@@ -994,9 +1270,14 @@ def merge_live_parts(
         raise LiveError("ffmpeg 合并失败，原始 .ts 分片已完整保留。")
 
     final_bytes = int(merged.stat().st_size)
+    media_dur = _probe_mp4_duration(ffmpeg, merged)
+    orig_reason = str(row.get("stop_reason") or "").strip() or "manual_merge"
     # Record-first (same invariant as LiveRecorder._finalize): the DB write
     # must land before the TS parts are deleted, or a crash in between
     # leaves a "partial" row pointing at a deleted parts dir.
+    # Task status transitions to 'completed' (playable MP4 exists), while
+    # coverage stays explicitly 'partial' so a recovered interrupt is never
+    # mistaken for a proven full-broadcast capture.
     db.finish_live_recording(
         rec_id,
         status="completed",
@@ -1004,6 +1285,10 @@ def merge_live_parts(
         bytes=final_bytes,
         error="",
         finished_at=orig_fin,
+        stop_reason=orig_reason,
+        coverage="partial",
+        segments_count=len(parts),
+        media_duration_sec=media_dur,
     )
     for p in parts:
         try:
@@ -1077,8 +1362,9 @@ class LiveWatcher:
         self._consec_auth_errors += 1
         if self._consec_auth_errors >= 2 and not self._auth_alerted:
             self._auth_alerted = True
-            log.error("live watcher auth expired: %s", err)
-            self._emit(type="auth_expired", error=str(err))
+            safe_err = redact_text(err)
+            log.error("live watcher auth expired: %s", safe_err)
+            self._emit(type="auth_expired", error=safe_err)
             notify(
                 self.cfg,
                 "[Fanicon] 登录会话已过期",
@@ -1099,7 +1385,7 @@ class LiveWatcher:
             items = self.client.list_my_fanclubs()
             self._record_api_success()
         except ApiError as e:
-            log.warning("list fanclubs failed: %s", e)
+            log.warning("list fanclubs failed: %s", redact_text(e))
             self._record_api_error(e)
             return []
         out = []
@@ -1126,7 +1412,7 @@ class LiveWatcher:
                 )
                 self._record_api_success()
             except ApiError as e:
-                log.warning("cards %s: %s", fid, e)
+                log.warning("cards %s: %s", fid, redact_text(e))
                 self._record_api_error(e)
                 continue
             for card in cards:
@@ -1157,6 +1443,31 @@ class LiveWatcher:
                 notify(self.cfg, f"[Fanicon] {name} 正在直播", live_title_of(card))
         return found
 
+    def _is_broadcast_open(self, card: dict) -> bool:
+        """True only when tz-aware card metadata places broadcast start within a tight window."""
+        media = card.get("media") if isinstance(card.get("media"), dict) else {}
+        ts = _parse_card_ts(media.get("startedAt") or media.get("liveStartedAt") or card.get("createdAt"))
+        if ts is None:
+            return False
+        # Cap maximum age at 90s regardless of poll_seconds: a slow 600s poll
+        # interval weakens start proof and must never expand the proven window.
+        max_age = min(90.0, max(30.0, float(self.poll_seconds) + 15.0))
+        age = time.time() - ts
+        return -15.0 <= age <= max_age
+
+    def _make_end_verifier(self, fanclub_id: int, card_id: str) -> Callable[[], bool]:
+        def _verify() -> bool:
+            try:
+                detail = self.client.get_card(int(card_id), int(fanclub_id))
+            except Exception:  # noqa: BLE001
+                return False
+            media = detail.get("media") if isinstance(detail, dict) and isinstance(detail.get("media"), dict) else None
+            if media is None or "isOnLive" not in media:
+                return False
+            return media.get("isOnLive") is False
+
+        return _verify
+
     def _start_recording(self, fc: dict, card: dict, url: str) -> None:
         cid = str(card.get("id"))
         with self._lock:
@@ -1170,7 +1481,7 @@ class LiveWatcher:
                     log.info("card %s already recorded, skipping", cid)
                     return
             except Exception as e:  # noqa: BLE001
-                log.warning("already-recorded check failed for %s: %s", cid, e)
+                log.warning("already-recorded check failed for %s: %s", cid, redact_text(e))
             try:
                 rec = LiveRecorder(
                     self.cfg,
@@ -1180,15 +1491,18 @@ class LiveWatcher:
                     title=live_title_of(card),
                     url=url,
                     cancel=self.cancel,
+                    started_at_broadcast_open=self._is_broadcast_open(card),
+                    end_verifier=self._make_end_verifier(int(fc["id"]), cid),
                 )
                 rec.start()
             except LiveError as e:
-                log.error("auto-record disabled (%s)", e)
+                safe_e = redact_text(e)
+                log.error("auto-record disabled (%s)", safe_e)
                 self.auto_record = False
-                self._emit(type="live_error", card_id=cid, error=str(e))
+                self._emit(type="live_error", card_id=cid, error=safe_e)
                 return
             except Exception as e:  # noqa: BLE001
-                log.warning("record start failed card=%s: %s", cid, e)
+                log.warning("record start failed card=%s: %s", cid, redact_text(e))
                 return
             self.recorders[cid] = rec
 
@@ -1255,7 +1569,7 @@ class LiveWatcher:
                 except InterruptedError:
                     break
                 except Exception as e:  # noqa: BLE001
-                    log.warning("poll cycle error: %s", e)
+                    log.warning("poll cycle error: %s", redact_text(e))
                 cycle += 1
                 due_refresh = (not fanclubs and cycle % empty_refresh_every == 0) or (
                     cycle % refresh_every == 0

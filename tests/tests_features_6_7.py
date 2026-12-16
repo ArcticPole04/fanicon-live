@@ -739,17 +739,20 @@ class TestFeatures67(unittest.TestCase):
         conn.commit()
         conn.close()
 
+        from fanicon_archive.db import CURRENT_SCHEMA_VERSION
+
         db = Database(db_path, tool_root=self._tmp)
         try:
             ver = int(db.fetchone("PRAGMA user_version")[0])
-            self.assertEqual(ver, 1)
+            self.assertEqual(ver, CURRENT_SCHEMA_VERSION)
 
             backups = list((self._tmp / "backups").glob("legacy_v0_pre_v1_*.db"))
             self.assertEqual(len(backups), 1)
 
-            rec_row = db.fetchone("SELECT stop_reason, attempt_seq FROM live_recordings WHERE card_id='555'")
+            rec_row = db.fetchone("SELECT stop_reason, attempt_seq, coverage FROM live_recordings WHERE card_id='555'")
             self.assertEqual(rec_row["stop_reason"], "legacy")
             self.assertEqual(rec_row["attempt_seq"], 1)
+            self.assertEqual(rec_row["coverage"], "unknown")
 
             # Same message ID across different sources & fanclubs must NOT overwrite each other
             db.upsert_message("100", "talk", 1, "t1", 0, {"body": "talk1"})
