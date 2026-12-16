@@ -5,7 +5,7 @@ from unittest.mock import Mock, patch
 
 from PySide6.QtCore import Qt, QSize
 from PySide6.QtGui import QImage
-from PySide6.QtTest import QTest
+from PySide6.QtTest import QSignalSpy, QTest
 from PySide6.QtWidgets import QDialog
 
 from gui import main_window as mw
@@ -162,8 +162,13 @@ class TestWorkspaceRefinement(WorkspaceCase):
         QTest.keyClick(w.recent_tab.ed_keyword, Qt.Key_Backtab)
         QTest.keyClick(w.recent_tab.cmb_fanclub, Qt.Key_Backtab)
         self.assertIs(self.app.focusWidget(), w.btn_theme_light)
+        # A button accelerator schedules animateClick(). Await the actual
+        # page transition, not a fixed delay subject to desktop/CI load.
+        changed = QSignalSpy(w.tabs.currentChanged)
         QTest.keyClick(w.btn_theme_light, Qt.Key_3, Qt.ControlModifier)
-        QTest.qWait(150)  # QPushButton keyboard accelerators use animateClick().
+        if not changed.count():
+            self.assertTrue(changed.wait(1500), "Ctrl+3 did not activate the Live page")
+        self.assertEqual(changed.count(), 1)
         self.assertEqual(w.tabs.currentIndex(), 2)
         for page, target in ((1, w.recent_tab.ed_keyword), (2, w.live_tab.tbl), (1, w.btn_nav_toggle)):
             w.tabs.setCurrentIndex(page)

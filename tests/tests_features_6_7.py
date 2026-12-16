@@ -10,6 +10,7 @@ Run either way:
 
 from __future__ import annotations
 
+import logging
 import os
 import shutil
 import sys
@@ -507,6 +508,15 @@ class TestFeatures67(unittest.TestCase):
                     win.close()
                 except Exception:
                     pass
+                # This fixture installs real session handlers. Do not let
+                # later suites try to reopen a temporary log after tearDown.
+                logger = logging.getLogger()
+                for handler in list(logger.handlers):
+                    if (getattr(handler, "emitter", None) is win._log_emitter
+                            or (getattr(handler, "_fanicon_session_file", False)
+                                and Path(handler.baseFilename) == win.session_log_path)):
+                        logger.removeHandler(handler)
+                        handler.close()
                 win.deleteLater()
         finally:
             gp.app_root = orig_gp
