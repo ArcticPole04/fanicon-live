@@ -34,7 +34,7 @@ from .client import ApiError, FaniconClient, is_auth_error
 from .db import Database
 from .lock import PROCESS_OWNER_TOKEN
 from .media import find_ffmpeg
-from .util import ensure_dir, redact_text, redact_url, resolve_under_root, safe_name, to_rel_under_root, url_fingerprint
+from .util import ensure_dir, redact_text, resolve_under_root, safe_name, to_rel_under_root, url_fingerprint
 
 log = logging.getLogger("fanicon.live")
 
