@@ -6,142 +6,144 @@ from __future__ import annotations
 METRICS = {
     "radius_control": "7px",
     "radius_panel": "11px",
-    "pad_control": "5px 10px",
+    "pad_control": "4px 9px",
     "type_body": "13px",
     "type_small": "12px",
-    "type_heading": "19px",
+    "type_heading": "21px",
+    "type_section": "15px",
+    "pad_compact": "3px 7px",
 }
 
 TOKENS: dict[str, dict[str, str]] = {
     "dark": {
-        "canvas": "#0E0F14",
-        "rail": "#141622",
-        "stage": "#17191F",
-        "card": "#191B23",
+        "canvas": "#0E1119",
+        "rail": "#151927",
+        "stage": "#181D29",
+        "card": "#1C2230",
         "tile": "#12151D",
-        "hover": "#252735",
-        "pressed": "#1A1B29",
-        "input_bg": "#101117",
+        "hover": "#272E40",
+        "pressed": "#343B52",
+        "input_bg": "#121722",
         "disabled_bg": "#15161D",
+        "disabled_ink": "#909BB2",
         "preview_bg": "#090B11",
         "log_bg": "#0F1016",
         "log_head_bg": "#161820",
-        "border": "#2B2D3A",
-        "border_hover": "#525770",
-        "border_subtle": "#21232F",
+        "border": "#353D52",
+        "input_border": "#8290AD",
+        "primary_focus": "#FFFFFF",
+        "border_hover": "#AAB3CC",
+        "border_subtle": "#242B3A",
         "disabled_border": "#252836",
         "ink": "#F4F5FA",
-        "ink_muted": "#B0B4C5",
-        "ink_dim": "#80879F",
+        "ink_muted": "#BDCAE0",
+        "ink_dim": "#ACB7CD",
         "ink_on_accent": "#FFFFFF",
-        "accent": "#6158D8",
-        "accent_hover": "#6B62E0",
-        "accent_pressed": "#4F47BD",
+        "accent": "#635ADA",
+        "accent_hover": "#6A5FD8",
+        "accent_pressed": "#534BB7",
         "accent_disabled_bg": "#302E50",
         "accent_disabled_fg": "#A5A2CB",
-        "accent_soft": "#22223E",
-        "accent_soft_hover": "#2B2A4B",
-        "accent_border": "#655FA6",
+        "accent_soft": "#282841",
+        "accent_soft_hover": "#363456",
+        "accent_border": "#ACA6FF",
         "success": "#68CEA7",
         "success_bg": "#132A26",
         "success_bg_hover": "#19312C",
         "success_bg_pressed": "#11231F",
-        "success_border": "#225645",
+        "success_border": "#4CB28D",
         "danger": "#FD8D97",
         "danger_bg": "#301B24",
         "danger_bg_hover": "#3C202A",
         "danger_bg_pressed": "#2B1A24",
-        "danger_border": "#663343",
+        "danger_border": "#C57482",
         "warning": "#F6C267",
         "warning_bg": "#302619",
-        "chk_border": "#686B80",
+        "chk_border": "#909FBC",
         "chk_bg": "#161820",
         "chk_hover": "#212133",
         "spin_btn_bg": "#1B1D26",
         "spin_btn_hover": "#262937",
         "spin_arrow": "#A5A9BC",
-        "scroll_thumb": "#363949",
-        "scroll_thumb_hover": "#50546C",
+        "scroll_thumb": "#808EA8",
+        "scroll_thumb_hover": "#A8B5CF",
         "table_alt": "#111219",
         "table_header_bg": "#14151D",
         "tooltip_bg": "#222432",
         "path_link": "#ADA8FF",
         "seg_active_bg": "#2D2D51",
         "seg_active_fg": "#C6C4FF",
-        "seg_active_border": "#534F89",
-        "focus_ring": "#A8A2FF",
-        "rail_top": "#272946",
-        "rail_bottom": "#0F2229",
-        "edge": "#08090E",
-        "surface_line": "#33364B",
+        "seg_active_border": "#B4AFFF",
+        "focus_ring": "#DDDFFF",
+        "edge": "#151927",
         "on_rail": "#141724",
         "overlay": "#1A1B24",
-        "progress": "#5B52CC",
+        "progress": "#9C97FF",
     },
     "light": {
-        "canvas": "#F7F8FC",
-        "rail": "#F0F0FB",
-        "stage": "#F1F2F9",
+        "canvas": "#FAFBFF",
+        "rail": "#EEF1F8",
+        "stage": "#EFF3FA",
         "card": "#FFFFFF",
         "tile": "#F7F8FA",
         "hover": "#EDEDFC",
         "pressed": "#E5E5F6",
         "input_bg": "#FFFFFF",
         "disabled_bg": "#EFF0F5",
+        "disabled_ink": "#5E6880",
         "preview_bg": "#EDEDF6",
         "log_bg": "#101116",
         "log_head_bg": "#191B24",
         "border": "#D9DCE8",
-        "border_hover": "#AFB2D0",
+        "input_border": "#707D99",
+        "primary_focus": "#080A12",
+        "border_hover": "#505C7D",
         "border_subtle": "#E4E6F0",
         "disabled_border": "#E4E5EE",
         "ink": "#18192D",
-        "ink_muted": "#585E73",
-        "ink_dim": "#73788B",
+        "ink_muted": "#424C65",
+        "ink_dim": "#515D76",
         "ink_on_accent": "#FFFFFF",
-        "accent": "#5549C8",
-        "accent_hover": "#4E43B0",
-        "accent_pressed": "#39348E",
+        "accent": "#6156CB",
+        "accent_hover": "#665DD1",
+        "accent_pressed": "#5B4FC1",
         "accent_disabled_bg": "#C4C3E9",
         "accent_disabled_fg": "#454465",
         "accent_soft": "#E7E7FC",
         "accent_soft_hover": "#DAD9FF",
-        "accent_border": "#A5A1EA",
-        "success": "#137454",
+        "accent_border": "#675AB2",
+        "success": "#095640",
         "success_bg": "#E2F5EE",
         "success_bg_hover": "#D4F0E4",
         "success_bg_pressed": "#CEEADC",
-        "success_border": "#8ACFB6",
-        "danger": "#B62F47",
+        "success_border": "#287159",
+        "danger": "#951C36",
         "danger_bg": "#FCE8ED",
         "danger_bg_hover": "#F9D6DE",
         "danger_bg_pressed": "#EABFCB",
-        "danger_border": "#E3A0B0",
-        "warning": "#89580D",
+        "danger_border": "#AD3150",
+        "warning": "#764706",
         "warning_bg": "#FFF1CF",
-        "chk_border": "#82889E",
+        "chk_border": "#687190",
         "chk_bg": "#FFFFFF",
         "chk_hover": "#F3F3FF",
         "spin_btn_bg": "#F0F1F6",
         "spin_btn_hover": "#E4E5F3",
-        "spin_arrow": "#585E73",
-        "scroll_thumb": "#C2C4D8",
-        "scroll_thumb_hover": "#999DB2",
+        "spin_arrow": "#424C65",
+        "scroll_thumb": "#687694",
+        "scroll_thumb_hover": "#4C5774",
         "table_alt": "#F7F8FE",
         "table_header_bg": "#F3F4FA",
         "tooltip_bg": "#FFFFFF",
         "path_link": "#5246B9",
         "seg_active_bg": "#E3E2FF",
         "seg_active_fg": "#4338A2",
-        "seg_active_border": "#C0BEFA",
-        "focus_ring": "#5549C8",
-        "rail_top": "#EBEAFF",
-        "rail_bottom": "#EDF8F9",
-        "edge": "#E7E8F1",
-        "surface_line": "#D3D5E8",
+        "seg_active_border": "#5144A6",
+        "focus_ring": "#433788",
+        "edge": "#EDF0F8",
         "on_rail": "#FAFAFF",
         "overlay": "#EDEDF6",
-        "progress": "#B6AEFF",
+        "progress": "#554AC3",
     }
 }
 
@@ -180,29 +182,48 @@ QWidget#CentralRoot {
 }
 QFrame#MainPane {
     background-color: {canvas};
-    border: 1px solid {border_subtle};
-    border-radius: {radius_panel};
-}
-#SidebarScroll {
-    background: transparent;
     border: none;
 }
-#Sidebar {
-    background: qlineargradient(x1:0,y1:0,x2:0.12,y2:1,
-        stop:0 {rail_top}, stop:0.52 {rail}, stop:1 {rail_bottom});
-    border: 1px solid {surface_line};
-    border-radius: {radius_panel};
+#SidebarScroll, #Sidebar {
+    background-color: {rail};
+    border: none;
+}
+QPushButton#RailToggle {
+    padding: 0px;
+    min-width: 28px;
+    min-height: 32px;
+    border: 1px solid transparent;
+    background: transparent;
+    font-size: {type_heading};
+    color: {ink_muted};
+}
+QPushButton#RailToggle[compact="true"] {
+    font-size: {type_body};
+    color: {seg_active_fg};
+    background: {seg_active_bg};
+}
+QPushButton#RailToggle:hover {
+    background: {hover};
+    color: {ink};
+}
+QPushButton#RailToggle:pressed {
+    background: {pressed};
+}
+QPushButton#NavItem[compact="true"], QPushButton#SidebarLinkBtn[compact="true"] {
+    text-align: center;
+    padding: 7px 1px;
+    font-size: {type_small};
 }
 #NavLabel {
     color: {ink_muted};
-    font-size: 11px;
+    font-size: {type_small};
     font-weight: 600;
     padding: 6px 9px 2px 9px;
 }
 QPushButton#NavItem {
     text-align: left;
-    padding: 5px 10px;
-    min-height: 18px;
+    padding: 7px 10px;
+    min-height: 20px;
     border: 1px solid transparent;
     border-radius: {radius_control};
     color: {ink_muted};
@@ -216,7 +237,7 @@ QPushButton#NavItem:checked {
     color: {ink};
     font-weight: 600;
     background: {seg_active_bg};
-    border-color: {seg_active_border};
+    border-left: 3px solid {seg_active_border};
 }
 QPushButton#NavItem:pressed {
     background: {accent_soft_hover};
@@ -224,8 +245,7 @@ QPushButton#NavItem:pressed {
 #CommandBar {
     background: {canvas};
     border-bottom: 1px solid {border_subtle};
-    border-top-left-radius: {radius_panel};
-    border-top-right-radius: {radius_panel};
+
 }
 #CommandBar QPushButton#CommandBtn {
     color: {ink_muted};
@@ -240,26 +260,22 @@ QPushButton#NavItem:pressed {
     background: {pressed};
 }
 #CommandBar QPushButton#CommandBtn:disabled {
-    color: {ink_dim};
-}
-#CommandBar QPushButton#CommandBtn:focus, QPushButton#NavItem:focus,
-QPushButton#PrimaryBtn:focus, QPushButton#DangerBtn:focus, QPushButton#SuccessBtn:focus,
-QPushButton#PillBtn:focus, QPushButton#GhostBtn:focus, QPushButton#SidebarLinkBtn:focus,
-#SegGroup QPushButton#PillBtn:focus {
-    border-color: {focus_ring};
+    color: {disabled_ink};
+    border-color: {disabled_border};
+    border-style: dashed;
 }
 #BrandTitle {
-    font-size: 16px;
+    font-size: {type_section};
     font-weight: 700;
     color: {ink};
 }
 #BrandSub {
-    font-size: 11px;
+    font-size: {type_small};
     color: {ink_muted};
 }
 #UserBadge {
     background-color: {on_rail};
-    border: 1px solid {surface_line};
+    border: none;
     border-radius: {radius_panel};
 }
 #UserName {
@@ -268,11 +284,11 @@ QPushButton#PillBtn:focus, QPushButton#GhostBtn:focus, QPushButton#SidebarLinkBt
     color: {ink};
 }
 #SessionPill {
-    font-size: 11px;
+    font-size: {type_small};
     font-weight: 600;
     color: {success};
     background-color: {success_bg};
-    border: 1px solid {success_border};
+    border: none;
     border-radius: 9px;
     padding: 2px 7px;
 }
@@ -291,7 +307,7 @@ QPushButton#PillBtn:focus, QPushButton#GhostBtn:focus, QPushButton#SidebarLinkBt
     color: {ink_muted};
 }
 #StatHeader {
-    font-size: {type_small};
+    font-size: {type_section};
     font-weight: 600;
     color: {ink_muted};
 }
@@ -334,22 +350,22 @@ QPushButton#PillBtn:focus, QPushButton#GhostBtn:focus, QPushButton#SidebarLinkBt
     color: {ink};
 }
 #SectionTitle {
-    font-size: 14px;
+    font-size: {type_section};
     font-weight: 600;
     color: {ink};
 }
 #MetaTitle {
-    font-size: 13px;
+    font-size: {type_section};
     font-weight: 600;
     color: {ink};
 }
 #MetaBadge {
     font-family: "Cascadia Mono", "Consolas", monospace;
-    font-size: 11px;
+    font-size: {type_small};
     font-weight: 600;
     color: {seg_active_fg};
     background-color: {accent_soft};
-    border: 1px solid {accent_border};
+    border: none;
     border-radius: 5px;
     padding: 2px 8px;
 }
@@ -358,12 +374,12 @@ QPushButton#PillBtn:focus, QPushButton#GhostBtn:focus, QPushButton#SidebarLinkBt
     font-weight: 500;
     color: {success};
     background-color: {success_bg};
-    border: 1px solid {success_border};
+    border: none;
     border-radius: 12px;
     padding: 3px 10px;
 }
 #StatusPill[busy="true"] {
-    color: {accent};
+    color: {seg_active_fg};
     background-color: {accent_soft};
     border-color: {accent_border};
 }
@@ -371,12 +387,12 @@ QPushButton#PillBtn:focus, QPushButton#GhostBtn:focus, QPushButton#SidebarLinkBt
 /* ---------------- Cards, Toolbar & Inspector ---------------- */
 #StatCard {
     background-color: {on_rail};
-    border: 1px solid {surface_line};
+    border: none;
     border-radius: {radius_panel};
 }
 #HeroCard, #SettingsCard {
     background-color: {card};
-    border: 1px solid {border};
+    border: none;
     border-radius: {radius_panel};
 }
 #SettingsCard {
@@ -385,20 +401,28 @@ QPushButton#PillBtn:focus, QPushButton#GhostBtn:focus, QPushButton#SidebarLinkBt
 #GalleryToolbar {
     background-color: transparent;
     border: none;
-    border-bottom: 1px solid {border_subtle};
 }
 #InspectorPane {
     background-color: {stage};
-    border-left: 1px solid {border_subtle};
+    border: none;
 }
 #MetaCard {
-    background-color: {card};
-    border: 1px solid {border_subtle};
+    background-color: transparent;
+    border: none;
     border-radius: {radius_panel};
 }
 #MetaKey {
     font-size: {type_small};
     color: {ink_muted};
+}
+QTextEdit#FieldHint {
+    background: {stage};
+    border: 1px solid transparent;
+    padding: 0;
+    color: {ink_muted};
+}
+QTextEdit#FieldHint:focus {
+    border-color: {focus_ring};
 }
 #MetaVal {
     font-size: {type_small};
@@ -427,7 +451,7 @@ QPushButton#PillBtn:focus, QPushButton#GhostBtn:focus, QPushButton#SidebarLinkBt
 }
 #PreviewStage {
     background-color: {preview_bg};
-    border: 1px solid {border_subtle};
+    border: none;
     border-radius: {radius_panel};
     padding: 0px;
     color: {ink_dim};
@@ -442,14 +466,14 @@ QPushButton#PillBtn:focus, QPushButton#GhostBtn:focus, QPushButton#SidebarLinkBt
 /* ---------------- Segmented Control Track ---------------- */
 #SegGroup {
     background-color: {rail};
-    border: 1px solid {border};
+    border: none;
     border-radius: 8px;
 }
 #SegGroup QPushButton#PillBtn {
     background-color: transparent;
     border: 1px solid transparent;
     border-radius: 6px;
-    padding: 3px 8px;
+    padding: {pad_compact};
     min-height: 18px;
     font-size: {type_small};
     color: {ink_muted};
@@ -485,10 +509,12 @@ QPushButton:pressed {
 QPushButton:focus {
     border-color: {accent};
 }
-QPushButton:disabled {
-    color: {ink_dim};
+QPushButton:disabled, QPushButton#GhostBtn:disabled, QPushButton#PillBtn:disabled,
+#SegGroup QPushButton#PillBtn:disabled {
+    color: {disabled_ink};
     background-color: {disabled_bg};
     border-color: {disabled_border};
+    border-style: dashed;
 }
 
 QPushButton#PrimaryBtn {
@@ -544,9 +570,10 @@ QPushButton#DangerBtn:pressed {
     background-color: {danger_bg_pressed};
 }
 QPushButton#DangerBtn:disabled {
-    color: {ink_dim};
+    color: {disabled_ink};
     background-color: transparent;
     border-color: {disabled_border};
+    border-style: dashed;
 }
 
 QPushButton#GhostBtn {
@@ -563,13 +590,13 @@ QPushButton#GhostBtn:pressed {
 }
 QPushButton#GhostBtn:checked {
     background-color: {accent_soft};
-    border-color: {accent};
+    border-color: {seg_active_border};
     color: {seg_active_fg};
     font-weight: 600;
 }
 QPushButton#GhostBtn:checked:hover {
     background-color: {accent_soft_hover};
-    border-color: {accent_hover};
+    border-color: {seg_active_border};
 }
 
 QPushButton#SidebarLinkBtn {
@@ -578,7 +605,7 @@ QPushButton#SidebarLinkBtn {
     border-radius: {radius_control};
     color: {ink_muted};
     text-align: left;
-    padding: 5px 3px;
+    padding: 6px 10px;
     min-height: 18px;
     font-size: {type_small};
 }
@@ -594,7 +621,7 @@ QPushButton#PillBtn {
     background-color: transparent;
     border: 1px solid {border};
     border-radius: {radius_control};
-    padding: 5px 9px;
+    padding: {pad_compact};
     min-height: 18px;
     font-size: {type_small};
     color: {ink_muted};
@@ -612,7 +639,7 @@ QPushButton#PillBtn:checked {
 }
 QPushButton#PillBtn:checked:hover {
     background-color: {accent_soft_hover};
-    border-color: {accent};
+    border-color: {seg_active_border};
 }
 
 /* ---------------- Inputs & Form Controls ---------------- */
@@ -620,9 +647,10 @@ QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox,
 QPlainTextEdit, QTextEdit {
     background-color: {input_bg};
     color: {ink};
-    border: 1px solid {border};
+    placeholder-text-color: {ink_dim};
+    border: 1px solid {input_border};
     border-radius: {radius_control};
-    padding: 5px 10px;
+    padding: {pad_control};
     min-height: 20px;
     selection-background-color: {accent};
     selection-color: {ink_on_accent};
@@ -633,7 +661,7 @@ QComboBox:hover, QPlainTextEdit:hover, QTextEdit:hover {
 }
 QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus,
 QComboBox:focus, QPlainTextEdit:focus, QTextEdit:focus {
-    border: 1px solid {accent};
+    border: 1px solid {focus_ring};
 }
 QLineEdit:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled,
 QComboBox:disabled, QPlainTextEdit:disabled, QTextEdit:disabled {
@@ -700,6 +728,8 @@ QCheckBox, QRadioButton {
     color: {ink};
     spacing: 8px;
     min-height: 22px;
+    border: 1px solid transparent;
+    border-radius: 4px;
     padding: 2px 4px;
 }
 QListWidget#ProbeTargets::indicator, QTableWidget::indicator, QCheckBox::indicator {
@@ -710,7 +740,7 @@ QListWidget#ProbeTargets::indicator, QTableWidget::indicator, QCheckBox::indicat
     background: {chk_bg};
 }
 QCheckBox::indicator:hover {
-    border-color: {accent};
+    border-color: {focus_ring};
     background: {chk_hover};
 }
 QListWidget#ProbeTargets::indicator:checked, QTableWidget::indicator:checked, QCheckBox::indicator:checked {
@@ -735,11 +765,11 @@ QRadioButton::indicator {
     image: none;
 }
 QRadioButton::indicator:hover {
-    border-color: {accent};
+    border-color: {focus_ring};
     background: {chk_hover};
 }
 QRadioButton::indicator:checked {
-    border: 4px solid {accent};
+    border: 4px solid {seg_active_border};
     background: {chk_bg};
     image: none;
 }
@@ -749,7 +779,7 @@ QRadioButton::indicator:disabled {
 }
 
 QGroupBox {
-    border: 1px solid {border};
+    border: none;
     border-radius: {radius_panel};
     background-color: {card};
     color: {ink};
@@ -900,7 +930,7 @@ QProgressBar {
     text-align: center;
     min-height: 20px;
     max-height: 20px;
-    font-size: 11px;
+    font-size: {type_small};
     font-weight: 600;
 }
 QProgressBar::chunk {
@@ -909,15 +939,24 @@ QProgressBar::chunk {
 }
 
 QSplitter::handle {
-    background: transparent;
-}
-QSplitter::handle:horizontal {
-    width: 1px;
-    margin: 0px;
     background: {border_subtle};
 }
-QSplitter::handle:horizontal:hover {
-    background-color: {accent};
+QSplitter::handle:horizontal {
+    margin: 0px;
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+        stop:0.47 {border_subtle}, stop:0.471 {scroll_thumb},
+        stop:0.529 {scroll_thumb}, stop:0.53 {border_subtle});
+}
+QSplitter::handle:vertical {
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
+        stop:0.48 {border_subtle}, stop:0.481 {scroll_thumb},
+        stop:0.519 {scroll_thumb}, stop:0.52 {border_subtle});
+}
+QSplitter::handle:disabled {
+    background: {border_subtle};
+}
+QSplitter::handle:enabled:hover {
+    background: {focus_ring};
 }
 
 QScrollBar:vertical {
@@ -1019,27 +1058,36 @@ QMenu::item:disabled {
     background-color: {log_bg};
     border-top: 1px solid {border};
 }
-#LogHeader {
-    background-color: {log_head_bg};
-    border-bottom: 1px solid #1E232E;
-}
-#LogTitle {
+QStatusBar QPushButton {
+    background: transparent;
+    border: 1px solid transparent;
     font-size: {type_small};
+    color: {ink_muted};
+    padding: 3px 9px;
+    min-height: 18px;
+}
+QStatusBar QPushButton:hover {
+    background: {hover};
+    color: {ink};
+}
+QStatusBar QPushButton:pressed {
+    background: {pressed};
+}
+QPushButton#LogToggle[level="warning"] {
+    color: {warning};
+    background: {warning_bg};
     font-weight: 600;
-    color: #D6DBE5;
 }
-#LogHeader QPushButton#PillBtn {
-    background-color: #1A1F28;
-    border: 1px solid #2A3140;
-    border-radius: 5px;
-    padding: 2px 10px;
-    min-height: 16px;
-    font-size: 11px;
-    color: #A7B0C0;
+QPushButton#LogToggle[level="error"] {
+    color: {danger};
+    background: {danger_bg};
+    font-weight: 600;
 }
-#LogHeader QPushButton#PillBtn:hover {
-    background-color: #252C3A;
-    color: #F1F3F6;
+QPushButton#LogToggle:hover {
+    border-color: {input_border};
+}
+QPushButton#LogToggle:pressed {
+    border-color: {focus_ring};
 }
 #LogView {
     background-color: {log_bg};
@@ -1050,24 +1098,52 @@ QMenu::item:disabled {
     font-size: {type_small};
     padding: 6px 14px;
 }
+
+/* Focus comes last. Checked/hover/pressed states must not erase it. */
+QPushButton:focus, QStatusBar QPushButton:focus, QCheckBox:focus, QRadioButton:focus,
+#CommandBar QPushButton#CommandBtn:focus, QPushButton#NavItem:focus,
+QPushButton#DangerBtn:focus, QPushButton#SuccessBtn:focus, QPushButton#RailToggle:focus,
+QPushButton#PillBtn:focus, QPushButton#PillBtn:checked:hover:focus,
+QPushButton#GhostBtn:focus, QPushButton#GhostBtn:checked:hover:focus, QPushButton#SidebarLinkBtn:focus,
+QPushButton#LogToggle:focus, #SegGroup QPushButton#PillBtn:focus,
+#SegGroup QPushButton#PillBtn:checked:focus {
+    border-color: {focus_ring};
+    border-style: dashed;
+}
+QPushButton#PrimaryBtn:focus {
+    border: 1px dashed {primary_focus};
+}
+QTableWidget::item:focus, QListWidget#ProbeTargets::item:focus {
+    border-bottom: 2px solid {focus_ring};
+}
+QProgressBar#JobProgress {
+    min-height: 5px;
+    max-height: 5px;
+    border: none;
+    border-radius: 2px;
+    background: {hover};
+}
+QProgressBar#JobProgress::chunk {
+    border-radius: 2px;
+}
 """
 
 
 LOG_COLORS = {
     "dark": {
-        "DEBUG": "#6F788C",
+        "DEBUG": "#96A3BE",
         "INFO": "#D6DBE5",
         "WARNING": "#E0A44B",
-        "ERROR": "#E56B6F",
+        "ERROR": "#FF9299",
         "CRITICAL": "#FF7B7B",
         "default": "#D6DBE5",
     },
     "light": {
         # The log surface intentionally stays dark in both themes.
-        "DEBUG": "#6F788C",
+        "DEBUG": "#96A3BE",
         "INFO": "#D6DBE5",
         "WARNING": "#E0A44B",
-        "ERROR": "#E56B6F",
+        "ERROR": "#FF9299",
         "CRITICAL": "#FF7B7B",
         "default": "#D6DBE5",
     },

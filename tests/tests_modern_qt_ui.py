@@ -19,7 +19,7 @@ from gui.fluent_styles import tokens_for
 from gui.live_tab import _LiveProbeConfirmDialog
 
 
-class TestWorkspace(unittest.TestCase):
+class WorkspaceCase(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
@@ -52,6 +52,8 @@ class TestWorkspace(unittest.TestCase):
         for _ in range(4):
             self.app.processEvents()
 
+
+class TestWorkspace(WorkspaceCase):
     def test_navigation_and_global_commands_keep_the_existing_routes(self):
         w = self.win
         self.assertEqual(w.tabs.count(), 7)

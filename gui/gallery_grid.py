@@ -5,6 +5,7 @@ from __future__ import annotations
 from PySide6.QtCore import QModelIndex, QPersistentModelIndex, QPoint, QRect, QSize, Qt, QTimer
 from PySide6.QtWidgets import QListWidget, QWidget
 
+CAPTION_HEIGHT = 44  # Opaque, two lines; never overprint the artwork.
 _TARGET_WIDTH = 190
 _MAX_WIDTH = 240
 _GUTTER = 8  # The gallery delegate paints 4 DIP inside each edge.
@@ -18,7 +19,7 @@ def _cell_size(viewport_width: int) -> QSize:
     if columns == 1 and usable > _MAX_WIDTH:
         columns = 2  # A narrow splitter pane can still fit two compact cards.
     width = usable // columns
-    return QSize(width, max(96, round((width - _GUTTER) * 0.69)) + _GUTTER)
+    return QSize(width, round((width - _GUTTER) * 9 / 16) + CAPTION_HEIGHT + _GUTTER)
 
 
 class GalleryGrid(QListWidget):

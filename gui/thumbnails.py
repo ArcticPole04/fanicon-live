@@ -385,40 +385,30 @@ def stamp_video_badge(img: QImage) -> QImage:
     return out
 
 
-def make_placeholder_image(kind: str, size: QSize, *, dark: bool = True) -> QImage:
+def make_placeholder_image(kind: str, size: QSize, *, dark: bool = True, label: bool = True) -> QImage:
     """Generate a crisp themed tile placeholder for audio / video / fail / skip / missing."""
     w, h = max(64, size.width()), max(48, size.height())
     img = QImage(w, h, QImage.Format_ARGB32)
     bg = QColor("#161A22") if dark else QColor("#ECEFF5")
-    border = QColor("#2B313E") if dark else QColor("#DCE1EA")
     fg = QColor("#9AA3B2") if dark else QColor("#5A6373")
-    accent_map = {
-        "video": QColor("#5B8DEF") if dark else QColor("#2F66D0"),
-        "live": QColor("#E56B6F") if dark else QColor("#C84349"),
-        "voice": QColor("#49B675") if dark else QColor("#23854E"),
-        "fail": QColor("#E26D6D") if dark else QColor("#C43E3E"),
-        "skip": QColor("#E0A44B") if dark else QColor("#B87A14"),
-        "missing": QColor("#667085") if dark else QColor("#8F98A8"),
-        "image": QColor("#5B8DEF") if dark else QColor("#2F66D0"),
-    }
-    accent = accent_map.get(kind, QColor("#5B8DEF") if dark else QColor("#2F66D0"))
+    # Icons with a white glyph need contrast both against the tile and inside it.
+    accent = QColor({
+        "video": "#5479D3", "live": "#C24C58", "fail": "#C24C58",
+        "skip": "#9E6915", "voice": "#228557", "missing": "#67748C",
+    }.get(kind, "#5479D3"))
     img.fill(Qt.transparent)
     p = QPainter(img)
     p.setRenderHint(QPainter.Antialiasing)
     p.setBrush(bg)
-    p.setPen(QPen(border, 1.0))
+    p.setPen(Qt.NoPen)
     p.drawRoundedRect(QRect(1, 1, w - 2, h - 2), 10, 10)
 
     label_map = {
-        "video": "VIDEO",
-        "live": "LIVE MP4",
-        "voice": "AUDIO",
-        "fail": "FAILED",
-        "skip": "SKIPPED",
-        "missing": "MISSING",
-        "image": "IMAGE",
+        "video": "视频", "live": "直播", "voice": "音频", "image": "图片",
+        "fail": "下载失败", "skip": "已跳过", "missing": "文件缺失",
+        "loading": "载入中", "unavailable": "无预览", "pending": "待下载", "other": "文件",
     }
-    cx, cy = w // 2, h // 2 - 8
+    cx, cy = w // 2, h // 2 - (8 if label else 0)
     p.setBrush(accent)
     p.setPen(Qt.NoPen)
     if kind in ("video", "live"):
@@ -440,10 +430,13 @@ def make_placeholder_image(kind: str, size: QSize, *, dark: bool = True) -> QIma
     else:
         p.drawRoundedRect(QRect(cx - 16, cy - 12, 32, 24), 4, 4)
 
-    font = QFont("Segoe UI", 9, QFont.Bold)
-    p.setFont(font)
-    p.setPen(fg)
-    p.drawText(QRect(4, h - 24, w - 8, 20), Qt.AlignCenter, label_map.get(kind, kind.upper()))
+    if label:
+        font = QFont("Microsoft YaHei UI")
+        font.setPixelSize(13)
+        font.setBold(True)
+        p.setFont(font)
+        p.setPen(fg)
+        p.drawText(QRect(4, h - 24, w - 8, 20), Qt.AlignCenter, label_map.get(kind, kind.upper()))
     p.end()
     return img
 
@@ -506,20 +499,22 @@ class _ThumbTask(QRunnable):
             )
         except Exception as e:  # noqa: BLE001
             log.debug("thumb task failed %s: %s", self._path, e)
-            return
+            img = None
         if self._gen != self._loader.generation:
             return
-        if img is not None and not img.isNull():
-            try:
-                self._loader._worker_ready.emit(self._gen, self._key, img)
-            except RuntimeError:
-                pass
+        # Deliver failures through the same queued GUI-thread completion path.
+        # Otherwise a bad file leaves its key in flight until the next refresh.
+        try:
+            self._loader._worker_ready.emit(self._gen, self._key, img if img is not None else QImage())
+        except RuntimeError:
+            pass
 
 
 class ThumbnailLoader(QObject):
     """Non-blocking thumbnail loader with generation invalidation and LRU cache."""
 
     ready = Signal(str, QPixmap)
+    unavailable = Signal(str)
     _worker_ready = Signal(int, str, QImage)
 
     def __init__(self, *, max_cache: int = 256, max_threads: int = 3, parent=None) -> None:
@@ -580,10 +575,11 @@ class ThumbnailLoader(QObject):
         self._inflight.discard((gen, key))
         if gen != self._generation:
             return
+        meta = self._key_meta.pop(key, None)
         pm = QPixmap.fromImage(img)
         if pm.isNull():
+            self.unavailable.emit(key)
             return
-        meta = self._key_meta.pop(key, None)
         if meta is not None:
             ck = self._cache_key(meta[0], meta[1])
             self._cache[ck] = pm

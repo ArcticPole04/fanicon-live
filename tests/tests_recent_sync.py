@@ -363,19 +363,19 @@ class TestRecentSyncFeature(unittest.TestCase):
                 for _ in range(10):
                     self._app.processEvents()
                     time.sleep(0.01)
-                self.assertLessEqual(
-                    rt.lbl_preview.geometry().bottom(),
-                    rt.lbl_meta_title.geometry().top(),
-                    f"preview {rt.lbl_preview.geometry()} overlaps title {rt.lbl_meta_title.geometry()}",
-                )
-                self.assertLessEqual(
-                    rt.lbl_meta_title.geometry().bottom(),
-                    rt.lbl_meta_detail.geometry().top(),
-                )
-                self.assertLessEqual(
-                    rt.lbl_meta_detail.geometry().bottom(),
-                    rt.btn_open_file.geometry().top(),
-                )
+                # Compare one coordinate space: the summary and actions are
+                # fixed; the diagnostic block lives in its own scroll area.
+                for above, below in (
+                    (rt.lbl_preview, rt.lbl_meta_title),
+                    (rt.lbl_meta_title, rt.btn_open_file),
+                    (rt.btn_open_file, rt.lbl_meta_detail),
+                ):
+                    self.assertTrue(above.isVisible() and below.isVisible())
+                    self.assertLess(
+                        above.mapTo(rt, above.rect().bottomLeft()).y(),
+                        below.mapTo(rt, below.rect().topLeft()).y(),
+                        f"{above.objectName()} overlaps {below.objectName()}",
+                    )
             finally:
                 win.close()
                 win.deleteLater()

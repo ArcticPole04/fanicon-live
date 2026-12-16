@@ -9,9 +9,10 @@ from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import QEvent, QSize, Qt, QTimer, Slot
-from PySide6.QtGui import QGuiApplication
+from PySide6.QtGui import QGuiApplication, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
+    QDialog,
     QFileDialog,
     QFrame,
     QButtonGroup,
@@ -26,6 +27,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSizePolicy,
+    QSplitter,
     QStatusBar,
     QTableWidgetItem,
     QTabWidget,
@@ -196,8 +198,10 @@ class MainWindow(QMainWindow):
         if hasattr(self, "btn_open_cfg"):
             self.btn_open_cfg.setIcon(ui_icon("config", tok["ink_muted"], 14))
             self.btn_open_cfg.setIconSize(QSize(14, 14))
-        if hasattr(self, "_lbl_log_icon"):
-            self._lbl_log_icon.setPixmap(ui_icon("terminal", "#949EAF", 14).pixmap(14, 14))
+        if hasattr(self, "btn_overview"):
+            self.btn_overview.setIcon(ui_icon("stats", tok["ink_muted"], 16))
+        if hasattr(self, "btn_toggle_log"):
+            self.btn_toggle_log.setIcon(ui_icon("terminal", tok["ink_muted"], 16))
         if hasattr(self, "_nav"):
             self._sync_navigation(self.tabs.currentIndex())
         rt = getattr(self, "recent_tab", None)
@@ -234,10 +238,24 @@ class MainWindow(QMainWindow):
         central.setObjectName("CentralRoot")
         self.setCentralWidget(central)
         outer = QHBoxLayout(central)
-        outer.setContentsMargins(7, 7, 7, 0)
-        outer.setSpacing(7)
-
-        outer.addWidget(self._build_sidebar())
+        outer.setContentsMargins(0, 0, 0, 0)
+        state = self.prefs.get("workspace_layout")
+        if not isinstance(state, dict):
+            state = {}
+        self._nav_preference = state.get("nav_compact") is True
+        self._nav_width = self._layout_extent(state.get("nav_width"), 204, 192, 260)
+        self._nav_compact: bool | None = None
+        self._narrow_expanded = False
+        self._log_height = self._layout_extent(state.get("log_height"), 160, 88, 480)
+        self._log_collapsed = state.get("log_collapsed") is not False
+        self._unread_errors = self._unread_warnings = 0
+        self._rail_splitter = QSplitter(Qt.Horizontal)
+        self._rail_splitter.setChildrenCollapsible(False)
+        self._rail_splitter.setHandleWidth(5)
+        self._rail_splitter.setAccessibleName("导航栏宽度")
+        self._sidebar = self._build_sidebar()
+        self._rail_splitter.addWidget(self._sidebar)
+        outer.addWidget(self._rail_splitter)
 
         main = QFrame()
         main.setObjectName("MainPane")
@@ -249,37 +267,39 @@ class MainWindow(QMainWindow):
         actions = QFrame()
         actions.setObjectName("CommandBar")
         command = QHBoxLayout(actions)
-        command.setContentsMargins(14, 8, 14, 8)
+        command.setContentsMargins(12, 6, 12, 6)
         command.setSpacing(6)
         self.btn_sync = QPushButton(" 增量同步")
         self.btn_sync.setObjectName("PrimaryBtn")
         self.btn_sync.clicked.connect(lambda: self.on_sync(full=False))
         self.btn_sync_full = QPushButton(" 全量同步")
+        self.btn_sync_full.setToolTip("全量同步：按当前配置重新扫描所选范围")
         self.btn_sync_full.clicked.connect(lambda: self.on_sync(full=True))
         self.btn_stop = QPushButton(" 请求停止")
         self.btn_stop.setObjectName("DangerBtn")
         self.btn_stop.setEnabled(False)
+        self.btn_stop.setToolTip("向当前任务请求停止，待后台收尾后恢复就绪")
         self.btn_stop.clicked.connect(self.on_stop)
-        self.btn_refresh_fc = QPushButton(" 拉取社区列表")
+        self.btn_refresh_fc = QPushButton(" 拉取社区")
+        self.btn_refresh_fc.setToolTip("拉取社区列表")
         self.btn_refresh_fc.clicked.connect(self.on_refresh_communities)
         self.btn_login = QPushButton(" 登录 / 刷新会话")
         self.btn_login.clicked.connect(lambda: self.on_login(force=False))
         for btn in (self.btn_sync, self.btn_sync_full, self.btn_stop, self.btn_refresh_fc, self.btn_login):
             if btn is self.btn_refresh_fc:
-                divider = QFrame()
-                divider.setObjectName("ToolSep")
-                command.addWidget(divider)
+                command.addStretch(1)
+                command.addWidget(self.lbl_session_pill)
             if not btn.objectName():
                 btn.setObjectName("CommandBtn")
             command.addWidget(btn)
-        command.addStretch(1)
+        command.addSpacing(4)
 
         self.lbl_theme = QLabel("主题")
         self.lbl_theme.setVisible(False)
         theme_seg = QFrame()
         theme_seg.setObjectName("SegGroup")
         theme_row = QHBoxLayout(theme_seg)
-        theme_row.setContentsMargins(3, 3, 3, 3)
+        theme_row.setContentsMargins(2, 2, 2, 2)
         theme_row.setSpacing(2)
         self.btn_theme_dark = QPushButton("深色")
         self.btn_theme_dark.setObjectName("PillBtn")
@@ -295,8 +315,8 @@ class MainWindow(QMainWindow):
         ml.addWidget(actions)
 
         head_l = QVBoxLayout()
-        head_l.setContentsMargins(16, 10, 16, 4)
-        head_l.setSpacing(6)
+        head_l.setContentsMargins(14, 4, 14, 0)
+        head_l.setSpacing(3)
         head = QHBoxLayout()
         head.setSpacing(12)
         self._page_title = QLabel()
@@ -313,9 +333,11 @@ class MainWindow(QMainWindow):
         prog_row = QVBoxLayout()
         prog_row.setSpacing(4)
         self.progress = QProgressBar()
+        self.progress.setObjectName("JobProgress")
         self.progress.setRange(0, 100)
         self.progress.setValue(0)
-        self.progress.setTextVisible(True)
+        self.progress.setTextVisible(False)
+        self.progress.setAccessibleName("当前任务进度")
         self.progress.setFormat("%p%")
         self.progress.setVisible(False)
         self.lbl_progress = ElidedLabel()
@@ -336,6 +358,9 @@ class MainWindow(QMainWindow):
         # 上：工作区 / 下：停靠终端日志 —— 固定分区，无套娃边框
         self.tabs = QTabWidget()
         self.tabs.tabBar().hide()
+        # The hidden bar is QTabWidget's focus proxy. Leaving it tabbable
+        # traps keyboard users at the last command instead of entering a page.
+        self.tabs.setFocusPolicy(Qt.NoFocus)
         self.tabs.addTab(self._build_sync_tab(), "同步")
         self.recent_tab = RecentSyncTab(self)
         self.tabs.addTab(self.recent_tab, "最近同步")
@@ -347,39 +372,25 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self._build_settings_tab(), "设置")
         self.tabs.addTab(self._build_about_tab(), "关于")
         self._build_navigation()
-        ml.addWidget(self.tabs, 1)
+        self.recent_tab.restore_layout(state)
+        self.workspace_splitter = QSplitter(Qt.Vertical)
+        self.workspace_splitter.setAccessibleName("工作区与运行日志高度")
+        self.workspace_splitter.setChildrenCollapsible(False)
+        self.workspace_splitter.setHandleWidth(5)
+        self.workspace_splitter.addWidget(self.tabs)
+        # A restored window may still have its constructor size at showEvent.
+        # Coalesce child resizes (including progress visibility changes) and
+        # restore the saved drag position against the *final* content height.
+        self._log_fit = QTimer(self)
+        self._log_fit.setSingleShot(True)
+        self._log_fit.timeout.connect(self._resize_log_panel)
+        self.workspace_splitter.installEventFilter(self)
 
         self._log_wrap = QFrame()
         self._log_wrap.setObjectName("LogWrap")
-        self._log_wrap.setFixedHeight(120)
-        self._log_collapsed = False
+        self._log_wrap.setMinimumHeight(88)
         ll = QVBoxLayout(self._log_wrap)
         ll.setContentsMargins(0, 0, 0, 0)
-        ll.setSpacing(0)
-
-        log_header = QFrame()
-        log_header.setObjectName("LogHeader")
-        log_header.setFixedHeight(32)
-        log_head = QHBoxLayout(log_header)
-        log_head.setContentsMargins(16, 0, 14, 0)
-        log_head.setSpacing(6)
-        self._lbl_log_icon = QLabel()
-        self._lbl_log_icon.setFixedSize(14, 14)
-        log_head.addWidget(self._lbl_log_icon)
-        log_title = QLabel("运行日志")
-        log_title.setObjectName("LogTitle")
-        log_head.addWidget(log_title)
-        log_head.addStretch(1)
-        self.btn_toggle_log = QPushButton("折叠")
-        self.btn_toggle_log.setObjectName("PillBtn")
-        self.btn_toggle_log.clicked.connect(self._toggle_log_panel)
-        log_head.addWidget(self.btn_toggle_log)
-        btn_clear = QPushButton("清空")
-        btn_clear.setObjectName("PillBtn")
-        btn_clear.clicked.connect(lambda: self.log_view.clear())
-        log_head.addWidget(btn_clear)
-        ll.addWidget(log_header)
-
         self.log_view = QPlainTextEdit()
         self.log_view.setObjectName("LogView")
         self.log_view.setReadOnly(True)
@@ -387,28 +398,159 @@ class MainWindow(QMainWindow):
         # document (and its re-layout cost) grows forever.
         self.log_view.setMaximumBlockCount(LOG_VIEW_MAX_BLOCKS)
         ll.addWidget(self.log_view, 1)
-        ml.addWidget(self._log_wrap, 0)
+        self.workspace_splitter.addWidget(self._log_wrap)
+        self.workspace_splitter.setStretchFactor(0, 1)
+        self.workspace_splitter.setStretchFactor(1, 0)
+        self.workspace_splitter.splitterMoved.connect(self._remember_log_height)
+        ml.addWidget(self.workspace_splitter, 1)
+        self._rail_splitter.addWidget(main)
+        self._rail_splitter.setStretchFactor(0, 0)
+        self._rail_splitter.setStretchFactor(1, 1)
+        self._rail_splitter.splitterMoved.connect(self._remember_nav_width)
 
-        outer.addWidget(main, 1)
+        status = QStatusBar()
+        self.setStatusBar(status)
+        self.btn_toggle_log = QPushButton()
+        self.btn_toggle_log.setObjectName("LogToggle")
+        self.btn_toggle_log.clicked.connect(self._toggle_log_panel)
+        self.btn_clear_log = QPushButton("清空日志")
+        self.btn_clear_log.setObjectName("CommandBtn")
+        self.btn_clear_log.setToolTip("只清空当前日志面板，不删除日志文件")
+        self.btn_clear_log.clicked.connect(self.log_view.clear)
+        status.addPermanentWidget(self.lbl_last_sync, 1)
+        status.addPermanentWidget(self.btn_clear_log)
+        status.addPermanentWidget(self.btn_toggle_log)
 
+        self._apply_navigation_size()
+        self._sync_log_panel()
         self._refresh_theme_icons()
-        self.setStatusBar(QStatusBar())
         self._set_status(f"数据目录: {self.root}")
+        self._arrange_keyboard_order()
+
+    def _arrange_keyboard_order(self) -> None:
+        buttons = [
+            self.btn_nav_toggle, *self._nav.buttons(), *self._rail_links,
+            self.btn_sync, self.btn_sync_full, self.btn_stop, self.btn_refresh_fc,
+            self.btn_login, self.btn_theme_dark, self.btn_theme_light,
+        ]
+        for first, second in zip(buttons, buttons[1:]):
+            QWidget.setTabOrder(first, second)
+
+    @staticmethod
+    def _layout_extent(value, default: int, low: int, high: int) -> int:
+        # bool is a subclass of int; don't turn corrupt preference flags into sizes.
+        return max(low, min(high, value)) if type(value) is int else default
+
+    def _save_workspace(self) -> None:
+        state = {
+            "nav_compact": self._nav_preference,
+            "nav_width": self._nav_width,
+            "log_collapsed": self._log_collapsed,
+            "log_height": self._log_height,
+            **self.recent_tab.layout_state(),
+        }
+        if self.prefs.get("workspace_layout") != state:
+            save_prefs(self.root, {"workspace_layout": state})
+            self.prefs["workspace_layout"] = state
+
+    def _remember_log_height(self, _pos: int, _index: int) -> None:
+        if not self._log_collapsed:
+            self._log_height = self._log_wrap.height()
+
+    def _remember_nav_width(self, _pos: int, _index: int) -> None:
+        if not self._nav_compact:
+            self._nav_width = self._sidebar.width()
 
     def _toggle_log_panel(self) -> None:
         self._log_collapsed = not self._log_collapsed
-        self.log_view.setVisible(not self._log_collapsed)
-        self._resize_log_panel()
-        self.btn_toggle_log.setText("展开" if self._log_collapsed else "折叠")
+        self._sync_log_panel()
+        if not self._log_collapsed:
+            self.log_view.verticalScrollBar().setValue(self.log_view.verticalScrollBar().maximum())
+
+    def _sync_log_panel(self) -> None:
+        visible = not self._log_collapsed
+        self._log_wrap.setVisible(visible)
+        self.btn_clear_log.setVisible(visible)
+        if visible:
+            self._unread_errors = self._unread_warnings = 0
+            self._resize_log_panel()
+        self._update_log_indicator()
+
+    def _update_log_indicator(self) -> None:
+        label = "展开日志" if self._log_collapsed else "收起日志"
+        if self._unread_errors:
+            label += f" · {self._unread_errors} 错误"
+        if self._unread_warnings:
+            label += f" · {self._unread_warnings} 警告"
+        self.btn_toggle_log.setText(" " + label)
+        level = "error" if self._unread_errors else "warning" if self._unread_warnings else "normal"
+        if self.btn_toggle_log.property("level") != level:
+            self.btn_toggle_log.setProperty("level", level)
+            self.btn_toggle_log.style().unpolish(self.btn_toggle_log)
+            self.btn_toggle_log.style().polish(self.btn_toggle_log)
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
-        if hasattr(self, "_log_wrap"):
-            self._resize_log_panel()
+        if hasattr(self, "btn_toggle_log"):
+            self._apply_navigation_size()
+
+    def eventFilter(self, source, event) -> bool:  # noqa: N802
+        if event.type() in (QEvent.Show, QEvent.Resize) and source is self.workspace_splitter:
+            self._log_fit.start(0)
+        return super().eventFilter(source, event)
 
     def _resize_log_panel(self) -> None:
-        height = 96 if self.height() < 760 else 120
-        self._log_wrap.setFixedHeight(32 if self._log_collapsed else height)
+        if self._log_collapsed:
+            return
+        height = self.workspace_splitter.height() - self.workspace_splitter.handleWidth()
+        # Clamp against today's client area, not a size saved on another display.
+        limit = max(88, min(480, int(height * 0.35)))
+        self._log_wrap.setMaximumHeight(limit)
+        wanted = min(limit, self._log_height)
+        self.workspace_splitter.setSizes([max(1, height - wanted), wanted])
+
+    def _toggle_navigation(self) -> None:
+        self._nav_preference = not self._nav_compact
+        self._apply_navigation_size(manual=True)
+
+    def _apply_navigation_size(self, *, manual: bool = False) -> None:
+        narrow = self.width() < 1160
+        if manual or not narrow:
+            self._narrow_expanded = narrow and not self._nav_preference
+        compact = self._nav_preference or (narrow and not self._narrow_expanded)
+        if self._nav_compact == compact:
+            return
+        self._nav_compact = compact
+        rail = self._sidebar
+        rail.setMinimumWidth(64 if compact else 192)
+        rail.setMaximumWidth(64 if compact else 260)
+        width = 64 if compact else self._nav_width
+        self._rail_splitter.setSizes([width, max(1, self.width() - width - 5)])
+        self._rail_splitter.handle(1).setEnabled(not compact)
+        self._brand.setVisible(not compact)
+        for label in self._rail_labels:
+            label.setVisible(not compact)
+        self._side_layout.setContentsMargins(4 if compact else 8, 8, 4 if compact else 8, 10)
+        short = ("同步", "最近", "直播", "归档", "账号", "设置", "关于")
+        for i, btn in enumerate(self._nav.buttons()):
+            btn.setText(short[i] if compact else "  " + self.tabs.tabText(i))
+            # setText also resets a QPushButton shortcut.
+            btn.setShortcut(f"Ctrl+{i+1}")
+            btn.setProperty("compact", compact)
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+        for btn, label in zip(self._rail_links, ("概览", "媒体", "工具", "配置")):
+            btn.setText(label if compact else "  " + btn.accessibleName())
+            btn.setProperty("compact", compact)
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+        action = "展开导航" if compact else "折叠导航"
+        self.btn_nav_toggle.setAccessibleName(action)
+        self.btn_nav_toggle.setToolTip(action)
+        self.btn_nav_toggle.setText("展开 ›" if compact else "‹")
+        self.btn_nav_toggle.setProperty("compact", compact)
+        self.btn_nav_toggle.style().unpolish(self.btn_nav_toggle)
+        self.btn_nav_toggle.style().polish(self.btn_nav_toggle)
 
     def _build_navigation(self) -> None:
         self._nav = QButtonGroup(self)
@@ -416,6 +558,7 @@ class MainWindow(QMainWindow):
             if i in (0, 4):
                 label = QLabel("工作区" if i == 0 else "管理")
                 label.setObjectName("NavLabel")
+                self._rail_labels.append(label)
                 self._nav_layout.addWidget(label)
             title = self.tabs.tabText(i)
             btn = QPushButton("  " + title)
@@ -427,9 +570,23 @@ class MainWindow(QMainWindow):
             btn.setShortcut(f"Ctrl+{i+1}")
             self._nav.addButton(btn, i)
             self._nav_layout.addWidget(btn)
+        # QTabWidget handles Ctrl+Tab only inside its own subtree. Route
+        # these two accelerators once for the entire active main window.
+        for sequence, step in (("Ctrl+Tab", 1), ("Ctrl+Shift+Tab", -1)):
+            shortcut = QShortcut(QKeySequence(sequence), self)
+            shortcut.activated.connect(lambda delta=step: self._cycle_page(delta))
         self._nav.idClicked.connect(self.tabs.setCurrentIndex)
         self.tabs.currentChanged.connect(self._sync_navigation)
         self._sync_navigation(self.tabs.currentIndex())
+
+    def _cycle_page(self, delta: int) -> None:
+        current = self.tabs.currentIndex()
+        count = self.tabs.count()
+        for offset in range(1, count + 1):
+            index = (current + offset * delta) % count
+            if self.tabs.isTabEnabled(index) and self.tabs.isTabVisible(index):
+                self.tabs.setCurrentIndex(index)
+                return
 
     def _sync_navigation(self, index: int) -> None:
         if index < 0:
@@ -445,7 +602,7 @@ class MainWindow(QMainWindow):
     def _build_sidebar(self) -> QWidget:
         scroll = QScrollArea()
         scroll.setObjectName("SidebarScroll")
-        scroll.setFixedWidth(224)
+        self._rail_labels: list[QLabel] = []
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.NoFrame)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
@@ -453,35 +610,45 @@ class MainWindow(QMainWindow):
 
         side = QFrame()
         side.setObjectName("Sidebar")
-        side_l = QVBoxLayout(side)
-        side_l.setContentsMargins(10, 14, 10, 10)
-        side_l.setSpacing(6)
+        side_l = self._side_layout = QVBoxLayout(side)
+        side_l.setContentsMargins(8, 8, 8, 10)
+        side_l.setSpacing(4)
 
         # The rail owns page navigation, status, and local shortcuts.
         brand_row = QHBoxLayout()
-        brand_row.setSpacing(10)
-        brand_row.setContentsMargins(6, 0, 6, 2)
+        brand_row.setSpacing(2)
+        self._brand = QFrame()
+        brand = QHBoxLayout(self._brand)
+        brand.setContentsMargins(2, 0, 0, 0)
+        brand.setSpacing(8)
         self._lbl_brand_logo = QLabel()
         self._lbl_brand_logo.setFixedSize(34, 34)
-        brand_row.addWidget(self._lbl_brand_logo, 0, Qt.AlignVCenter)
-        brand_txt = QVBoxLayout()
-        brand_txt.setSpacing(1)
-        brand = QLabel("Fanicon Live")
-        brand.setObjectName("BrandTitle")
-        sub = QLabel("个人媒体归档 · 桌面版")
-        sub.setObjectName("BrandSub")
-        brand_txt.addWidget(brand)
-        brand_txt.addWidget(sub)
-        brand_row.addLayout(brand_txt, 1)
+        brand.addWidget(self._lbl_brand_logo)
+        title = QLabel("Fanicon Live")
+        title.setObjectName("BrandTitle")
+        brand.addWidget(title, 1)
+        brand_row.addWidget(self._brand, 1)
+        self.btn_nav_toggle = QPushButton()
+        self.btn_nav_toggle.setObjectName("RailToggle")
+        self.btn_nav_toggle.clicked.connect(self._toggle_navigation)
+        brand_row.addWidget(self.btn_nav_toggle)
         side_l.addLayout(brand_row)
-        side_l.addSpacing(4)
+        side_l.addSpacing(8)
 
         self._nav_layout = QVBoxLayout()
         self._nav_layout.setSpacing(2)
         side_l.addLayout(self._nav_layout)
         side_l.addStretch(1)
 
-        # Account status card with inline status pill
+        # One non-modal view, backed by the existing status workers and labels.
+        # The rail and command bar do not own a copy of the account state.
+        self._overview = QDialog(self)
+        self._overview.setObjectName("ArchiveOverview")
+        self._overview.setWindowTitle("账户与归档概览")
+        self._overview.setMinimumWidth(380)
+        overview = QVBoxLayout(self._overview)
+        overview.setContentsMargins(16, 16, 16, 16)
+        overview.setSpacing(12)
         badge = QFrame()
         badge.setObjectName("UserBadge")
         bl = QVBoxLayout(badge)
@@ -495,7 +662,7 @@ class MainWindow(QMainWindow):
         self.lbl_session_pill.setObjectName("SessionPill")
         self.lbl_session_pill.setProperty("state", "warn")
         u_head.addWidget(self.lbl_user, 1)
-        u_head.addWidget(self.lbl_session_pill, 0, Qt.AlignRight | Qt.AlignVCenter)
+        self.lbl_session_pill.setToolTip("本地会话文件状态，不表示在线验证结果")
         bl.addLayout(u_head)
 
         self.lbl_user_meta = QLabel("请到「账号登录」填写信息")
@@ -506,8 +673,7 @@ class MainWindow(QMainWindow):
         self.lbl_session.setWordWrap(True)
         bl.addWidget(self.lbl_user_meta)
         bl.addWidget(self.lbl_session)
-        side_l.addWidget(badge)
-        side_l.addSpacing(2)
+        overview.addWidget(badge)
 
         # Global actions live in the command bar; membership and state stay here.
         # Archive statistics card with recessed mini stat tiles
@@ -566,20 +732,30 @@ class MainWindow(QMainWindow):
         st_div.setObjectName("StatDivider")
         sv.addWidget(st_div)
 
-        self.lbl_last_sync = QLabel("上次同步: —")
+        self.lbl_last_sync = ElidedLabel("上次同步: —")
         self.lbl_last_sync.setObjectName("UserMeta")
-        self.lbl_last_sync.setWordWrap(True)
-        sv.addWidget(self.lbl_last_sync)
+        self.lbl_last_sync.setFixedWidth(305)
 
         self.lbl_next_auto_sync = QLabel("")
         self.lbl_next_auto_sync.setObjectName("UserMeta")
         self.lbl_next_auto_sync.setWordWrap(True)
         self.lbl_next_auto_sync.setVisible(False)
         sv.addWidget(self.lbl_next_auto_sync)
-        side_l.addWidget(stats_box)
-
-        links = QHBoxLayout()
-        links.setSpacing(2)
+        overview.addWidget(stats_box)
+        close_overview = QPushButton("关闭")
+        close_overview.clicked.connect(self._overview.close)
+        overview.addWidget(close_overview, 0, Qt.AlignRight)
+        self.btn_overview = QPushButton("账户与归档概览")
+        self.btn_overview.setObjectName("SidebarLinkBtn")
+        self.btn_overview.setAccessibleName("账户与归档概览")
+        self.btn_overview.setToolTip("账户与归档概览 · 统计与自动同步")
+        self.btn_overview.clicked.connect(self._show_overview)
+        self._rail_links = [self.btn_overview]
+        side_l.addWidget(self.btn_overview)
+        label = QLabel("本地目录")
+        label.setObjectName("NavLabel")
+        self._rail_labels.append(label)
+        side_l.addWidget(label)
         self.btn_open_media = QPushButton(" 媒体")
         self.btn_open_root = QPushButton(" 工具")
         self.btn_open_cfg = QPushButton(" 配置")
@@ -592,14 +768,19 @@ class MainWindow(QMainWindow):
             button.setAccessibleName(text)
             button.setToolTip(text)
             button.clicked.connect(handler)
-            links.addWidget(button, 1)
-        side_l.addLayout(links)
+            side_l.addWidget(button)
+            self._rail_links.append(button)
 
         # 设置页单独使用的按钮（避免把侧栏控件 reparent 走）
         self.btn_fix_live = QPushButton("补拉直播 fix-live")
         self.btn_fix_live.clicked.connect(self.on_fix_live)
         scroll.setWidget(side)
         return scroll
+
+    def _show_overview(self) -> None:
+        self._overview.showNormal()
+        self._overview.raise_()
+        self._overview.activateWindow()
 
     def _build_sync_tab(self) -> QWidget:
         return build_sync_tab(self)
@@ -646,6 +827,12 @@ class MainWindow(QMainWindow):
 
     @Slot(str, str)
     def _append_log(self, level: str, text: str) -> None:
+        if self._log_collapsed and level in ("WARNING", "ERROR", "CRITICAL"):
+            if level == "WARNING":
+                self._unread_warnings += 1
+            else:
+                self._unread_errors += 1
+            self._update_log_indicator()
         colors = LOG_COLORS.get(self.theme) or LOG_COLORS["dark"]
         color = colors.get(level, colors["default"])
         safe = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
@@ -898,7 +1085,7 @@ class MainWindow(QMainWindow):
         else:
             self.progress.setValue(0)
             self.lbl_progress.setText("")
-        self.lbl_busy.setText(f"● {label}" if (busy and label) else ("● 处理中" if busy else "● 就绪"))
+        self.lbl_busy.setText("● 进行中" if busy else "● 就绪")
         self.lbl_busy.setProperty("busy", "true" if busy else "false")
         self.lbl_busy.style().unpolish(self.lbl_busy)
         self.lbl_busy.style().polish(self.lbl_busy)
@@ -917,6 +1104,8 @@ class MainWindow(QMainWindow):
         ):
             b.setEnabled(not busy)
         self.btn_stop.setEnabled(busy)
+        tok = tokens_for(self.theme)
+        self.btn_stop.setIcon(ui_icon("stop", tok["danger" if busy else "ink_dim"], 15))
         if hasattr(self, "recent_tab"):
             self.recent_tab.set_busy(busy)
         if hasattr(self, "live_tab"):
@@ -989,7 +1178,8 @@ class MainWindow(QMainWindow):
             self.progress.setFormat(f"{pct}%")
         if message:
             self.lbl_progress.setText(message + detail if detail and detail.strip() not in message else message)
-            self.lbl_busy.setText(message)
+            if self.btn_stop.isEnabled():
+                self.lbl_busy.setText(f"● 进行中 {pct}%")
         prev_pct = self._last_progress_pct
         self._last_progress_pct = pct
         if self._busy:
@@ -1650,6 +1840,7 @@ class MainWindow(QMainWindow):
                 w.request_cancel()
             except RuntimeError:
                 return
+        self.lbl_busy.setText("● 正在停止")
         self._set_status("正在停止…")
         self.lbl_progress.setText("正在停止…")
         self.btn_stop.setEnabled(False)
@@ -1940,6 +2131,7 @@ class MainWindow(QMainWindow):
     @Slot()
     def hide_to_tray(self, *, show_tip: bool = True) -> None:
         self._was_maximized = self.isMaximized()
+        self._overview.hide()
         self.hide()
         if show_tip and not self.prefs.get("tray_hide_tip_shown"):
             if hasattr(self, "tray") and self.tray.notify(
@@ -2074,6 +2266,13 @@ class MainWindow(QMainWindow):
                 self._wake_server.stop()
             except Exception:  # noqa: BLE001
                 pass
+        # Only an accepted exit persists the user's choices; hiding to tray or
+        # declining to stop a running job must not reconfigure the workspace.
+        try:
+            self._save_workspace()
+        except OSError:
+            log.warning("无法保存工作区布局", exc_info=True)
+        self._overview.close()
         rt = getattr(self, "recent_tab", None)
         if rt is not None:
             try:
