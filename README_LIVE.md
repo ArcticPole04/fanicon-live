@@ -28,12 +28,12 @@ if media.get("isOnLive"):
 ## 新增两个子命令
 
 ```bat
-watch.bat                 :: 常驻守望：直播一开就通知 + 自动录制
-watch.bat --no-record     :: 只通知，不录
-watch.bat --interval 60   :: 轮询间隔
+scripts\watch.bat                 :: 常驻守望：直播一开就通知 + 自动录制
+scripts\watch.bat --no-record     :: 只通知，不录
+scripts\watch.bat --interval 60   :: 轮询间隔
 
-record.bat                        :: 录当前正在播的流
-record.bat --card-id 12345 --fanclub-id 678   :: 录指定卡片
+scripts\record.bat                        :: 录当前正在播的流
+scripts\record.bat --card-id 12345 --fanclub-id 678   :: 录指定卡片
 ```
 
 ## GUI 里的「直播录制」页

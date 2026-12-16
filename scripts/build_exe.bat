@@ -1,9 +1,10 @@
 @echo off
 setlocal EnableExtensions EnableDelayedExpansion
 chcp 65001 >nul
-cd /d "%~dp0"
+for %%I in ("%~dp0..") do set "ROOT=%%~fI"
+cd /d "%ROOT%"
 
-set "LOG=%~dp0build_exe_log.txt"
+set "LOG=%ROOT%\build_exe_log.txt"
 echo ============================================================ > "%LOG%"
 echo   Fanicon Archive - Build GUI exe (PyInstaller) >> "%LOG%"
 echo   %DATE% %TIME% >> "%LOG%"
@@ -42,10 +43,10 @@ echo.
 echo [1/3] Install build deps...
 echo [1/3] pip install >> "%LOG%"
 "%PY%" -m pip install -U pip -q >> "%LOG%" 2>&1
-"%PY%" -m pip install -r "%~dp0requirements.txt" -i https://pypi.org/simple >> "%LOG%" 2>&1
+"%PY%" -m pip install -r "%ROOT%\requirements.txt" -i https://pypi.org/simple >> "%LOG%" 2>&1
 if errorlevel 1 (
   echo [WARN] pypi.org failed, retry default index...
-  "%PY%" -m pip install -r "%~dp0requirements.txt" >> "%LOG%" 2>&1
+  "%PY%" -m pip install -r "%ROOT%\requirements.txt" >> "%LOG%" 2>&1
 )
 "%PY%" -m pip install -U pyinstaller -i https://pypi.org/simple >> "%LOG%" 2>&1
 if errorlevel 1 (
@@ -63,13 +64,13 @@ echo [OK] deps ready
 
 echo.
 echo [2/3] Clean previous build...
-if exist "%~dp0build" rmdir /s /q "%~dp0build"
-if exist "%~dp0dist\FaniconArchive" rmdir /s /q "%~dp0dist\FaniconArchive"
+if exist "%ROOT%\build" rmdir /s /q "%ROOT%\build"
+if exist "%ROOT%\dist\FaniconArchive" rmdir /s /q "%ROOT%\dist\FaniconArchive"
 
 echo.
 echo [3/3] PyInstaller (onedir)... this may take several minutes
 echo [3/3] PyInstaller start >> "%LOG%"
-"%PY%" -m PyInstaller --noconfirm "%~dp0fanicon_archive.spec" >> "%LOG%" 2>&1
+"%PY%" -m PyInstaller --noconfirm "%ROOT%\fanicon_archive.spec" >> "%LOG%" 2>&1
 if errorlevel 1 (
   echo [FAIL] PyInstaller failed. Open build_exe_log.txt for details.
   echo [FAIL] PyInstaller >> "%LOG%"
@@ -78,7 +79,7 @@ if errorlevel 1 (
   exit /b 1
 )
 
-if not exist "%~dp0dist\FaniconArchive\FaniconArchive.exe" (
+if not exist "%ROOT%\dist\FaniconArchive\FaniconArchive.exe" (
   echo [FAIL] exe not found after build.
   echo [FAIL] missing exe >> "%LOG%"
   echo.
@@ -86,8 +87,8 @@ if not exist "%~dp0dist\FaniconArchive\FaniconArchive.exe" (
   exit /b 1
 )
 
-if not exist "%~dp0dist\FaniconArchive\config.example.yaml" (
-  if exist "%~dp0config.example.yaml" copy /Y "%~dp0config.example.yaml" "%~dp0dist\FaniconArchive\" >nul
+if not exist "%ROOT%\dist\FaniconArchive\config.example.yaml" (
+  if exist "%ROOT%\config.example.yaml" copy /Y "%ROOT%\config.example.yaml" "%ROOT%\dist\FaniconArchive\" >nul
 )
 
 echo.
@@ -100,7 +101,7 @@ echo   ffmpeg is NOT bundled.
 echo ============================================================
 echo Build OK >> "%LOG%"
 echo.
-explorer "%~dp0dist\FaniconArchive"
+explorer "%ROOT%\dist\FaniconArchive"
 pause
 endlocal
 

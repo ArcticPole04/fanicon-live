@@ -143,12 +143,12 @@ if "%ERR%"=="1" (
 )
 echo.
 echo   Next steps:
-echo     GUI:  run_gui.bat     (or build_exe.bat -^> dist\FaniconArchive)
+echo     GUI:  run_gui.bat     (or scripts\build_exe.bat -^> dist\FaniconArchive)
 echo     CLI:
 echo       1. Edit config.yaml  (account or cookies.txt)
-echo       2. login.bat
-echo       3. sync.bat          (incremental; first run pulls history)
-echo       4. fix-live.bat      (optional: live HLS to mp4)
+echo       2. scripts\login.bat
+echo       3. scripts\sync.bat          (incremental; first run pulls history)
+echo       4. scripts\fix-live.bat      (optional: live HLS to mp4)
 echo.
 echo   Do NOT upload: config.yaml session.json cookies media sqlite.db
 echo ============================================================

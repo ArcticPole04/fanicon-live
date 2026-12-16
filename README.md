@@ -114,7 +114,7 @@ py -3 gui_main.py
 #### 3. 打包独立 exe（可选）
 
 ```bat
-build_exe.bat
+scripts\build_exe.bat
 ```
 
 打包产物位于 `dist\FaniconArchive\FaniconArchive.exe`（不包含 `ffmpeg`，可本机安装、在设置中填写 `ffmpeg_path`，或将 `ffmpeg.exe`/`ffprobe.exe` 放入同目录 `bin/` 文件夹）。
@@ -162,7 +162,7 @@ py -3 main.py doctor --clean --mark-missing
 
 时间线、群聊和每个 Talk 线程分别记录扫描进度。扫描中断后，下次增量同步会从该范围上次完整扫描的位置重新开始。旧数据库首次使用时沿用已入库的最大 ID，若怀疑升级前就有漏页，可用 `sync --full` 全量补扫。媒体下载失败可用 `retry-failed` 按原地址重试，每批最多 500 条，直至处理完本轮选中的记录。重试不会刷新已过期的下载地址。
 
-Windows 下也可直接使用根目录批处理脚本：`login.bat`、`sync.bat`、`fix-live.bat`、`watch.bat`、`record.bat`。
+Windows 下也可直接使用 `scripts\` 目录下的批处理脚本：`scripts\login.bat`、`scripts\sync.bat`、`scripts\fix-live.bat`、`scripts\watch.bat`、`scripts\record.bat`。
 
 ---
 
@@ -186,6 +186,7 @@ fanicon-live/
 ├── fanicon_archive/        # 核心包：API 客户端、数据库、下载器、同步、直播录制、导出、检索、体检
 ├── gui/                    # PySide6 桌面界面、主题样式、托盘控制、定时调度、日志桥接
 ├── tests/                  # 单元测试与回归测试套件（含本地滑动窗口 HLS 测试服务）
+├── scripts/                # Windows CLI 快捷脚本与打包脚本（login/sync/fix-live/watch/record/build_exe.bat）
 ├── tools/                  # 辅助脚本（如 write_ffmpeg_path.py）
 ├── .github/workflows/      # GitHub Actions CI 与发布工作流（ci.yml / release.yml）
 ├── main.py                 # CLI 入口
@@ -194,7 +195,8 @@ fanicon-live/
 ├── config.example.yaml     # 配置模板
 ├── requirements.txt        # Python 依赖清单
 ├── fanicon_archive.spec    # PyInstaller 打包配置
-├── *.bat                   # Windows 安装、启动、CLI 快捷脚本
+├── install.bat             # Windows 一键安装脚本
+├── run_gui.bat             # Windows 桌面端启动脚本
 └── README_LIVE.md          # 直播录制层设计与优化说明
 ```
 

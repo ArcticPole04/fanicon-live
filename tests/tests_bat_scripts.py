@@ -47,7 +47,7 @@ def main() -> int:
         for bat_name, args, expected_line in cases:
             if log_file.exists():
                 log_file.unlink()
-            bat_path = ROOT / bat_name
+            bat_path = ROOT / "scripts" / bat_name
             proc = subprocess.run(
                 ["cmd", "/c", str(bat_path), *args],
                 cwd=str(ROOT),

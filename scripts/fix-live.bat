@@ -1,7 +1,7 @@
 @echo off
 setlocal
 chcp 65001 >nul
-cd /d "%~dp0"
+cd /d "%~dp0.."
 echo [fix-live] Convert live HLS archives to mp4 via ffmpeg...
 set "PY="
 where py >nul 2>&1

@@ -1,10 +1,8 @@
 @echo off
 setlocal
 chcp 65001 >nul
-cd /d "%~dp0"
-echo [watch] 常驻守望：直播一开就通知 + 录制
-echo [watch] Ctrl+C 停止。只通知不录： watch.bat --no-record
-echo.
+cd /d "%~dp0.."
+echo [sync] Incremental by default. Full rescan: scripts\sync.bat --full
 set "PY="
 where py >nul 2>&1
 if not errorlevel 1 set "PY=py -3"
@@ -17,8 +15,9 @@ if not defined PY (
   if not defined FANICON_NO_PAUSE pause
   exit /b 1
 )
-%PY% main.py watch %*
+%PY% main.py sync %*
 set "RC=%ERRORLEVEL%"
 echo.
+if "%RC%"=="0" echo done. Check: py -3 main.py status
 if not defined FANICON_NO_PAUSE pause
 exit /b %RC%
