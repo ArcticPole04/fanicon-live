@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QFont, QFontMetrics
+from PySide6.QtGui import QFont, QFontMetrics, QPainter, QPalette, QColor
 from PySide6.QtWidgets import (
     QAbstractSpinBox,
     QFrame,
@@ -16,8 +16,65 @@ from PySide6.QtWidgets import (
     QLabel,
     QPushButton,
     QSpinBox,
+    QStyledItemDelegate,
+    QSizePolicy,
     QWidget,
 )
+
+
+from .icons import ui_icon
+from .styles import tokens_for
+
+
+class ElidedLabel(QLabel):
+    """Keep the original text available to Qt/accessibility, even on tiny rails."""
+
+    def __init__(self, text: str = "", parent=None) -> None:
+        super().__init__(parent)
+        self.setTextFormat(Qt.PlainText)
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.setText(text)
+
+    def setText(self, text: str) -> None:  # noqa: N802
+        super().setText(text)
+        self.setToolTip(text)
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        cr = self.contentsRect()
+        fm = self.fontMetrics()
+        if fm.horizontalAdvance(self.text()) <= cr.width():
+            return super().paintEvent(event)
+        painter = QPainter(self)
+        painter.setPen(self.palette().color(QPalette.WindowText))
+        painter.drawText(cr, int(self.alignment()), fm.elidedText(self.text(), Qt.ElideRight, cr.width()))
+        painter.end()
+
+
+class StatusDelegate(QStyledItemDelegate):
+    """Add shape + color to status columns without per-row widgets or model changes."""
+
+    def __init__(self, table, owner, statuses: dict[str, tuple[str, str]]) -> None:
+        super().__init__(table)
+        self.owner = owner
+        self.statuses = statuses
+        self._theme = None
+        self._tokens: dict[str, str] = {}
+
+    def initStyleOption(self, option, index) -> None:  # noqa: N802
+        super().initStyleOption(option, index)
+        entry = self.statuses.get(option.text)
+        if not entry:
+            return
+        theme = getattr(self.owner, "theme", "dark")
+        if theme != self._theme:
+            self._theme = theme
+            self._tokens = tokens_for(theme)
+        icon, tone = entry
+        color = self._tokens[tone]
+        option.icon = ui_icon(icon, color, 14)
+        option.features |= option.ViewItemFeature.HasDecoration
+        option.palette.setColor(QPalette.Text, QColor(color))
+        option.palette.setColor(QPalette.HighlightedText, QColor(color))
 
 
 def open_path(path: Path) -> None:

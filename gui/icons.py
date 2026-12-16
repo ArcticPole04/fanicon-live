@@ -5,7 +5,7 @@ import sys
 from pathlib import Path
 
 from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, Qt
-from PySide6.QtGui import QColor, QIcon, QImage, QPainter, QPainterPath, QPen, QPixmap, QPolygon
+from PySide6.QtGui import QColor, QIcon, QImage, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap, QPolygon
 
 
 def _save(img: QImage, path: Path) -> str:
@@ -108,7 +108,7 @@ _ICON_CACHE: dict[tuple[str, str, int], QIcon] = {}
 
 
 def make_brand_badge_pixmap(*, dark: bool = True, size: int = 34) -> QPixmap:
-    """Render the Stitch-style rounded Cobalt gallery badge logo at 2x HiDPI."""
+    """Render the gallery mark at 2x; the native application/tray icons stay unchanged."""
     dpr = 2
     px = size * dpr
     pm = QPixmap(px, px)
@@ -117,9 +117,11 @@ def make_brand_badge_pixmap(*, dark: bool = True, size: int = 34) -> QPixmap:
     p.setRenderHint(QPainter.Antialiasing, True)
     p.scale(dpr, dpr)
 
-    bg = QColor("#1A2742") if dark else QColor("#E6EFFD")
-    border = QColor("#355288") if dark else QColor("#BDD2F7")
-    fg = QColor("#7AA6FA") if dark else QColor("#2F66D0")
+    bg = QLinearGradient(1, 0, size, size)
+    bg.setColorAt(0, QColor("#A278FA" if dark else "#7F71EE"))
+    bg.setColorAt(1, QColor("#4744CB"))
+    border = QColor("#B7B7FF" if dark else "#7D78F2")
+    fg = QColor("#FFFFFF")
 
     p.setBrush(bg)
     p.setPen(QPen(border, 1.2))
@@ -231,6 +233,32 @@ def ui_icon(name: str, color: str = "#9AA3B2", size: int = 15) -> QIcon:
         path.lineTo(2.0, 12.8)
         path.closeSubpath()
         p.drawPath(path)
+    elif name == "broadcast":
+        p.setBrush(c)
+        p.drawEllipse(QPointF(8, 8), 1.3, 1.3)
+        p.setBrush(Qt.NoBrush)
+        for r in (4.0, 6.8):
+            for start in (-48, 132):
+                p.drawArc(QRectF(8 - r, 8 - r, 2 * r, 2 * r), start * 16, 96 * 16)
+    elif name == "details":
+        p.drawRoundedRect(QRectF(1.6, 2.3, 12.8, 11.4), 2, 2)
+        p.drawLine(QPointF(9.5, 2.4), QPointF(9.5, 13.5))
+    elif name in ("done", "error", "info", "skip", "pending"):
+        p.drawEllipse(QPointF(8, 8), 6.4, 6.4)
+        if name == "done":
+            p.drawLine(QPointF(4.9, 8), QPointF(7.0, 10.2))
+            p.drawLine(QPointF(7, 10.2), QPointF(11.5, 5.8))
+        elif name == "error":
+            p.drawLine(QPointF(5.6, 5.6), QPointF(10.4, 10.4))
+            p.drawLine(QPointF(10.4, 5.6), QPointF(5.6, 10.4))
+        elif name == "info":
+            p.drawPoint(QPointF(8, 5))
+            p.drawLine(QPointF(8, 7.7), QPointF(8, 11.5))
+        elif name == "skip":
+            p.drawLine(QPointF(5, 8), QPointF(11, 8))
+        else:
+            p.drawLine(QPointF(8, 4.8), QPointF(8, 8.2))
+            p.drawLine(QPointF(8, 8.2), QPointF(10.4, 9.5))
     elif name == "config":
         # Horizontal sliders icon
         p.drawLine(QPointF(2.2, 5.0), QPointF(13.8, 5.0))
@@ -309,7 +337,7 @@ def apply_win_titlebar_theme(widget, *, dark: bool = True) -> None:
         if res != 0:
             dwmapi.DwmSetWindowAttribute(hwnd, 19, ctypes.byref(val), ctypes.sizeof(val))
         # DWMWA_CAPTION_COLOR = 35 (COLORREF is 0x00BBGGRR)
-        caption_bgr = ctypes.c_int(0x0015110F if dark else 0x00F9F7F6)
+        caption_bgr = ctypes.c_int(0x000E0908 if dark else 0x00F1E8E7)
         dwmapi.DwmSetWindowAttribute(hwnd, 35, ctypes.byref(caption_bgr), ctypes.sizeof(caption_bgr))
         # DWMWA_TEXT_COLOR = 36
         text_bgr = ctypes.c_int(0x00F6F3F1 if dark else 0x001F1A18)

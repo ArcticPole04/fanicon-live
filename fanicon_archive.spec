@@ -43,6 +43,7 @@ a = Analysis(
         "gui.config_bridge",
         "gui.doctor_panel",
         "gui.fluent_styles",
+        "gui.gallery_grid",
         "gui.icons",
         "gui.lightbox",
         "gui.live_tab",

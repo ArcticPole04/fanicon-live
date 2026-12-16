@@ -12,13 +12,12 @@ from PySide6.QtWidgets import (
     QDialog,
     QFrame,
     QHBoxLayout,
-    QLabel,
     QPushButton,
     QVBoxLayout,
     QWidget,
 )
 
-from .widgets import open_file as _open_file_os, reveal_in_explorer as _open_dir_select
+from .widgets import ElidedLabel, open_file as _open_file_os, reveal_in_explorer as _open_dir_select
 
 
 def _fmt_size(n: int) -> str:
@@ -213,15 +212,8 @@ class ImageLightboxDialog(QDialog):
             self.resize(min(1180, int(g.width() * 0.85)), min(820, int(g.height() * 0.85)))
         else:
             self.resize(1024, 720)
-        self.setStyleSheet(
-            "QDialog { background: #0B0D11; color: #F1F3F6; }"
-            "QFrame#LbBar { background: #14171D; border-bottom: 1px solid #2B313E; }"
-            "QPushButton { background: #20252E; color: #F1F3F6; border: 1px solid #2B313E; "
-            "border-radius: 7px; padding: 6px 12px; font-size: 12px; }"
-            "QPushButton:hover { background: #282E3A; border-color: #5B8DEF; }"
-            "QPushButton:pressed { background: #191D24; }"
-            "QPushButton:disabled { color: #667085; background: #171A21; border-color: #232833; }"
-        )
+        self.setObjectName("ImageLightbox")
+        # Keep a dark viewing surround even when the library is in light mode.
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
@@ -233,11 +225,8 @@ class ImageLightboxDialog(QDialog):
         bl.setContentsMargins(16, 10, 16, 10)
         bl.setSpacing(8)
 
-        self.lbl_info = QLabel("")
-        self.lbl_info.setStyleSheet(
-            "font-family: 'Cascadia Mono', 'Segoe UI Variable Text', 'Microsoft YaHei UI', sans-serif;"
-            "font-size: 12px; color: #D6DBE5;"
-        )
+        self.lbl_info = ElidedLabel()
+        self.lbl_info.setObjectName("LightboxInfo")
         bl.addWidget(self.lbl_info, 1)
 
         self.btn_prev = QPushButton("‹ 上一张")

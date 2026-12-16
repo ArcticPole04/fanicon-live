@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
     QApplication,
     QFileDialog,
     QFrame,
+    QButtonGroup,
     QGridLayout,
     QHBoxLayout,
     QLabel,
@@ -64,7 +65,7 @@ from .workers import retain_orphan_worker
 from .tabs_settings import build_settings_tab
 from .tabs_sync import build_sync_tab
 from .tray import TrayController, make_app_icon
-from .widgets import open_path as _open_path
+from .widgets import ElidedLabel, open_path as _open_path
 from .workers import (
     BaseWorker,
     CommunitiesWorker,
@@ -86,13 +87,25 @@ _ACTIVE_PROBE_WORKERS: set[ProxyTestWorker] = set()
 # 日志面板行数上限（约等于 8 小时连续同步的量）。超出后 Qt 自动丢弃最旧的行。
 LOG_VIEW_MAX_BLOCKS = 5000
 
+# Navigation is a view of the existing QTabWidget, not a second page/state model.
+_PAGE_INFO = (
+    ("sync", "选择社区和内容范围，按需增量或全量同步"),
+    ("grid", "浏览本地媒体、筛选文件并重试失败项"),
+    ("broadcast", "守望开播、手动录制与检查归档完整度"),
+    ("folder", "导出离线站点、全文检索与空间分析"),
+    ("login", "登录信息与本地会话"),
+    ("config", "下载、同步、通知与工具选项"),
+    ("info", "版本与数据路径"),
+)
+
 
 class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle("Fanicon Live")
-        self.resize(1240, 820)
         self.setMinimumSize(1000, 680)
+        area = self.screen().availableGeometry()
+        self.resize(min(1240, area.width() - 32), min(820, area.height() - 56))
 
         self.root = app_root()
         self.cfg_path = ensure_config_file(self.root)
@@ -158,13 +171,13 @@ class MainWindow(QMainWindow):
         if hasattr(self, "_lbl_brand_logo"):
             self._lbl_brand_logo.setPixmap(make_brand_badge_pixmap(dark=dark, size=34))
         if hasattr(self, "btn_login"):
-            self.btn_login.setIcon(ui_icon("login", tok["ink_on_accent"], 15))
+            self.btn_login.setIcon(ui_icon("login", tok["ink_muted"], 15))
             self.btn_login.setIconSize(ic_sz)
         if hasattr(self, "btn_refresh_fc"):
             self.btn_refresh_fc.setIcon(ui_icon("communities", tok["ink_muted"], 15))
             self.btn_refresh_fc.setIconSize(ic_sz)
         if hasattr(self, "btn_sync"):
-            self.btn_sync.setIcon(ui_icon("sync", tok["success"], 15))
+            self.btn_sync.setIcon(ui_icon("sync", tok["ink_on_accent"], 15))
             self.btn_sync.setIconSize(ic_sz)
         if hasattr(self, "btn_sync_full"):
             self.btn_sync_full.setIcon(ui_icon("sync_full", tok["ink_muted"], 15))
@@ -185,6 +198,8 @@ class MainWindow(QMainWindow):
             self.btn_open_cfg.setIconSize(QSize(14, 14))
         if hasattr(self, "_lbl_log_icon"):
             self._lbl_log_icon.setPixmap(ui_icon("terminal", "#949EAF", 14).pixmap(14, 14))
+        if hasattr(self, "_nav"):
+            self._sync_navigation(self.tabs.currentIndex())
         rt = getattr(self, "recent_tab", None)
         if rt is not None and hasattr(rt, "refresh_theme_icons"):
             rt.refresh_theme_icons()
@@ -207,10 +222,7 @@ class MainWindow(QMainWindow):
         self._refresh_theme_icons()
         rt = getattr(self, "recent_tab", None)
         if rt is not None:
-            if getattr(rt, "_rows", None):
-                rt._render_items()
-            elif hasattr(rt, "grid"):
-                rt.grid.viewport().update()
+            rt.refresh_palette()
 
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
@@ -222,36 +234,45 @@ class MainWindow(QMainWindow):
         central.setObjectName("CentralRoot")
         self.setCentralWidget(central)
         outer = QHBoxLayout(central)
-        outer.setContentsMargins(0, 0, 0, 0)
-        outer.setSpacing(0)
+        outer.setContentsMargins(7, 7, 7, 0)
+        outer.setSpacing(7)
 
         outer.addWidget(self._build_sidebar())
 
-        main = QWidget()
+        main = QFrame()
         main.setObjectName("MainPane")
         ml = QVBoxLayout(main)
         ml.setContentsMargins(0, 0, 0, 0)
         ml.setSpacing(0)
 
-        # Top workspace header
-        head_wrap = QWidget()
-        head_l = QVBoxLayout(head_wrap)
-        head_l.setContentsMargins(20, 14, 20, 6)
-        head_l.setSpacing(6)
-
-        head = QHBoxLayout()
-        head.setSpacing(10)
-        pt = QLabel("工作台")
-        pt.setObjectName("PageTitle")
-        ph = QLabel("本地媒体归档与离线浏览")
-        ph.setObjectName("PageHint")
-        head.addWidget(pt, 0, Qt.AlignVCenter)
-        head.addWidget(ph, 0, Qt.AlignVCenter)
-        head.addStretch(1)
-
-        self.lbl_busy = QLabel("● 就绪")
-        self.lbl_busy.setObjectName("StatusPill")
-        head.addWidget(self.lbl_busy, 0, Qt.AlignVCenter)
+        # Shared commands stay reachable without changing pages or rebuilding controls.
+        actions = QFrame()
+        actions.setObjectName("CommandBar")
+        command = QHBoxLayout(actions)
+        command.setContentsMargins(14, 8, 14, 8)
+        command.setSpacing(6)
+        self.btn_sync = QPushButton(" 增量同步")
+        self.btn_sync.setObjectName("PrimaryBtn")
+        self.btn_sync.clicked.connect(lambda: self.on_sync(full=False))
+        self.btn_sync_full = QPushButton(" 全量同步")
+        self.btn_sync_full.clicked.connect(lambda: self.on_sync(full=True))
+        self.btn_stop = QPushButton(" 请求停止")
+        self.btn_stop.setObjectName("DangerBtn")
+        self.btn_stop.setEnabled(False)
+        self.btn_stop.clicked.connect(self.on_stop)
+        self.btn_refresh_fc = QPushButton(" 拉取社区列表")
+        self.btn_refresh_fc.clicked.connect(self.on_refresh_communities)
+        self.btn_login = QPushButton(" 登录 / 刷新会话")
+        self.btn_login.clicked.connect(lambda: self.on_login(force=False))
+        for btn in (self.btn_sync, self.btn_sync_full, self.btn_stop, self.btn_refresh_fc, self.btn_login):
+            if btn is self.btn_refresh_fc:
+                divider = QFrame()
+                divider.setObjectName("ToolSep")
+                command.addWidget(divider)
+            if not btn.objectName():
+                btn.setObjectName("CommandBtn")
+            command.addWidget(btn)
+        command.addStretch(1)
 
         self.lbl_theme = QLabel("主题")
         self.lbl_theme.setVisible(False)
@@ -270,7 +291,23 @@ class MainWindow(QMainWindow):
         self.btn_theme_light.clicked.connect(lambda: self._apply_theme("light"))
         theme_row.addWidget(self.btn_theme_dark)
         theme_row.addWidget(self.btn_theme_light)
-        head.addWidget(theme_seg, 0, Qt.AlignVCenter)
+        command.addWidget(theme_seg, 0, Qt.AlignVCenter)
+        ml.addWidget(actions)
+
+        head_l = QVBoxLayout()
+        head_l.setContentsMargins(16, 10, 16, 4)
+        head_l.setSpacing(6)
+        head = QHBoxLayout()
+        head.setSpacing(12)
+        self._page_title = QLabel()
+        self._page_title.setObjectName("PageTitle")
+        self._page_hint = ElidedLabel()
+        self._page_hint.setObjectName("PageHint")
+        self.lbl_busy = QLabel("● 就绪")
+        self.lbl_busy.setObjectName("StatusPill")
+        head.addWidget(self._page_title)
+        head.addWidget(self._page_hint, 1)
+        head.addWidget(self.lbl_busy, 0, Qt.AlignVCenter)
         head_l.addLayout(head)
 
         prog_row = QVBoxLayout()
@@ -281,13 +318,13 @@ class MainWindow(QMainWindow):
         self.progress.setTextVisible(True)
         self.progress.setFormat("%p%")
         self.progress.setVisible(False)
-        self.lbl_progress = QLabel("")
+        self.lbl_progress = ElidedLabel()
         self.lbl_progress.setObjectName("PageHint")
         self.lbl_progress.setVisible(False)
         prog_row.addWidget(self.progress)
         prog_row.addWidget(self.lbl_progress)
         head_l.addLayout(prog_row)
-        ml.addWidget(head_wrap)
+        ml.addLayout(head_l)
 
         # init theme button states; apply QSS only if gui.app.run() didn't already
         app = QApplication.instance()
@@ -298,8 +335,7 @@ class MainWindow(QMainWindow):
 
         # 上：工作区 / 下：停靠终端日志 —— 固定分区，无套娃边框
         self.tabs = QTabWidget()
-        self.tabs.tabBar().setExpanding(False)
-        self.tabs.setStyleSheet("QTabWidget::tab-bar { left: 16px; }")
+        self.tabs.tabBar().hide()
         self.tabs.addTab(self._build_sync_tab(), "同步")
         self.recent_tab = RecentSyncTab(self)
         self.tabs.addTab(self.recent_tab, "最近同步")
@@ -310,11 +346,12 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self._build_account_tab(), "账号登录")
         self.tabs.addTab(self._build_settings_tab(), "设置")
         self.tabs.addTab(self._build_about_tab(), "关于")
+        self._build_navigation()
         ml.addWidget(self.tabs, 1)
 
         self._log_wrap = QFrame()
         self._log_wrap.setObjectName("LogWrap")
-        self._log_wrap.setFixedHeight(148)
+        self._log_wrap.setFixedHeight(120)
         self._log_collapsed = False
         ll = QVBoxLayout(self._log_wrap)
         ll.setContentsMargins(0, 0, 0, 0)
@@ -361,13 +398,54 @@ class MainWindow(QMainWindow):
     def _toggle_log_panel(self) -> None:
         self._log_collapsed = not self._log_collapsed
         self.log_view.setVisible(not self._log_collapsed)
-        self._log_wrap.setFixedHeight(32 if self._log_collapsed else 148)
+        self._resize_log_panel()
         self.btn_toggle_log.setText("展开" if self._log_collapsed else "折叠")
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        if hasattr(self, "_log_wrap"):
+            self._resize_log_panel()
+
+    def _resize_log_panel(self) -> None:
+        height = 96 if self.height() < 760 else 120
+        self._log_wrap.setFixedHeight(32 if self._log_collapsed else height)
+
+    def _build_navigation(self) -> None:
+        self._nav = QButtonGroup(self)
+        for i in range(self.tabs.count()):
+            if i in (0, 4):
+                label = QLabel("工作区" if i == 0 else "管理")
+                label.setObjectName("NavLabel")
+                self._nav_layout.addWidget(label)
+            title = self.tabs.tabText(i)
+            btn = QPushButton("  " + title)
+            btn.setObjectName("NavItem")
+            btn.setAccessibleName(title)
+            btn.setCheckable(True)
+            btn.setIconSize(QSize(16, 16))
+            btn.setToolTip(f"{title}  ·  Ctrl+{i+1}")
+            btn.setShortcut(f"Ctrl+{i+1}")
+            self._nav.addButton(btn, i)
+            self._nav_layout.addWidget(btn)
+        self._nav.idClicked.connect(self.tabs.setCurrentIndex)
+        self.tabs.currentChanged.connect(self._sync_navigation)
+        self._sync_navigation(self.tabs.currentIndex())
+
+    def _sync_navigation(self, index: int) -> None:
+        if index < 0:
+            return
+        self._page_title.setText(self.tabs.tabText(index))
+        self._page_hint.setText(_PAGE_INFO[index][1])
+        self._nav.button(index).setChecked(True)
+        tok = tokens_for(self.theme)
+        for i, (icon, _) in enumerate(_PAGE_INFO):
+            color = tok["seg_active_fg" if i == index else "ink_muted"]
+            self._nav.button(i).setIcon(ui_icon(icon, color, 16))
 
     def _build_sidebar(self) -> QWidget:
         scroll = QScrollArea()
         scroll.setObjectName("SidebarScroll")
-        scroll.setFixedWidth(256)
+        scroll.setFixedWidth(224)
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.NoFrame)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
@@ -376,12 +454,13 @@ class MainWindow(QMainWindow):
         side = QFrame()
         side.setObjectName("Sidebar")
         side_l = QVBoxLayout(side)
-        side_l.setContentsMargins(14, 16, 14, 12)
-        side_l.setSpacing(8)
+        side_l.setContentsMargins(10, 14, 10, 10)
+        side_l.setSpacing(6)
 
-        # Brand row with Cobalt gallery badge
+        # The rail owns page navigation, status, and local shortcuts.
         brand_row = QHBoxLayout()
         brand_row.setSpacing(10)
+        brand_row.setContentsMargins(6, 0, 6, 2)
         self._lbl_brand_logo = QLabel()
         self._lbl_brand_logo.setFixedSize(34, 34)
         brand_row.addWidget(self._lbl_brand_logo, 0, Qt.AlignVCenter)
@@ -397,6 +476,11 @@ class MainWindow(QMainWindow):
         side_l.addLayout(brand_row)
         side_l.addSpacing(4)
 
+        self._nav_layout = QVBoxLayout()
+        self._nav_layout.setSpacing(2)
+        side_l.addLayout(self._nav_layout)
+        side_l.addStretch(1)
+
         # Account status card with inline status pill
         badge = QFrame()
         badge.setObjectName("UserBadge")
@@ -405,7 +489,7 @@ class MainWindow(QMainWindow):
         bl.setSpacing(4)
         u_head = QHBoxLayout()
         u_head.setSpacing(6)
-        self.lbl_user = QLabel("未登录")
+        self.lbl_user = ElidedLabel("未登录")
         self.lbl_user.setObjectName("UserName")
         self.lbl_session_pill = QLabel("● 未登录")
         self.lbl_session_pill.setObjectName("SessionPill")
@@ -425,39 +509,14 @@ class MainWindow(QMainWindow):
         side_l.addWidget(badge)
         side_l.addSpacing(2)
 
-        # Core action buttons (with crisp 2x vector icons)
-        self.btn_login = QPushButton(" 登录 / 刷新会话")
-        self.btn_login.setObjectName("PrimaryBtn")
-        self.btn_login.clicked.connect(lambda: self.on_login(force=False))
-        side_l.addWidget(self.btn_login)
-
-        self.btn_refresh_fc = QPushButton(" 拉取社区列表")
-        self.btn_refresh_fc.clicked.connect(self.on_refresh_communities)
-        side_l.addWidget(self.btn_refresh_fc)
-
-        self.btn_sync = QPushButton(" 增量同步")
-        self.btn_sync.setObjectName("SuccessBtn")
-        self.btn_sync.clicked.connect(lambda: self.on_sync(full=False))
-        side_l.addWidget(self.btn_sync)
-
-        self.btn_sync_full = QPushButton(" 全量同步")
-        self.btn_sync_full.clicked.connect(lambda: self.on_sync(full=True))
-        side_l.addWidget(self.btn_sync_full)
-
-        self.btn_stop = QPushButton(" 请求停止")
-        self.btn_stop.setObjectName("DangerBtn")
-        self.btn_stop.setEnabled(False)
-        self.btn_stop.clicked.connect(self.on_stop)
-        side_l.addWidget(self.btn_stop)
-
-        side_l.addSpacing(4)
+        # Global actions live in the command bar; membership and state stay here.
         # Archive statistics card with recessed mini stat tiles
         stats_box = QFrame()
         stats_box.setObjectName("StatCard")
         stats_box.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         sv = QVBoxLayout(stats_box)
-        sv.setContentsMargins(10, 10, 10, 10)
-        sv.setSpacing(8)
+        sv.setContentsMargins(10, 9, 10, 9)
+        sv.setSpacing(6)
 
         sh = QHBoxLayout()
         sh.setSpacing(6)
@@ -472,8 +531,8 @@ class MainWindow(QMainWindow):
 
         sg = QGridLayout()
         sg.setContentsMargins(0, 0, 0, 0)
-        sg.setHorizontalSpacing(6)
-        sg.setVerticalSpacing(6)
+        sg.setHorizontalSpacing(10)
+        sg.setVerticalSpacing(3)
         self.stat_labels: dict[str, QLabel] = {}
         for i, (key, title) in enumerate(
             [
@@ -490,16 +549,15 @@ class MainWindow(QMainWindow):
             tile = QFrame()
             tile.setObjectName("StatTile")
             cell = QHBoxLayout(tile)
-            cell.setContentsMargins(7, 4, 7, 4)
+            cell.setContentsMargins(1, 2, 1, 2)
             cell.setSpacing(4)
             t = QLabel(title)
             t.setObjectName("StatLabel")
-            v = QLabel("—")
+            v = ElidedLabel("—")
             v.setObjectName("StatValue")
             v.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
             cell.addWidget(t)
-            cell.addStretch(1)
-            cell.addWidget(v)
+            cell.addWidget(v, 1)
             sg.addWidget(tile, i // 2, i % 2)
             self.stat_labels[key] = v
         sv.addLayout(sg)
@@ -520,26 +578,22 @@ class MainWindow(QMainWindow):
         sv.addWidget(self.lbl_next_auto_sync)
         side_l.addWidget(stats_box)
 
-        side_l.addStretch(1)
-
-        s_div = QFrame()
-        s_div.setObjectName("SidebarDivider")
-        side_l.addWidget(s_div)
-
-        self.btn_open_media = QPushButton(" 打开媒体目录")
-        self.btn_open_media.setObjectName("SidebarLinkBtn")
-        self.btn_open_media.clicked.connect(self.on_open_media)
-        side_l.addWidget(self.btn_open_media)
-
-        self.btn_open_root = QPushButton(" 打开工具目录")
-        self.btn_open_root.setObjectName("SidebarLinkBtn")
-        self.btn_open_root.clicked.connect(self.on_open_root)
-        side_l.addWidget(self.btn_open_root)
-
-        self.btn_open_cfg = QPushButton(" 打开配置位置")
-        self.btn_open_cfg.setObjectName("SidebarLinkBtn")
-        self.btn_open_cfg.clicked.connect(self.on_open_cfg_dir)
-        side_l.addWidget(self.btn_open_cfg)
+        links = QHBoxLayout()
+        links.setSpacing(2)
+        self.btn_open_media = QPushButton(" 媒体")
+        self.btn_open_root = QPushButton(" 工具")
+        self.btn_open_cfg = QPushButton(" 配置")
+        for button, text, handler in (
+            (self.btn_open_media, "打开媒体目录", self.on_open_media),
+            (self.btn_open_root, "打开工具目录", self.on_open_root),
+            (self.btn_open_cfg, "打开配置位置", self.on_open_cfg_dir),
+        ):
+            button.setObjectName("SidebarLinkBtn")
+            button.setAccessibleName(text)
+            button.setToolTip(text)
+            button.clicked.connect(handler)
+            links.addWidget(button, 1)
+        side_l.addLayout(links)
 
         # 设置页单独使用的按钮（避免把侧栏控件 reparent 走）
         self.btn_fix_live = QPushButton("补拉直播 fix-live")
@@ -710,7 +764,7 @@ class MainWindow(QMainWindow):
                 parts.append("session.json 存在")
                 self.lbl_session.setText("会话: 有")
             if hasattr(self, "lbl_session_pill"):
-                self.lbl_session_pill.setText("● 会话有效")
+                self.lbl_session_pill.setText("● 已存会话")
                 self.lbl_session_pill.setProperty("state", "ok")
                 self.lbl_session_pill.style().unpolish(self.lbl_session_pill)
                 self.lbl_session_pill.style().polish(self.lbl_session_pill)

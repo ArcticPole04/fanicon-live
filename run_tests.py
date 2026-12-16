@@ -32,6 +32,8 @@ UNITTEST_MODULES = [
     "tests_feature_4",
     "tests_feature_5",
     "tests_features_6_7",
+    "tests_gallery_grid",
+    "tests_modern_qt_ui",
 ]
 
 OFFLINE_SCRIPTS = [

@@ -31,7 +31,6 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QLabel,
     QLineEdit,
-    QListWidget,
     QListWidgetItem,
     QMenu,
     QMessageBox,
@@ -52,6 +51,7 @@ from fanicon_archive.db import Database
 from fanicon_archive.media import find_ffmpeg
 from fanicon_archive.util import resolve_under_root
 
+from .gallery_grid import GalleryGrid
 from .icons import ui_icon
 from .lightbox import ImageLightboxDialog
 from .styles import tokens_for
@@ -62,17 +62,17 @@ from .thumbnails import (
     is_video_path,
     make_placeholder_image,
 )
-from .widgets import make_card, make_hint, make_section_title, open_file, reveal_in_explorer
+from .widgets import ElidedLabel, StatusDelegate, make_card, make_hint, make_section_title, open_file, reveal_in_explorer
 
 log = logging.getLogger("fanicon.gui")
 
 _THUMB_SIZE = QSize(240, 168)
-_CARD_SIZE = QSize(188, 134)
 _PREVIEW_SIZE = QSize(480, 340)
 
 _ROLE_PIXMAP = Qt.UserRole + 1
 _ROLE_META = Qt.UserRole + 2
 _ROLE_IS_REAL_THUMB = Qt.UserRole + 3
+_ROLE_PLACEHOLDER = Qt.UserRole + 4
 
 _SOURCE_LABEL = {
     "timeline": "时间线",
@@ -202,9 +202,10 @@ class _CinemaGalleryDelegate(QStyledItemDelegate):
     def __init__(self, is_dark_fn, parent=None) -> None:
         super().__init__(parent)
         self._is_dark_fn = is_dark_fn
+        self._palette = {k: tokens_for(k) for k in ("light", "dark")}
 
     def sizeHint(self, option, index) -> QSize:  # noqa: N802, ARG002
-        return QSize(_CARD_SIZE)
+        return self.parent().gridSize()
 
     def paint(self, painter: QPainter, option, index) -> None:  # noqa: N802
         painter.save()
@@ -215,13 +216,14 @@ class _CinemaGalleryDelegate(QStyledItemDelegate):
         selected = bool(option.state & QStyle.State_Selected)
         hovered = bool(option.state & QStyle.State_MouseOver)
 
-        card_rect = QRectF(option.rect.adjusted(2, 2, -2, -2))
-        radius = 10.0
+        card_rect = QRectF(option.rect.adjusted(4, 4, -4, -4))
+        radius = 9.0
         clip = QPainterPath()
         clip.addRoundedRect(card_rect, radius, radius)
 
         # Base card surface
-        base_bg = QColor("#161A22") if dark else QColor("#ECEFF5")
+        colors = self._palette["dark" if dark else "light"]
+        base_bg = QColor(colors["overlay"])
         painter.fillPath(clip, base_bg)
 
         # Thumbnail (cover-crop for real media, centered fit for placeholders)
@@ -306,23 +308,38 @@ class _CinemaGalleryDelegate(QStyledItemDelegate):
         sub_font.setPixelSize(10)
         painter.setFont(sub_font)
         sub_rect = QRectF(card_rect.x() + pad_x, card_rect.bottom() - 19, text_w, 14)
-        painter.setPen(QColor("#B6BFCE"))
-        if time_str:
+        painter.setPen(QColor("#D5D7E6"))
+        sfm = QFontMetrics(sub_font)
+        has_size = size_str and size_str != "—"
+        budget = int(text_w) - (sfm.horizontalAdvance(size_str) + 6 if has_size else 0)
+        # A narrow splitter can leave just 110 DIP per tile. Never overlap
+        # date and size; the full values remain in the tooltip and inspector.
+        if sfm.horizontalAdvance(time_str) > budget:
+            time_str = time_str.split(" ")[0]
+        if time_str and sfm.horizontalAdvance(time_str) <= budget:
             painter.drawText(sub_rect, Qt.AlignLeft | Qt.AlignVCenter, time_str)
-        if size_str and size_str != "—":
-            painter.drawText(sub_rect, Qt.AlignRight | Qt.AlignVCenter, size_str)
+        if has_size:
+            text = sfm.elidedText(size_str, Qt.ElideRight, int(text_w))
+            painter.drawText(sub_rect, Qt.AlignRight | Qt.AlignVCenter, text)
 
         painter.restore()
 
-        # Crisp border (selected / hover / default hairline)
         if selected:
-            border_c = QColor("#5B8DEF") if dark else QColor("#2F66D0")
+            border_c = QColor(colors["focus_ring"])
             pen_w = 2.0
+            # A checkmark distinguishes selection even without color.
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor(colors["accent"]))
+            painter.drawEllipse(QRectF(card_rect.left() + 8, card_rect.top() + 8, 18, 18))
+            painter.setPen(QPen(QColor(colors["ink_on_accent"]), 2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            x, y = int(card_rect.left()), int(card_rect.top())
+            painter.drawLine(x + 13, y + 17, x + 16, y + 20)
+            painter.drawLine(x + 16, y + 20, x + 21, y + 14)
         elif hovered:
-            border_c = QColor("#4A6FB8") if dark else QColor("#7AA2E8")
+            border_c = QColor(colors["accent_border"])
             pen_w = 1.5
         else:
-            border_c = QColor("#2B313E") if dark else QColor("#DCE1EA")
+            border_c = QColor(colors["border"])
             pen_w = 1.0
         painter.setBrush(Qt.NoBrush)
         painter.setPen(QPen(border_c, pen_w))
@@ -410,6 +427,7 @@ class RecentSyncTab(QWidget):
         self._movie: QMovie | None = None
         self._preview_key: str = ""
         self._preview_raw: QPixmap | None = None
+        self._preview_placeholder: str | None = None
         self._last_summary: dict[str, Any] = {}
 
         self._thumb_loader = ThumbnailLoader(max_cache=256, max_threads=3, parent=self)
@@ -441,6 +459,10 @@ class RecentSyncTab(QWidget):
         if hasattr(self, "btn_refresh"):
             self.btn_refresh.setIcon(ui_icon("refresh", tok["ink_muted"], 14))
             self.btn_refresh.setIconSize(ic14)
+        if hasattr(self, "btn_details"):
+            color = tok["seg_active_fg"] if self.btn_details.isChecked() else tok["ink_muted"]
+            self.btn_details.setIcon(ui_icon("details", color, 15))
+            self.btn_details.setIconSize(QSize(15, 15))
         if hasattr(self, "ed_keyword"):
             if self._search_action is not None:
                 self.ed_keyword.removeAction(self._search_action)
@@ -460,26 +482,44 @@ class RecentSyncTab(QWidget):
             self.btn_copy_url.setIcon(ui_icon("link", tok["ink_muted"], 14))
             self.btn_copy_url.setIconSize(ic14)
 
+    def refresh_palette(self) -> None:
+        """Preserve selection, scroll, cache and in-flight jobs while switching themes."""
+        placeholders: dict[str, QPixmap] = {}
+        for item in self._grid_items.values():
+            if item.data(_ROLE_IS_REAL_THUMB):
+                continue
+            kind = item.data(_ROLE_PLACEHOLDER)
+            if kind not in placeholders:
+                placeholders[kind] = self._placeholder_pixmap(kind, _THUMB_SIZE)
+            item.setData(_ROLE_PIXMAP, placeholders[kind])
+            item.setIcon(QIcon(placeholders[kind]))
+        if self._preview_placeholder:
+            self._show_placeholder(self._preview_placeholder)
+        self.grid.viewport().update()
+        self.tbl.viewport().update()
+
     # ------------------------------------------------------------------ UI
     def _build(self) -> None:
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
 
-        # Flat Stitch-style gallery filter bar (no floating card box)
+        # Keep global scope and local type filtering visually distinct.
         toolbar = QFrame()
         toolbar.setObjectName("GalleryToolbar")
         tl = QVBoxLayout(toolbar)
-        tl.setContentsMargins(16, 8, 16, 8)
-        tl.setSpacing(7)
+        tl.setContentsMargins(16, 5, 16, 9)
+        tl.setSpacing(5)
 
         # Row 1: Community + search + segmented scope/view/refresh toggles
         row1 = QHBoxLayout()
         row1.setSpacing(8)
 
         self.cmb_fanclub = QComboBox()
-        self.cmb_fanclub.setMinimumWidth(104)
-        self.cmb_fanclub.setMaximumWidth(170)
+        self.cmb_fanclub.setMinimumWidth(114)
+        self.cmb_fanclub.setMaximumWidth(160)
+        self.cmb_fanclub.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.cmb_fanclub.setAccessibleName("筛选社区")
         self.cmb_fanclub.addItem("全部社区", None)
         self.cmb_fanclub.currentIndexChanged.connect(self._on_fanclub_changed)
         row1.addWidget(self.cmb_fanclub)
@@ -487,12 +527,13 @@ class RecentSyncTab(QWidget):
         self.ed_keyword = QLineEdit()
         self.ed_keyword.setPlaceholderText("搜索文件名或关键词…")
         self.ed_keyword.setClearButtonEnabled(True)
-        self.ed_keyword.setMinimumWidth(150)
-        self.ed_keyword.setMaximumWidth(260)
+        self.ed_keyword.setMinimumWidth(120)
+        self.ed_keyword.setMaximumWidth(360)
+        self.ed_keyword.setAccessibleName("搜索本地媒体")
         self.ed_keyword.textEdited.connect(self._on_keyword_edited)
         self.ed_keyword.textChanged.connect(self._on_keyword_changed)
         self.ed_keyword.returnPressed.connect(self._apply_keyword_now)
-        row1.addWidget(self.ed_keyword)
+        row1.addWidget(self.ed_keyword, 2)
         row1.addStretch(1)
 
         seg_scope = QFrame()
@@ -531,11 +572,21 @@ class RecentSyncTab(QWidget):
         sv_l.addWidget(self.btn_view_list)
         row1.addWidget(seg_view)
 
-        self.btn_refresh = QPushButton("刷新")
+        self.btn_refresh = QPushButton()
+        self.btn_refresh.setToolTip("刷新媒体列表")
+        self.btn_refresh.setAccessibleName("刷新媒体列表")
         self.btn_refresh.setObjectName("PillBtn")
         self.btn_refresh.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         self.btn_refresh.clicked.connect(lambda: self.refresh(force=True))
         row1.addWidget(self.btn_refresh)
+        self.btn_details = QPushButton()
+        self.btn_details.setObjectName("PillBtn")
+        self.btn_details.setAccessibleName("显示媒体详情")
+        self.btn_details.setToolTip("显示或隐藏媒体详情")
+        self.btn_details.setCheckable(True)
+        self.btn_details.setChecked(True)
+        self.btn_details.toggled.connect(self._toggle_details)
+        row1.addWidget(self.btn_details)
         tl.addLayout(row1)
 
         # Row 2: Segmented type filter track + sync summary + retry + count
@@ -565,11 +616,12 @@ class RecentSyncTab(QWidget):
             st_l.addWidget(b)
         row2.addWidget(seg_type)
 
+        row2.addStretch(1)
         self.lbl_summary = QLabel("尚无同步记录")
         self.lbl_summary.setObjectName("PageHint")
         self.lbl_summary.setWordWrap(True)
-        self.lbl_summary.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
-        row2.addWidget(self.lbl_summary, 1)
+        self.lbl_summary.setTextFormat(Qt.PlainText)
+        self.lbl_summary.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
 
         self.btn_retry_failed = QPushButton("重试失败项")
         self.btn_retry_failed.setObjectName("DangerBtn")
@@ -582,6 +634,7 @@ class RecentSyncTab(QWidget):
         self.lbl_count_hint.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         row2.addWidget(self.lbl_count_hint)
         tl.addLayout(row2)
+        tl.addWidget(self.lbl_summary)
         lay.addWidget(toolbar)
 
         # Main splitter: left (seamless gallery canvas) + right (full-bleed inspector)
@@ -590,23 +643,17 @@ class RecentSyncTab(QWidget):
 
         left_wrap = QWidget()
         ll = QVBoxLayout(left_wrap)
-        ll.setContentsMargins(16, 12, 12, 8)
+        ll.setContentsMargins(12, 8, 8, 8)
         ll.setSpacing(6)
 
         self.stack = QStackedWidget()
 
         # Page 0: Cinema Darkroom media gallery grid (borderless on canvas)
-        self.grid = QListWidget()
+        self.grid = GalleryGrid()
         self.grid.setObjectName("MediaGalleryGrid")
-        self.grid.setViewMode(QListWidget.IconMode)
-        self.grid.setResizeMode(QListWidget.Adjust)
-        self.grid.setMovement(QListWidget.Static)
-        self.grid.setWrapping(True)
-        self.grid.setUniformItemSizes(True)
+        self.grid.setAccessibleName("媒体缩略图")
         self.grid.setMouseTracking(True)
         self.grid.setIconSize(_THUMB_SIZE)
-        self.grid.setGridSize(QSize(_CARD_SIZE.width() + 10, _CARD_SIZE.height() + 10))
-        self.grid.setSpacing(5)
         self._gallery_delegate = _CinemaGalleryDelegate(self._is_dark, self.grid)
         self.grid.setItemDelegate(self._gallery_delegate)
         self.grid.setSelectionMode(QAbstractItemView.SingleSelection)
@@ -627,6 +674,12 @@ class RecentSyncTab(QWidget):
         hh.setSectionResizeMode(4, QHeaderView.ResizeToContents)
         hh.setSectionResizeMode(5, QHeaderView.ResizeToContents)
         self.tbl.verticalHeader().setVisible(False)
+        self.tbl.setItemDelegateForColumn(5, StatusDelegate(self.tbl, self.owner, {
+            "完成": ("done", "success"), "失败": ("error", "danger"),
+            "跳过": ("skip", "ink_muted"), "待下": ("pending", "warning"),
+        }))
+        self.tbl.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)
+        self.tbl.setIconSize(QSize(14, 14))
         self.tbl.setAlternatingRowColors(True)
         self.tbl.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.tbl.setSelectionMode(QAbstractItemView.SingleSelection)
@@ -659,14 +712,14 @@ class RecentSyncTab(QWidget):
         )
         self.splitter.addWidget(left_wrap)
 
-        # Right full-bleed inspector panel (matching Stitch Variant B)
+        # Resizable details pane, with a toggle for dense or narrow views.
         inspector = QFrame()
-        inspector.setObjectName("InspectorPane")
+        inspector.setObjectName("InspectorBody")
         inspector.setMinimumWidth(0)
         inspector.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         pl = QVBoxLayout(inspector)
-        pl.setContentsMargins(14, 10, 14, 10)
-        pl.setSpacing(7)
+        pl.setContentsMargins(12, 9, 12, 4)
+        pl.setSpacing(6)
 
         prev_head = QHBoxLayout()
         prev_head.setSpacing(8)
@@ -680,20 +733,21 @@ class RecentSyncTab(QWidget):
 
         self.lbl_preview = _PreviewLabel("点击左侧媒体项目查看预览")
         self.lbl_preview.setObjectName("PreviewStage")
-        self.lbl_preview.setMinimumHeight(125)
+        self.lbl_preview.setMinimumHeight(90)
         self.lbl_preview.setToolTip("双击预览区可打开大图看图窗（图片项）")
         self.lbl_preview.doubleClicked.connect(self._on_preview_double_clicked)
         pl.addWidget(self.lbl_preview, 1)
 
         self.lbl_meta_title = QLabel("")
         self.lbl_meta_title.setObjectName("MetaTitle")
+        self.lbl_meta_title.setTextFormat(Qt.PlainText)
         self.lbl_meta_title.setWordWrap(True)
         self.lbl_meta_title.setMinimumWidth(0)
-        self.lbl_meta_title.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Maximum)
+        self.lbl_meta_title.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.lbl_meta_title.setTextInteractionFlags(Qt.TextSelectableByMouse)
         pl.addWidget(self.lbl_meta_title, 0)
 
-        # Structured key-value metadata card (Stitch Variant B)
+        # Structured key-value metadata card
         self._meta_card = QFrame()
         self._meta_card.setObjectName("MetaCard")
         mg = QGridLayout(self._meta_card)
@@ -712,12 +766,12 @@ class RecentSyncTab(QWidget):
         ):
             k_lbl = QLabel(label_zh)
             k_lbl.setObjectName("MetaKey")
-            v_lbl = QLabel("—")
+            v_lbl = ElidedLabel("—")
             v_lbl.setObjectName(val_obj)
             v_lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
             v_lbl.setMinimumWidth(0)
             mg.addWidget(k_lbl, row_i, 0, Qt.AlignLeft | Qt.AlignVCenter)
-            mg.addWidget(v_lbl, row_i, 1, Qt.AlignRight | Qt.AlignVCenter)
+            mg.addWidget(v_lbl, row_i, 1)
             self._meta_fields[fkey] = v_lbl
         mg.setColumnStretch(1, 1)
         pl.addWidget(self._meta_card, 0)
@@ -725,8 +779,11 @@ class RecentSyncTab(QWidget):
         self.lbl_meta_detail = QLabel("")
         self.lbl_meta_detail.setObjectName("FieldHint")
         self.lbl_meta_detail.setWordWrap(True)
+        self.lbl_meta_detail.setTextFormat(Qt.PlainText)
         self.lbl_meta_detail.setMinimumWidth(0)
-        self.lbl_meta_detail.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Maximum)
+        # Maximum caps a wrapped label at its unwrapped sizeHint, clipping
+        # long diagnostics even after scrolling all the way to the bottom.
+        self.lbl_meta_detail.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.lbl_meta_detail.setTextInteractionFlags(Qt.TextSelectableByMouse)
         pl.addWidget(self.lbl_meta_detail, 0)
 
@@ -760,19 +817,37 @@ class RecentSyncTab(QWidget):
         act_grid.addWidget(self.btn_lightbox, 0, 1)
         act_grid.addWidget(self.btn_reveal_dir, 1, 0)
         act_grid.addWidget(self.btn_copy_url, 1, 1)
-        pl.addLayout(act_grid)
-
-        preview_scroll = QScrollArea()
+        # Keep actions outside the scroller. Content may be long (including
+        # failed-download text), but the retry/open controls must stay reachable.
+        panel = QFrame()
+        panel.setObjectName("InspectorPane")
+        panel.setMinimumWidth(272)
+        panel.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        panel_layout = QVBoxLayout(panel)
+        panel_layout.setContentsMargins(0, 0, 0, 0)
+        panel_layout.setSpacing(0)
+        preview_scroll = self._preview_scroll = QScrollArea()
+        preview_scroll.setObjectName("InspectorScroll")
         preview_scroll.setWidgetResizable(True)
         preview_scroll.setFrameShape(QFrame.NoFrame)
         preview_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        preview_scroll.setMinimumWidth(290)
         preview_scroll.setWidget(inspector)
-        self.splitter.addWidget(preview_scroll)
-        self.splitter.setStretchFactor(0, 65)
-        self.splitter.setStretchFactor(1, 35)
-        self.splitter.setSizes([640, 330])
+        panel_layout.addWidget(preview_scroll, 1)
+        act_grid.setContentsMargins(12, 7, 12, 10)
+        panel_layout.addLayout(act_grid)
+        self._inspector = panel
+        self.splitter.addWidget(panel)
+        # Size the inspector for reading; an expanding window should generally
+        # buy more cards, not a stretching strip of empty metadata.
+        self.splitter.setStretchFactor(0, 1)
+        self.splitter.setStretchFactor(1, 0)
+        self.splitter.setSizes([740, 312])
         lay.addWidget(self.splitter, 1)
+
+    def _toggle_details(self, visible: bool) -> None:
+        self._inspector.setVisible(visible)
+        self.refresh_theme_icons()
+        self.btn_details.setToolTip("隐藏媒体详情" if visible else "显示媒体详情")
 
     # ------------------------------------------------------------------ DB
     def _ensure_db(self) -> Database | None:
@@ -802,11 +877,6 @@ class RecentSyncTab(QWidget):
         if not self._rows:
             self.refresh()
         elif self._preview_raw is not None:
-            self._apply_preview_scale()
-
-    def resizeEvent(self, event) -> None:  # noqa: N802
-        super().resizeEvent(event)
-        if self._preview_raw is not None:
             self._apply_preview_scale()
 
     # ------------------------------------------------------------------ state switches
@@ -1126,6 +1196,7 @@ class RecentSyncTab(QWidget):
                 g_item = QListWidgetItem(QIcon(ph_pm), short_name)
                 g_item.setData(Qt.UserRole, idx)
                 g_item.setData(_ROLE_PIXMAP, ph_pm)
+                g_item.setData(_ROLE_PLACEHOLDER, ph_kind)
                 g_item.setData(_ROLE_IS_REAL_THUMB, False)
                 g_item.setData(
                     _ROLE_META,
@@ -1197,7 +1268,8 @@ class RecentSyncTab(QWidget):
                     g_item.setIcon(QIcon(pixmap))
                     g_item.setData(_ROLE_PIXMAP, pixmap)
                     g_item.setData(_ROLE_IS_REAL_THUMB, True)
-                    self.grid.viewport().update()
+                    if g_item.listWidget() is self.grid:
+                        self.grid.viewport().update(self.grid.visualItemRect(g_item))
                 except RuntimeError:
                     pass
         elif key == self._preview_key:
@@ -1220,6 +1292,7 @@ class RecentSyncTab(QWidget):
         self._selected_idx = -1
         self._preview_key = ""
         self._preview_raw = None
+        self._preview_placeholder = None
         self.lbl_preview.set_raw_pixmap(None)
         self.lbl_preview.setText("点击左侧媒体项目查看预览")
         self.lbl_meta_title.setText("")
@@ -1244,8 +1317,13 @@ class RecentSyncTab(QWidget):
     def _apply_preview_scale(self) -> None:
         self.lbl_preview.set_raw_pixmap(self._preview_raw)
 
+    def _show_placeholder(self, kind: str) -> None:
+        self._set_preview_pixmap(self._placeholder_pixmap(kind, QSize(220, 150)))
+        self._preview_placeholder = kind
+
     def _set_preview_pixmap(self, pm: QPixmap) -> None:
         self._stop_movie()
+        self._preview_placeholder = None
         self._preview_raw = pm
         self.lbl_preview.set_raw_pixmap(pm)
 
@@ -1254,11 +1332,14 @@ class RecentSyncTab(QWidget):
             self._clear_preview()
             return
         item = self._filtered[idx]
+        if item is not self._selected:
+            self._preview_scroll.verticalScrollBar().setValue(0)
         self._selected = item
         self._selected_idx = idx
         self._stop_movie()
         self._preview_key = ""
         self._preview_raw = None
+        self._preview_placeholder = None
 
         fname = str(item.get("_filename") or "")
         fc_name = str(item.get("fanclub_name") or item.get("fanclub_id") or "")
@@ -1328,13 +1409,13 @@ class RecentSyncTab(QWidget):
         self.btn_copy_url.setEnabled(bool(url))
 
         if st_key == "fail":
-            self._set_preview_pixmap(self._placeholder_pixmap("fail", QSize(220, 150)))
+            self._show_placeholder("fail")
             return
         if st_key == "skip":
-            self._set_preview_pixmap(self._placeholder_pixmap("skip", QSize(220, 150)))
+            self._show_placeholder("skip")
             return
         if not exists or abs_p is None:
-            self._set_preview_pixmap(self._placeholder_pixmap("missing", QSize(220, 150)))
+            self._show_placeholder("missing")
             return
 
         if abs_p.suffix.lower() == ".gif":
@@ -1347,6 +1428,7 @@ class RecentSyncTab(QWidget):
                 if orig.isValid() and (orig.width() > target.width() or orig.height() > target.height()):
                     movie.setScaledSize(orig.scaled(target, Qt.KeepAspectRatio))
                 self._movie = movie
+                self.lbl_preview.set_raw_pixmap(None)
                 self.lbl_preview.setMovie(movie)
                 movie.start()
                 return
@@ -1354,7 +1436,7 @@ class RecentSyncTab(QWidget):
 
         if is_image_path(abs_p) or is_video_path(abs_p):
             ph_kind = "live" if kind_key == "live" else str(item.get("_cat") or "image")
-            self._set_preview_pixmap(self._placeholder_pixmap(ph_kind, QSize(220, 150)))
+            self._show_placeholder(ph_kind)
             cfg = getattr(self.owner, "cfg", None) or {}
             ffmpeg = find_ffmpeg(cfg)
             pkey = f"preview:{idx}"
@@ -1364,7 +1446,7 @@ class RecentSyncTab(QWidget):
                 self._set_preview_pixmap(cached)
         else:
             ph_kind = "voice" if is_audio_path(abs_p) or kind_key == "voice" else "other"
-            self._set_preview_pixmap(self._placeholder_pixmap(ph_kind, QSize(220, 150)))
+            self._show_placeholder(ph_kind)
 
     @Slot(int)
     def _on_grid_row_changed(self, row: int) -> None:

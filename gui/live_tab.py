@@ -21,14 +21,13 @@ import time
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import Qt, QThread, QTimer, Signal, Slot
+from PySide6.QtCore import QSize, Qt, QThread, QTimer, Signal, Slot
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
     QDialog,
     QDialogButtonBox,
-    QFrame,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -47,6 +46,10 @@ from PySide6.QtWidgets import (
 from fanicon_archive.db import Database
 from fanicon_archive.live import find_parts_dir_for_recording
 from fanicon_archive.util import safe_finite_float
+
+from .icons import ui_icon
+from .styles import tokens_for
+from .widgets import StatusDelegate, make_card, make_hint, make_section_title
 
 log = logging.getLogger("fanicon.gui")
 
@@ -133,25 +136,6 @@ def _open_path(path: Path) -> None:
         subprocess.Popen(["open", str(target)])
     else:
         subprocess.Popen(["xdg-open", str(target)])
-
-
-def _card() -> QFrame:
-    f = QFrame()
-    f.setObjectName("SettingsCard")
-    return f
-
-
-def _hint(text: str) -> QLabel:
-    lab = QLabel(text)
-    lab.setObjectName("FieldHint")
-    lab.setWordWrap(True)
-    return lab
-
-
-def _section_title(text: str) -> QLabel:
-    lab = QLabel(text)
-    lab.setObjectName("SectionTitle")
-    return lab
 
 
 def _fmt_size(n: Any) -> str:
@@ -280,15 +264,33 @@ class _LiveProbeConfirmDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("预检在播直播 — 确认录制目标")
         self.setMinimumWidth(460)
+        self.resize(580, min(520, 230 + 54 * len(targets)))
+        owner = getattr(parent, "owner", parent)
+        tok = tokens_for(getattr(owner, "theme", "dark"))
         lay = QVBoxLayout(self)
+        lay.setContentsMargins(18, 16, 18, 16)
         lay.setSpacing(10)
-        lay.addWidget(
-            _hint(
-                "以下为当前预检到的在播流。勾选需要录制的场次后点「确认并开始录制」；"
-                "正式开录前会重新拉取最新播放地址，若目标已下播将明确报错而不自动替代。"
-            )
-        )
+        header = QHBoxLayout()
+        logo = QLabel()
+        logo.setPixmap(ui_icon("broadcast", tok["seg_active_fg"], 24).pixmap(24, 24))
+        header.addWidget(logo)
+        title = QLabel("选择录制目标")
+        title.setObjectName("PageTitle")
+        header.addWidget(title)
+        header.addStretch()
+        self.lbl_selected = QLabel()
+        self.lbl_selected.setObjectName("MetaBadge")
+        header.addWidget(self.lbl_selected)
+        lay.addLayout(header)
+        lay.addWidget(make_hint(
+            "以下为预检时正在直播的场次。开录前会重新获取播放地址，"
+            "若目标已下播会明确报错，不会自动换成其他场次。"
+        ))
         self.list_widget = QListWidget(self)
+        self.list_widget.setObjectName("ProbeTargets")
+        self.list_widget.setAccessibleName("选择需要录制的场次")
+        self.list_widget.setAlternatingRowColors(False)
+        self.list_widget.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
         now = time.time()
         for t in targets:
             st_ts = t.get("started_at")
@@ -297,20 +299,32 @@ class _LiveProbeConfirmDialog(QDialog):
                 age = f"已播约 {mins} 分钟"
             else:
                 age = "开播时间未知"
-            label = f"[{t.get('fanclub_name') or t.get('fanclub_id')}] {t.get('title') or t.get('card_id')}  (card {t.get('card_id')} · {age})"
+            label = (f"{t.get('title') or t.get('card_id')}\n"
+                     f"{t.get('fanclub_name') or t.get('fanclub_id')}   ·   "
+                     f"ID {t.get('card_id')}   ·   {age}")
             it = QListWidgetItem(label, self.list_widget)
+            it.setToolTip(label)
             it.setFlags(it.flags() | Qt.ItemIsUserCheckable)
             it.setCheckState(Qt.Checked)
             it.setData(Qt.UserRole, dict(t))
         lay.addWidget(self.list_widget, 1)
 
         btns = QDialogButtonBox(self)
-        btn_ok = btns.addButton("确认并开始录制", QDialogButtonBox.AcceptRole)
-        btn_ok.setObjectName("PrimaryBtn")
+        self.btn_ok = QPushButton("确认并开始录制")
+        self.btn_ok.setObjectName("PrimaryBtn")
+        self.btn_ok.setIcon(ui_icon("broadcast", tok["ink_on_accent"], 16))
+        btns.addButton(self.btn_ok, QDialogButtonBox.AcceptRole)
         btns.addButton("取消", QDialogButtonBox.RejectRole)
         btns.accepted.connect(self.accept)
         btns.rejected.connect(self.reject)
         lay.addWidget(btns)
+        self.list_widget.itemChanged.connect(self._sync_count)
+        self._sync_count()
+
+    def _sync_count(self) -> None:
+        count = len(self.selected_targets())
+        self.lbl_selected.setText(f"已选 {count} / {self.list_widget.count()}")
+        self.btn_ok.setEnabled(count > 0)
 
     def selected_targets(self) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
@@ -354,20 +368,21 @@ class LiveTab(QWidget):
     # ------------------------------------------------------------------ UI
     def _build(self) -> None:
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(14, 16, 14, 14)
-        lay.setSpacing(12)
+        lay.setContentsMargins(16, 8, 16, 10)
+        lay.setSpacing(9)
 
-        ctl = _card()
+        ctl = make_card()
         cg = QVBoxLayout(ctl)
-        cg.setContentsMargins(16, 12, 16, 12)
+        cg.setContentsMargins(14, 10, 14, 10)
         cg.setSpacing(8)
-        cg.addWidget(_section_title("直播守望"))
-        cg.addWidget(
-            _hint(
-                "守望会按间隔轮询勾选的社区，一开播就弹系统通知并自动录制。"
-                "录好的文件在 media/_live 下。启动前请先登录。"
-            )
-        )
+        watch = QHBoxLayout()
+        watch.addWidget(make_section_title("直播守望"))
+        watch.addSpacing(8)
+        self.lbl_state = QLabel("未启动")
+        self.lbl_state.setObjectName("PageHint")
+        self.lbl_state.setWordWrap(True)
+        watch.addWidget(self.lbl_state, 1)
+        cg.addLayout(watch)
 
         row = QHBoxLayout()
         row.setSpacing(6)
@@ -399,9 +414,6 @@ class LiveTab(QWidget):
         row.addWidget(self.btn_stop)
         row.addWidget(self.btn_record)
         row.addWidget(self.btn_probe)
-        row.addWidget(self.btn_open_live)
-        row.addWidget(self.btn_merge_partial)
-        row.addWidget(self.btn_refresh)
         row.addStretch(1)
         cg.addLayout(row)
 
@@ -423,17 +435,18 @@ class LiveTab(QWidget):
         opts.addStretch(1)
         cg.addLayout(opts)
 
-        self.lbl_state = QLabel("未启动")
-        self.lbl_state.setObjectName("PageHint")
-        cg.addWidget(self.lbl_state)
+        cg.addWidget(make_hint("启动前请先登录。按设定间隔检查勾选社区，通知与自动录制取决于上方选项。文件保存至 media/_live。"))
         lay.addWidget(ctl)
 
         head = QHBoxLayout()
-        head.addWidget(_section_title("录制记录"))
-        head.addStretch(1)
+        head.addWidget(make_section_title("录制记录"))
         self.lbl_summary = QLabel("")
         self.lbl_summary.setObjectName("PageHint")
         head.addWidget(self.lbl_summary)
+        head.addStretch(1)
+        head.addWidget(self.btn_open_live)
+        head.addWidget(self.btn_merge_partial)
+        head.addWidget(self.btn_refresh)
         lay.addLayout(head)
 
         self.tbl = QTableWidget(0, 7)
@@ -449,6 +462,16 @@ class LiveTab(QWidget):
         hh.setSectionResizeMode(5, QHeaderView.ResizeToContents)
         hh.setSectionResizeMode(6, QHeaderView.ResizeToContents)
         self.tbl.verticalHeader().setVisible(False)
+        self.tbl.setIconSize(QSize(14, 14))
+        self.tbl.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)
+        self.tbl.setItemDelegateForColumn(0, StatusDelegate(self.tbl, self.owner, {
+            "录制中": ("broadcast", "seg_active_fg"), "完成": ("done", "success"),
+            "部分": ("pending", "warning"), "已停止": ("skip", "ink_muted"), "失败": ("error", "danger"),
+        }))
+        self.tbl.setItemDelegateForColumn(6, StatusDelegate(self.tbl, self.owner, {
+            "已证实完整": ("done", "success"), "部分片段": ("pending", "warning"),
+            "未证实": ("info", "ink_muted"),
+        }))
         self.tbl.setAlternatingRowColors(True)
         self.tbl.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.tbl.setEditTriggers(QAbstractItemView.NoEditTriggers)
@@ -460,7 +483,7 @@ class LiveTab(QWidget):
         lay.addWidget(self.tbl, 1)
 
         lay.addWidget(
-            _hint(
+            make_hint(
                 "双击某行打开所在文件夹。「完成」仅表示 MP4 封装可播放，是否整场录全以「完整度」列为准。"
                 "录制中异常退出会留下「部分」记录，选中后点「合并选中分片」或右键即可合并为 MP4。"
             )
@@ -612,7 +635,9 @@ class LiveTab(QWidget):
             title = str(r.get("title") or "") or str(r.get("card_id") or "")
             if st == "failed" and r.get("error"):
                 title = f"{title}  ({str(r.get('error'))[:60]})"
-            self.tbl.setItem(row, 1, QTableWidgetItem(title))
+            title_item = QTableWidgetItem(title)
+            title_item.setToolTip(title)
+            self.tbl.setItem(row, 1, title_item)
             fid = r.get("fanclub_id")
             fc_label = fc_names.get(int(fid), str(fid)) if fid is not None else ""
             self.tbl.setItem(row, 2, QTableWidgetItem(fc_label))

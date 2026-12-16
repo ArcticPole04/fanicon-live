@@ -1,138 +1,148 @@
-"""Media Gallery visual design system (Cinema Darkroom & Daylight Paper) for Qt Widgets.
-
-Aligned with DESIGN.md and Stitch Variant B (Cinema Darkroom) + Variant 3 (Daylight Paper).
-Presentation tokens and QSS rules only; widget behavior stays in main_window.py & tabs.
-"""
+"""Fanicon Live desktop design tokens; Qt sizes are logical pixels."""
 
 from __future__ import annotations
 
+# Shared across dark/light QSS; icon paint coordinates stay in Qt logical units.
+METRICS = {
+    "radius_control": "7px",
+    "radius_panel": "11px",
+    "pad_control": "5px 10px",
+    "type_body": "13px",
+    "type_small": "12px",
+    "type_heading": "19px",
+}
+
 TOKENS: dict[str, dict[str, str]] = {
     "dark": {
-        # Surfaces (never pure #000000)
-        "canvas": "#0F1115",
-        "rail": "#13161C",
-        "stage": "#151920",
-        "card": "#1A1F28",
-        "tile": "#13171F",
-        "hover": "#232936",
-        "pressed": "#181D26",
-        "input_bg": "#151922",
-        "disabled_bg": "#151820",
-        "preview_bg": "#0B0D11",
-        "log_bg": "#0C0E12",
-        "log_head_bg": "#12151B",
-        # Borders
-        "border": "#262C38",
-        "border_hover": "#384154",
-        "border_subtle": "#1E232E",
-        "disabled_border": "#1F242E",
-        # Typography
-        "ink": "#F1F3F6",
-        "ink_muted": "#949EAF",
-        "ink_dim": "#636D80",
+        "canvas": "#0E0F14",
+        "rail": "#141622",
+        "stage": "#17191F",
+        "card": "#191B23",
+        "tile": "#12151D",
+        "hover": "#252735",
+        "pressed": "#1A1B29",
+        "input_bg": "#101117",
+        "disabled_bg": "#15161D",
+        "preview_bg": "#090B11",
+        "log_bg": "#0F1016",
+        "log_head_bg": "#161820",
+        "border": "#2B2D3A",
+        "border_hover": "#525770",
+        "border_subtle": "#21232F",
+        "disabled_border": "#252836",
+        "ink": "#F4F5FA",
+        "ink_muted": "#B0B4C5",
+        "ink_dim": "#80879F",
         "ink_on_accent": "#FFFFFF",
-        # Single calibrated accent (Muted Cobalt Mist)
-        "accent": "#5B8DEF",
-        "accent_hover": "#6F9CF3",
-        "accent_pressed": "#4A7DE0",
-        "accent_disabled_bg": "#223250",
-        "accent_disabled_fg": "#7C93B8",
-        "accent_soft": "#1B2A44",
-        "accent_soft_hover": "#233658",
-        "accent_border": "#36568F",
-        # Semantic
-        "success": "#49B675",
-        "success_bg": "#13291F",
-        "success_bg_hover": "#193629",
-        "success_bg_pressed": "#102219",
-        "success_border": "#24573D",
-        "danger": "#E56B6F",
-        "danger_bg": "#2B181C",
-        "danger_bg_hover": "#381E23",
-        "danger_bg_pressed": "#241417",
-        "danger_border": "#6F3238",
-        "warning": "#E0A44B",
-        "warning_bg": "#2A2215",
-        # Controls
-        "chk_border": "#525C70",
-        "chk_bg": "#151922",
-        "chk_hover": "#1E2430",
-        "spin_btn_bg": "#1C212B",
-        "spin_btn_hover": "#262D3B",
-        "spin_arrow": "#949EAF",
-        "scroll_thumb": "#2F3747",
-        "scroll_thumb_hover": "#465166",
-        "table_alt": "#141820",
-        "table_header_bg": "#181C24",
-        "tooltip_bg": "#202632",
-        "path_link": "#7CA6F7",
-        "seg_active_bg": "#1C2B45",
-        "seg_active_fg": "#82ACFA",
-        "seg_active_border": "#34538A",
+        "accent": "#6158D8",
+        "accent_hover": "#6B62E0",
+        "accent_pressed": "#4F47BD",
+        "accent_disabled_bg": "#302E50",
+        "accent_disabled_fg": "#A5A2CB",
+        "accent_soft": "#22223E",
+        "accent_soft_hover": "#2B2A4B",
+        "accent_border": "#655FA6",
+        "success": "#68CEA7",
+        "success_bg": "#132A26",
+        "success_bg_hover": "#19312C",
+        "success_bg_pressed": "#11231F",
+        "success_border": "#225645",
+        "danger": "#FD8D97",
+        "danger_bg": "#301B24",
+        "danger_bg_hover": "#3C202A",
+        "danger_bg_pressed": "#2B1A24",
+        "danger_border": "#663343",
+        "warning": "#F6C267",
+        "warning_bg": "#302619",
+        "chk_border": "#686B80",
+        "chk_bg": "#161820",
+        "chk_hover": "#212133",
+        "spin_btn_bg": "#1B1D26",
+        "spin_btn_hover": "#262937",
+        "spin_arrow": "#A5A9BC",
+        "scroll_thumb": "#363949",
+        "scroll_thumb_hover": "#50546C",
+        "table_alt": "#111219",
+        "table_header_bg": "#14151D",
+        "tooltip_bg": "#222432",
+        "path_link": "#ADA8FF",
+        "seg_active_bg": "#2D2D51",
+        "seg_active_fg": "#C6C4FF",
+        "seg_active_border": "#534F89",
+        "focus_ring": "#A8A2FF",
+        "rail_top": "#272946",
+        "rail_bottom": "#0F2229",
+        "edge": "#08090E",
+        "surface_line": "#33364B",
+        "on_rail": "#141724",
+        "overlay": "#1A1B24",
+        "progress": "#5B52CC",
     },
     "light": {
-        # Surfaces (Daylight Gallery Paper)
-        "canvas": "#F6F7F9",
-        "rail": "#EFEFF3",
-        "stage": "#F6F7F9",
+        "canvas": "#F7F8FC",
+        "rail": "#F0F0FB",
+        "stage": "#F1F2F9",
         "card": "#FFFFFF",
-        "tile": "#F5F7FA",
-        "hover": "#E8ECF2",
-        "pressed": "#DDE3EC",
+        "tile": "#F7F8FA",
+        "hover": "#EDEDFC",
+        "pressed": "#E5E5F6",
         "input_bg": "#FFFFFF",
-        "disabled_bg": "#F1F3F6",
-        "preview_bg": "#ECEFF5",
-        "log_bg": "#0F1116",
-        "log_head_bg": "#161920",
-        # Borders
-        "border": "#E1E5ED",
-        "border_hover": "#C3CBD9",
-        "border_subtle": "#E8EBF1",
-        "disabled_border": "#E5E8EE",
-        # Typography
-        "ink": "#181A1F",
-        "ink_muted": "#5C6575",
-        "ink_dim": "#8E97A8",
+        "disabled_bg": "#EFF0F5",
+        "preview_bg": "#EDEDF6",
+        "log_bg": "#101116",
+        "log_head_bg": "#191B24",
+        "border": "#D9DCE8",
+        "border_hover": "#AFB2D0",
+        "border_subtle": "#E4E6F0",
+        "disabled_border": "#E4E5EE",
+        "ink": "#18192D",
+        "ink_muted": "#585E73",
+        "ink_dim": "#73788B",
         "ink_on_accent": "#FFFFFF",
-        # Single calibrated accent (Editorial Cobalt)
-        "accent": "#2F66D0",
-        "accent_hover": "#2555B3",
-        "accent_pressed": "#1D4491",
-        "accent_disabled_bg": "#B8CCEE",
-        "accent_disabled_fg": "#FFFFFF",
-        "accent_soft": "#EBF2FD",
-        "accent_soft_hover": "#DCE9FB",
-        "accent_border": "#A4C2F2",
-        # Semantic
-        "success": "#23854E",
-        "success_bg": "#E9F7EF",
-        "success_bg_hover": "#DBF1E4",
-        "success_bg_pressed": "#CCE9D8",
-        "success_border": "#96D2AE",
-        "danger": "#C84349",
-        "danger_bg": "#FDECEC",
-        "danger_bg_hover": "#FADADA",
-        "danger_bg_pressed": "#F6C9C9",
-        "danger_border": "#E3A3A7",
-        "warning": "#B87A14",
-        "warning_bg": "#FDF5E6",
-        # Controls
-        "chk_border": "#8E97A8",
+        "accent": "#5549C8",
+        "accent_hover": "#4E43B0",
+        "accent_pressed": "#39348E",
+        "accent_disabled_bg": "#C4C3E9",
+        "accent_disabled_fg": "#454465",
+        "accent_soft": "#E7E7FC",
+        "accent_soft_hover": "#DAD9FF",
+        "accent_border": "#A5A1EA",
+        "success": "#137454",
+        "success_bg": "#E2F5EE",
+        "success_bg_hover": "#D4F0E4",
+        "success_bg_pressed": "#CEEADC",
+        "success_border": "#8ACFB6",
+        "danger": "#B62F47",
+        "danger_bg": "#FCE8ED",
+        "danger_bg_hover": "#F9D6DE",
+        "danger_bg_pressed": "#EABFCB",
+        "danger_border": "#E3A0B0",
+        "warning": "#89580D",
+        "warning_bg": "#FFF1CF",
+        "chk_border": "#82889E",
         "chk_bg": "#FFFFFF",
-        "chk_hover": "#EDF3FC",
-        "spin_btn_bg": "#F4F6F9",
-        "spin_btn_hover": "#E8ECF2",
-        "spin_arrow": "#5C6575",
-        "scroll_thumb": "#C4CBD8",
-        "scroll_thumb_hover": "#9CA6B8",
-        "table_alt": "#F8F9FB",
-        "table_header_bg": "#F2F4F8",
+        "chk_hover": "#F3F3FF",
+        "spin_btn_bg": "#F0F1F6",
+        "spin_btn_hover": "#E4E5F3",
+        "spin_arrow": "#585E73",
+        "scroll_thumb": "#C2C4D8",
+        "scroll_thumb_hover": "#999DB2",
+        "table_alt": "#F7F8FE",
+        "table_header_bg": "#F3F4FA",
         "tooltip_bg": "#FFFFFF",
-        "path_link": "#2F66D0",
-        "seg_active_bg": "#FFFFFF",
-        "seg_active_fg": "#2F66D0",
-        "seg_active_border": "#D1DCF0",
-    },
+        "path_link": "#5246B9",
+        "seg_active_bg": "#E3E2FF",
+        "seg_active_fg": "#4338A2",
+        "seg_active_border": "#C0BEFA",
+        "focus_ring": "#5549C8",
+        "rail_top": "#EBEAFF",
+        "rail_bottom": "#EDF8F9",
+        "edge": "#E7E8F1",
+        "surface_line": "#D3D5E8",
+        "on_rail": "#FAFAFF",
+        "overlay": "#EDEDF6",
+        "progress": "#B6AEFF",
+    }
 }
 
 
@@ -144,9 +154,8 @@ def tokens_for(theme: str) -> dict[str, str]:
 
 _QSS_TEMPLATE = """
 * {
-    font-family: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI",
-                 "PingFang SC", sans-serif;
-    font-size: 13px;
+    font-family: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "PingFang SC", sans-serif;
+    font-size: {type_body};
 }
 
 QMainWindow, QDialog {
@@ -166,12 +175,81 @@ QLabel {
 }
 
 /* ---------------- Sidebar (Left Control Rail) ---------------- */
+QWidget#CentralRoot {
+    background-color: {edge};
+}
+QFrame#MainPane {
+    background-color: {canvas};
+    border: 1px solid {border_subtle};
+    border-radius: {radius_panel};
+}
+#SidebarScroll {
+    background: transparent;
+    border: none;
+}
 #Sidebar {
-    background-color: {rail};
-    border-right: 1px solid {border_subtle};
+    background: qlineargradient(x1:0,y1:0,x2:0.12,y2:1,
+        stop:0 {rail_top}, stop:0.52 {rail}, stop:1 {rail_bottom});
+    border: 1px solid {surface_line};
+    border-radius: {radius_panel};
+}
+#NavLabel {
+    color: {ink_muted};
+    font-size: 11px;
+    font-weight: 600;
+    padding: 6px 9px 2px 9px;
+}
+QPushButton#NavItem {
+    text-align: left;
+    padding: 5px 10px;
+    min-height: 18px;
+    border: 1px solid transparent;
+    border-radius: {radius_control};
+    color: {ink_muted};
+    background: transparent;
+}
+QPushButton#NavItem:hover {
+    color: {ink};
+    background: {hover};
+}
+QPushButton#NavItem:checked {
+    color: {ink};
+    font-weight: 600;
+    background: {seg_active_bg};
+    border-color: {seg_active_border};
+}
+QPushButton#NavItem:pressed {
+    background: {accent_soft_hover};
+}
+#CommandBar {
+    background: {canvas};
+    border-bottom: 1px solid {border_subtle};
+    border-top-left-radius: {radius_panel};
+    border-top-right-radius: {radius_panel};
+}
+#CommandBar QPushButton#CommandBtn {
+    color: {ink_muted};
+    background: transparent;
+    border-color: transparent;
+}
+#CommandBar QPushButton#CommandBtn:hover {
+    background: {hover};
+    color: {ink};
+}
+#CommandBar QPushButton#CommandBtn:pressed {
+    background: {pressed};
+}
+#CommandBar QPushButton#CommandBtn:disabled {
+    color: {ink_dim};
+}
+#CommandBar QPushButton#CommandBtn:focus, QPushButton#NavItem:focus,
+QPushButton#PrimaryBtn:focus, QPushButton#DangerBtn:focus, QPushButton#SuccessBtn:focus,
+QPushButton#PillBtn:focus, QPushButton#GhostBtn:focus, QPushButton#SidebarLinkBtn:focus,
+#SegGroup QPushButton#PillBtn:focus {
+    border-color: {focus_ring};
 }
 #BrandTitle {
-    font-size: 15px;
+    font-size: 16px;
     font-weight: 700;
     color: {ink};
 }
@@ -180,9 +258,9 @@ QLabel {
     color: {ink_muted};
 }
 #UserBadge {
-    background-color: {card};
-    border: 1px solid {border};
-    border-radius: 10px;
+    background-color: {on_rail};
+    border: 1px solid {surface_line};
+    border-radius: {radius_panel};
 }
 #UserName {
     font-size: 13px;
@@ -209,22 +287,21 @@ QLabel {
     border-color: {danger_border};
 }
 #UserMeta, #StatLabel, #PageHint, #FieldHint {
-    font-size: 12px;
+    font-size: {type_small};
     color: {ink_muted};
 }
 #StatHeader {
-    font-size: 12px;
+    font-size: {type_small};
     font-weight: 600;
     color: {ink_muted};
 }
 #StatTile {
-    background-color: {tile};
-    border: 1px solid {border_subtle};
-    border-radius: 6px;
+    background: transparent;
+    border: none;
 }
 #StatValue {
     font-family: "Cascadia Mono", "Consolas", "Segoe UI Variable Text", monospace;
-    font-size: 12px;
+    font-size: {type_small};
     font-weight: 600;
     color: {ink};
 }
@@ -248,11 +325,11 @@ QLabel {
     min-height: 1px;
 }
 #PathValue {
-    font-size: 12px;
+    font-size: {type_small};
     color: {path_link};
 }
 #PageTitle {
-    font-size: 19px;
+    font-size: {type_heading};
     font-weight: 700;
     color: {ink};
 }
@@ -277,7 +354,7 @@ QLabel {
     padding: 2px 8px;
 }
 #StatusPill {
-    font-size: 12px;
+    font-size: {type_small};
     font-weight: 500;
     color: {success};
     background-color: {success_bg};
@@ -292,10 +369,15 @@ QLabel {
 }
 
 /* ---------------- Cards, Toolbar & Inspector ---------------- */
-#StatCard, #HeroCard, #SettingsCard {
+#StatCard {
+    background-color: {on_rail};
+    border: 1px solid {surface_line};
+    border-radius: {radius_panel};
+}
+#HeroCard, #SettingsCard {
     background-color: {card};
     border: 1px solid {border};
-    border-radius: 10px;
+    border-radius: {radius_panel};
 }
 #SettingsCard {
     margin-bottom: 4px;
@@ -306,47 +388,47 @@ QLabel {
     border-bottom: 1px solid {border_subtle};
 }
 #InspectorPane {
-    background-color: {rail};
+    background-color: {stage};
     border-left: 1px solid {border_subtle};
 }
 #MetaCard {
     background-color: {card};
     border: 1px solid {border_subtle};
-    border-radius: 10px;
+    border-radius: {radius_panel};
 }
 #MetaKey {
-    font-size: 12px;
+    font-size: {type_small};
     color: {ink_muted};
 }
 #MetaVal {
-    font-size: 12px;
+    font-size: {type_small};
     font-weight: 500;
     color: {ink};
 }
 #MetaValMono {
     font-family: "Cascadia Mono", "Consolas", monospace;
-    font-size: 12px;
+    font-size: {type_small};
     color: {ink};
 }
 #MetaValStatus[tone="ok"] {
-    font-size: 12px;
+    font-size: {type_small};
     font-weight: 600;
     color: {success};
 }
 #MetaValStatus[tone="err"] {
-    font-size: 12px;
+    font-size: {type_small};
     font-weight: 600;
     color: {danger};
 }
 #MetaValStatus[tone="warn"] {
-    font-size: 12px;
+    font-size: {type_small};
     font-weight: 600;
     color: {warning};
 }
 #PreviewStage {
     background-color: {preview_bg};
     border: 1px solid {border_subtle};
-    border-radius: 10px;
+    border-radius: {radius_panel};
     padding: 0px;
     color: {ink_dim};
 }
@@ -367,9 +449,9 @@ QLabel {
     background-color: transparent;
     border: 1px solid transparent;
     border-radius: 6px;
-    padding: 4px 10px;
+    padding: 3px 8px;
     min-height: 18px;
-    font-size: 12px;
+    font-size: {type_small};
     color: {ink_muted};
 }
 #SegGroup QPushButton#PillBtn:hover {
@@ -389,7 +471,7 @@ QPushButton {
     color: {ink};
     border: 1px solid {border};
     border-radius: 8px;
-    padding: 7px 14px;
+    padding: {pad_control};
     min-height: 20px;
 }
 QPushButton:hover {
@@ -493,12 +575,12 @@ QPushButton#GhostBtn:checked:hover {
 QPushButton#SidebarLinkBtn {
     background-color: transparent;
     border: 1px solid transparent;
-    border-radius: 7px;
+    border-radius: {radius_control};
     color: {ink_muted};
     text-align: left;
-    padding: 6px 10px;
+    padding: 5px 3px;
     min-height: 18px;
-    font-size: 12px;
+    font-size: {type_small};
 }
 QPushButton#SidebarLinkBtn:hover {
     background-color: {hover};
@@ -511,10 +593,10 @@ QPushButton#SidebarLinkBtn:pressed {
 QPushButton#PillBtn {
     background-color: transparent;
     border: 1px solid {border};
-    border-radius: 7px;
-    padding: 4px 11px;
+    border-radius: {radius_control};
+    padding: 5px 9px;
     min-height: 18px;
-    font-size: 12px;
+    font-size: {type_small};
     color: {ink_muted};
 }
 QPushButton#PillBtn:hover {
@@ -539,8 +621,8 @@ QPlainTextEdit, QTextEdit {
     background-color: {input_bg};
     color: {ink};
     border: 1px solid {border};
-    border-radius: 7px;
-    padding: 6px 11px;
+    border-radius: {radius_control};
+    padding: 5px 10px;
     min-height: 20px;
     selection-background-color: {accent};
     selection-color: {ink_on_accent};
@@ -569,18 +651,16 @@ QComboBox::drop-down {
     width: 24px;
     border: none;
 }
-QComboBox::down-arrow {
-    width: 0;
-    height: 0;
-    border-left: 4px solid transparent;
-    border-right: 4px solid transparent;
-    border-top: 5px solid {spin_arrow};
+QComboBox::down-arrow, QSpinBox::down-arrow {
+    image: url({icon_down});
+    width: 9px;
+    height: 6px;
 }
 QComboBox QAbstractItemView {
     background-color: {card};
     color: {ink};
     border: 1px solid {border};
-    border-radius: 7px;
+    border-radius: {radius_control};
     selection-background-color: {accent_soft};
     selection-color: {ink};
     outline: none;
@@ -610,18 +690,9 @@ QSpinBox::up-button:hover, QSpinBox::down-button:hover {
     background: {spin_btn_hover};
 }
 QSpinBox::up-arrow {
-    width: 0;
-    height: 0;
-    border-left: 4px solid transparent;
-    border-right: 4px solid transparent;
-    border-bottom: 5px solid {spin_arrow};
-}
-QSpinBox::down-arrow {
-    width: 0;
-    height: 0;
-    border-left: 4px solid transparent;
-    border-right: 4px solid transparent;
-    border-top: 5px solid {spin_arrow};
+    image: url({icon_up});
+    width: 9px;
+    height: 6px;
 }
 
 QCheckBox, QRadioButton {
@@ -631,7 +702,7 @@ QCheckBox, QRadioButton {
     min-height: 22px;
     padding: 2px 4px;
 }
-QCheckBox::indicator {
+QListWidget#ProbeTargets::indicator, QTableWidget::indicator, QCheckBox::indicator {
     width: 16px;
     height: 16px;
     border-radius: 4px;
@@ -642,7 +713,7 @@ QCheckBox::indicator:hover {
     border-color: {accent};
     background: {chk_hover};
 }
-QCheckBox::indicator:checked {
+QListWidget#ProbeTargets::indicator:checked, QTableWidget::indicator:checked, QCheckBox::indicator:checked {
     border: 1px solid {accent};
     background: {accent};
     image: url({icon_check});
@@ -679,7 +750,7 @@ QRadioButton::indicator:disabled {
 
 QGroupBox {
     border: 1px solid {border};
-    border-radius: 10px;
+    border-radius: {radius_panel};
     background-color: {card};
     color: {ink};
     margin-top: 18px;
@@ -696,7 +767,7 @@ QGroupBox::title {
 
 /* ---------------- Tables & Media Gallery Lists ---------------- */
 QTableWidget {
-    background-color: {card};
+    background-color: {canvas};
     alternate-background-color: {table_alt};
     border: 1px solid {border_subtle};
     border-radius: 8px;
@@ -707,8 +778,16 @@ QTableWidget {
     outline: none;
 }
 QTableWidget::item {
-    padding: 8px;
-    border: none;
+    padding: 3px 8px;
+    border-bottom: 1px solid {border_subtle};
+}
+QTableWidget::item:selected {
+    background: {accent_soft};
+    color: {ink};
+    border-bottom: 1px solid {seg_active_border};
+}
+QTableWidget::item:focus {
+    border-bottom: 1px solid {focus_ring};
 }
 QTableWidget::item:hover {
     background-color: {hover};
@@ -718,10 +797,9 @@ QHeaderView::section {
     color: {ink_muted};
     border: none;
     border-bottom: 1px solid {border};
-    border-right: 1px solid {border_subtle};
-    padding: 9px 10px;
+    padding: 7px 10px;
     font-weight: 600;
-    font-size: 12px;
+    font-size: {type_small};
 }
 QTableCornerButton::section {
     background-color: {table_header_bg};
@@ -742,7 +820,7 @@ QListWidget#MediaGalleryGrid {
     background-color: transparent;
     border: none;
     border-radius: 0px;
-    padding: 4px 2px;
+    padding: 0px;
 }
 QListWidget::item {
     border-radius: 8px;
@@ -766,33 +844,51 @@ QListWidget#MediaGalleryGrid::item:selected {
     background: transparent;
 }
 
-/* ---------------- Tabs (Edge-to-Edge Stitch Navigation) ---------------- */
+/* The rail controls the native tab stack; dialogs retain native window chrome. */
 QTabWidget::pane {
     border: none;
-    border-top: 1px solid {border_subtle};
-    border-radius: 0px;
     background: {canvas};
-    top: -1px;
     padding: 0px;
 }
-QTabBar::tab {
-    background: transparent;
-    color: {ink_muted};
-    border: none;
-    border-bottom: 2px solid transparent;
-    padding: 9px 15px;
-    margin-right: 2px;
+QDialog {
+    background: {stage};
 }
-QTabBar::tab:hover:!selected {
+QDialog#ImageLightbox {
+    background: {preview_bg};
+}
+#LbBar {
+    background: {log_head_bg};
+    border-bottom: 1px solid {border};
+}
+#LightboxInfo {
+    font-family: "Cascadia Mono", "Segoe UI", "Microsoft YaHei UI", sans-serif;
+    font-size: {type_small};
+    color: #D6DBE5;
+}
+QListWidget#ProbeTargets {
+    background: {card};
+    border: 1px solid {border};
+    border-radius: {radius_panel};
+    padding: 6px;
+}
+QListWidget#ProbeTargets::item {
+    padding: 8px 12px;
+    border: 1px solid transparent;
+    border-radius: {radius_control};
+}
+QListWidget#ProbeTargets::item:selected {
+    background: {seg_active_bg};
+    border-color: {seg_active_border};
     color: {ink};
 }
-QTabBar::tab:selected {
-    color: {accent};
-    font-weight: 600;
-    border-bottom: 2px solid {accent};
+QListWidget#ProbeTargets::item:hover {
+    background: {accent_soft_hover};
 }
-QTabBar::tab:disabled {
-    color: {ink_dim};
+QMessageBox QLabel {
+    padding: 5px;
+}
+QDialogButtonBox QPushButton, QMessageBox QPushButton {
+    min-width: 74px;
 }
 
 /* ---------------- Progress, Splitters, Menus, Scrollbars ---------------- */
@@ -808,7 +904,7 @@ QProgressBar {
     font-weight: 600;
 }
 QProgressBar::chunk {
-    background-color: {accent};
+    background-color: {progress};
     border-radius: 5px;
 }
 
@@ -871,15 +967,21 @@ QScrollArea, QAbstractScrollArea {
 QScrollArea > QWidget#qt_scrollarea_viewport {
     background: transparent;
 }
+QScrollArea#InspectorScroll,
+QScrollArea#InspectorScroll > QWidget#qt_scrollarea_viewport,
+QFrame#InspectorBody {
+    background: {stage};
+    border: none;
+}
 QFormLayout {
     background: transparent;
 }
 
 QStatusBar {
-    background: {rail};
+    background: {edge};
     color: {ink_muted};
-    border-top: 1px solid {border_subtle};
-    font-size: 12px;
+    border: none;
+    font-size: {type_small};
 }
 QStatusBar::item {
     border: none;
@@ -922,7 +1024,7 @@ QMenu::item:disabled {
     border-bottom: 1px solid #1E232E;
 }
 #LogTitle {
-    font-size: 12px;
+    font-size: {type_small};
     font-weight: 600;
     color: #D6DBE5;
 }
@@ -945,7 +1047,7 @@ QMenu::item:disabled {
     border: none;
     border-radius: 0px;
     font-family: "Cascadia Mono", "Consolas", "Microsoft YaHei UI", monospace;
-    font-size: 12px;
+    font-size: {type_small};
     padding: 6px 14px;
 }
 """
@@ -996,9 +1098,10 @@ def _qss_file_url(path: str) -> str:
     return p.as_uri()
 
 
-def _render_qss(theme: str, icon_check: str = "") -> str:
+def _render_qss(theme: str, icon_check: str = "", icon_up: str = "", icon_down: str = "") -> str:
     tok = tokens_for(theme)
-    tok["icon_check"] = icon_check
+    tok.update(METRICS)
+    tok.update(icon_check=icon_check, icon_up=icon_up, icon_down=icon_down)
     out = _QSS_TEMPLATE
     for k, v in tok.items():
         out = out.replace("{" + k + "}", v)
@@ -1016,7 +1119,7 @@ def stylesheet_for(
     theme = "light" if str(theme).lower() == "light" else "dark"
     icons = icons or {}
     icon_check = _qss_file_url(icons.get("check", ""))
-    return _render_qss(theme, icon_check=icon_check)
+    return _render_qss(theme, icon_check, _qss_file_url(icons.get("up", "")), _qss_file_url(icons.get("down", "")))
 
 
 APP_STYLE = stylesheet_for("dark")
