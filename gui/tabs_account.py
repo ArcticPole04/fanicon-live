@@ -126,6 +126,8 @@ def build_account_tab(win) -> QWidget:
 
     c2.addWidget(QLabel("粘贴 Cookie 内容（Netscape 文本或 JSON）"))
     win.ed_cookie_paste = QTextEdit()
+    win.ed_cookie_paste.setObjectName("CookiePaste")
+    win.ed_cookie_paste.setAccessibleName("粘贴 Cookie 内容")
     win.ed_cookie_paste.setPlaceholderText(
         "# Netscape HTTP Cookie File\n"
         '或 JSON：[{"name":"...","value":"...","domain":"fanicon.net"}, ...]'

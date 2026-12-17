@@ -11,6 +11,7 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QMessageBox
 
 from gui.motion import Motion
+from gui.styles import tokens_for
 
 
 class TestBrandWorkspace(WorkspaceCase):
@@ -82,6 +83,24 @@ class TestBrandWorkspace(WorkspaceCase):
             self.assertIn("正在停止", w.lbl_busy.text())
         w._set_busy(False)
         self.assertTrue(w.btn_sync.isEnabled() and w.act_login.isEnabled())
+
+    def test_cookie_paste_field_is_visible_even_before_focus(self):
+        # A later QAbstractScrollArea rule used to erase this QTextEdit border.
+        w = self.win
+        w.resize(1536, 960)
+        w._focus_tab("账号登录")
+        self.app.setActiveWindow(w)
+        edit = w.ed_cookie_paste
+        for theme in ("dark", "light"):
+            w._apply_theme(theme, persist=False)
+            for target, edge in ((w.ed_cookies, "input_border"), (edit, "focus_ring")):
+                target.setFocus(Qt.TabFocusReason)
+                self.settle()
+                self.assertTrue(target.hasFocus())
+                image = edit.grab().toImage()
+                y = image.height() // 2
+                self.assertEqual(image.pixelColor(0, y).name(), tokens_for(theme)[edge].lower())
+                self.assertEqual(image.pixelColor(8, y).name(), tokens_for(theme)["input_bg"].lower())
 
     def test_archive_scope_and_nonempty_destination_confirmation(self):
         w = self.win

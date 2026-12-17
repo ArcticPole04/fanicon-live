@@ -706,7 +706,7 @@ QPushButton#PillBtn:checked:hover {
 
 /* ---------------- Inputs & Form Controls ---------------- */
 QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox,
-QPlainTextEdit, QTextEdit {
+QPlainTextEdit, QTextEdit, QTextEdit#CookiePaste {
     background-color: {input_bg};
     color: {ink};
     placeholder-text-color: {ink_dim};
@@ -718,15 +718,15 @@ QPlainTextEdit, QTextEdit {
     selection-color: {ink_on_accent};
 }
 QLineEdit:hover, QSpinBox:hover, QDoubleSpinBox:hover,
-QComboBox:hover, QPlainTextEdit:hover, QTextEdit:hover {
+QComboBox:hover, QPlainTextEdit:hover, QTextEdit:hover, QTextEdit#CookiePaste:hover {
     border-color: {border_hover};
 }
 QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus,
-QComboBox:focus, QPlainTextEdit:focus, QTextEdit:focus {
+QComboBox:focus, QPlainTextEdit:focus, QTextEdit:focus, QTextEdit#CookiePaste:focus {
     border: 1px solid {focus_ring};
 }
 QLineEdit:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled,
-QComboBox:disabled, QPlainTextEdit:disabled, QTextEdit:disabled {
+QComboBox:disabled, QPlainTextEdit:disabled, QTextEdit:disabled, QTextEdit#CookiePaste:disabled {
     color: {ink_dim};
     background-color: {disabled_bg};
     border-color: {disabled_border};
