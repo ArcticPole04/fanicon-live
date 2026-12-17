@@ -104,7 +104,9 @@ class ArchiveTab(QWidget):
 
         title = QHBoxLayout()
         title.addWidget(make_section_title("离线归档"))
-        title.addWidget(make_hint("生成静态网站或 Markdown，媒体保留相对路径。"))
+        detail = make_hint("生成静态网站或 Markdown，媒体保留相对路径。")
+        detail.setWordWrap(False)
+        title.addWidget(detail)
         title.addStretch(1)
         ce.addLayout(title)
 

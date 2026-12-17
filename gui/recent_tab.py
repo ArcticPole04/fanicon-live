@@ -415,6 +415,22 @@ class _PreviewLabel(QLabel):
         self.setMovie(movie)
         self._fit_animation()
         self.updateGeometry()
+        if movie.isValid():
+            movie.start()
+            if not self.isVisible():
+                movie.setPaused(True)
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        movie = self.movie()
+        if movie is not None and movie.state() == QMovie.Paused:
+            movie.setPaused(False)
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        movie = self.movie()
+        if movie is not None and movie.state() == QMovie.Running:
+            movie.setPaused(True)
+        super().hideEvent(event)
 
     def _fit_animation(self) -> None:
         if self._motion_size.isEmpty() or self.movie() is None:
@@ -593,7 +609,7 @@ class RecentSyncTab(QWidget):
         row1.setSpacing(6)
 
         self.cmb_fanclub = QComboBox()
-        self.cmb_fanclub.setMinimumWidth(98)
+        self.cmb_fanclub.setMinimumWidth(108)
         self.cmb_fanclub.setMaximumWidth(160)
         self.cmb_fanclub.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.cmb_fanclub.setAccessibleName("筛选社区")
@@ -657,10 +673,10 @@ class RecentSyncTab(QWidget):
         self.cmb_density = QComboBox()
         self.cmb_density.setAccessibleName("缩略图显示密度")
         self.cmb_density.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
-        self.cmb_density.setFixedWidth(106)
+        self.cmb_density.setFixedWidth(96)
         self.cmb_density.setToolTip("选择缩略图大小，独立于侧栏宽度；列表模式下保留设置")
         for key, label in (("compact", "紧凑"), ("standard", "标准"), ("large", "大图")):
-            self.cmb_density.addItem(f"密度 · {label}", key)
+            self.cmb_density.addItem(label, key)
         self.cmb_density.setCurrentIndex(self.cmb_density.findData("standard"))
         self.cmb_density.currentIndexChanged.connect(self._density_changed)
         row1.addWidget(self.cmb_density)
@@ -1005,8 +1021,9 @@ class RecentSyncTab(QWidget):
             self.btn_details.setChecked(visible)
             self.btn_details.blockSignals(False)
             self.refresh_theme_icons()
-        if not visible and self._inspector.focusWidget() is not None and self._inspector.isVisible():
-            if self._inspector.focusWidget().hasFocus():
+        if not visible and self._inspector.isVisible():
+            focus = self._inspector.focusWidget()
+            if focus is not None and focus.hasFocus():
                 self.btn_details.setFocus(Qt.OtherFocusReason)
         if visible == self._inspector.isHidden():
             self._inspector.setVisible(visible)
@@ -1568,6 +1585,9 @@ class RecentSyncTab(QWidget):
             try:
                 self._movie.stop()
                 self.lbl_preview.setMovie(None)
+                # Release Qt's file handle now, not at the next deferred event:
+                # on Windows an immediate move of the previous GIF would fail.
+                self._movie.setFileName("")
                 self._movie.deleteLater()
             except RuntimeError:
                 pass
@@ -1730,7 +1750,6 @@ class RecentSyncTab(QWidget):
                 movie.jumpToFrame(0)
                 self._movie = movie
                 self.lbl_preview.set_animation(movie, movie.currentPixmap().size())
-                movie.start()
                 return
             movie.deleteLater()
 

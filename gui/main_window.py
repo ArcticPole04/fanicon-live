@@ -745,7 +745,7 @@ class MainWindow(QMainWindow):
 
         sg = QGridLayout()
         sg.setContentsMargins(0, 0, 0, 0)
-        sg.setHorizontalSpacing(10)
+        sg.setHorizontalSpacing(36)
         sg.setVerticalSpacing(6)
         self.stat_labels: dict[str, QLabel] = {}
         for i, (key, title) in enumerate(

@@ -5,8 +5,9 @@ from __future__ import annotations
 from unittest.mock import patch
 
 from PySide6.QtCore import QAbstractAnimation, QPoint, Qt
-from PySide6.QtGui import QImage, QPixmap
+from PySide6.QtGui import QImage, QMovie, QPixmap, QRegion
 from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QStyle, QStyleOptionComboBox
 
 from gui.lightbox import ImageLightboxDialog
 from gui.motion import Motion, finish_motion
@@ -129,10 +130,42 @@ class TestMediaInteraction(WorkspaceCase):
         for widget in (t.cmb_fanclub, t.ed_keyword, t.cmb_density, t.btn_details, t.btn_view_list,
                        t.btn_open_file, t.btn_reveal_dir, t.btn_copy_url, t.btn_lightbox, w.btn_stop):
             self.assertTrue(widget.isVisible())
-            self.assertTrue(widget.visibleRegion().contains(widget.rect()), widget.objectName())
+            self.assertTrue(QRegion(widget.rect()).subtracted(widget.visibleRegion()).isEmpty(),
+                            widget.objectName())
             self.assertTrue(w.rect().contains(widget.mapTo(w, widget.rect().bottomRight())))
+        combo = t.cmb_density
+        option = QStyleOptionComboBox()
+        combo.initStyleOption(option)
+        field = combo.style().subControlRect(QStyle.CC_ComboBox, option, QStyle.SC_ComboBoxEditField, combo)
+        for i in range(combo.count()):
+            self.assertLessEqual(combo.fontMetrics().horizontalAdvance(combo.itemText(i)), field.width())
         self.assertEqual(t.grid.horizontalScrollBar().maximum(), 0)
         self.assertEqual(t._selected["id"], 15)
+
+    def test_hidden_inspector_pauses_animated_media_and_resumes_on_show(self):
+        # Two tiny 1x1 frames, each lasting a second. No decoder dependency.
+        path = self.win.root / "frames.gif"
+        path.write_bytes(bytes.fromhex(
+            "47494638396101000100800000000000ffffff"
+            "21f90400640000002c0000000001000100000202440100"
+            "21f90400640000002c00000000010001000002024c01003b"
+        ))
+        t = self.tab
+        t.btn_details.click()
+        self.settle()
+        movie = QMovie(str(path), parent=t)
+        self.assertTrue(movie.jumpToFrame(0))
+        t._movie = movie
+        t.lbl_preview.set_animation(movie, movie.currentPixmap().size())
+        self.assertEqual(movie.state(), QMovie.Paused)
+        t.btn_details.click()
+        self.assertEqual(movie.state(), QMovie.Running)
+        t.btn_details.click()
+        self.assertEqual(movie.state(), QMovie.Paused)
+        t.grid.setCurrentRow(1)
+        self.assertIsNone(t._movie)
+        self.assertIsNone(t.lbl_preview.movie())
+        path.rename(path.with_name("released.gif"))
 
     def test_one_card_clock_immediate_selection_and_motion_disabled(self):
         t = self.tab
