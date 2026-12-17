@@ -445,5 +445,103 @@ class TestRecentSyncFeature(unittest.TestCase):
             mw.app_root = orig_mw
 
 
+    def test_gallery_reflows_502_items_and_keeps_the_partial_row_left_aligned(self) -> None:
+        from PySide6.QtCore import Qt
+
+        from gui.gallery_grid import GalleryGrid
+        from gui.recent_tab import _CinemaGalleryDelegate
+        from gui.styles import stylesheet_for
+
+        grid = GalleryGrid()
+        grid.setStyleSheet(stylesheet_for("dark"))
+        grid.setItemDelegate(_CinemaGalleryDelegate(lambda: True, grid))
+        grid.setAttribute(Qt.WA_DontShowOnScreen)
+        self.addCleanup(grid.deleteLater)
+        self.addCleanup(grid.close)
+        grid.addItems([f"item_{i:04d}.jpg" for i in range(502)])
+        grid.show()
+        seen_columns = set()
+        seen_partial = set()
+        for width in (425, 650, 912, 1080):
+            with self.subTest(width=width):
+                grid.resize(width, 500)
+                for _ in range(4):
+                    self._app.processEvents()
+                # The queued reflow restores the previous scroll anchor.
+                # Measure the first row only after that reflow has finished.
+                grid.verticalScrollBar().setValue(0)
+                self._app.processEvents()
+                first = grid.visualItemRect(grid.item(0))
+                columns = next(i for i in range(1, 10)
+                               if grid.visualItemRect(grid.item(i)).top() != first.top())
+                seen_columns.add(columns)
+                for i in range(columns):
+                    rect = grid.visualItemRect(grid.item(i))
+                    self.assertEqual(rect.left(), first.left() + i * first.width())
+                    self.assertTrue(grid.viewport().rect().contains(rect))
+                gaps = grid.viewport().width() - grid.visualItemRect(grid.item(columns - 1)).right() - 1
+                self.assertTrue(0 <= gaps <= columns + 4, (width, columns, gaps))
+                self.assertEqual(grid.horizontalScrollBar().maximum(), 0)
+                self.assertEqual(grid.visualItemRect(grid.item(columns)).left(), first.left())
+                remainder = 502 % columns
+                if remainder:
+                    seen_partial.add(columns)
+                    grid.verticalScrollBar().setValue(grid.verticalScrollBar().maximum())
+                    self._app.processEvents()
+                    tail = grid.visualItemRect(grid.item(502 - remainder))
+                    for i in range(remainder):
+                        rect = grid.visualItemRect(grid.item(502 - remainder + i))
+                        self.assertEqual(rect.size(), first.size())
+                        self.assertEqual(rect.top(), tail.top())
+                        self.assertEqual(rect.left(), first.left() + i * first.width())
+                        self.assertTrue(grid.viewport().rect().contains(rect))
+        self.assertGreaterEqual(len(seen_columns), 3)
+        self.assertGreaterEqual(len(seen_partial), 2)
+
+    def test_gallery_uses_larger_thumbs_without_reusing_lower_size_cache(self) -> None:
+        from PySide6.QtCore import Qt
+        from PySide6.QtTest import QTest
+        from PySide6.QtWidgets import QWidget
+
+        from gui.recent_tab import _ROLE_IS_REAL_THUMB, _ROLE_PIXMAP, _ROLE_PLACEHOLDER, RecentSyncTab
+
+        png = _make_sample_png(self._tmp / "large.png", 960, 684)
+        broken = self._tmp / "broken.png"
+        broken.write_bytes(b"not a PNG")
+        owner = QWidget()
+        owner.setAttribute(Qt.WA_DontShowOnScreen)
+        owner.theme = "dark"
+        tab = RecentSyncTab(owner)
+        self.addCleanup(owner.deleteLater)
+        self.addCleanup(tab.shutdown)
+        loader = tab._thumb_loader
+
+        def wait_for(predicate):
+            deadline = time.monotonic() + 3
+            while not predicate() and time.monotonic() < deadline:
+                QTest.qWait(10)
+            self.assertTrue(predicate())
+
+        old_size, new_size = QSize(240, 168), QSize(320, 228)
+        self.assertIsNone(loader.request("old-size", png, old_size))
+        wait_for(lambda: loader.get_cached(png, old_size) is not None)
+        self.assertIsNone(loader.get_cached(png, new_size))
+        tab._rows = [
+            dict(id=i, _abs_path=path, _filename=path.name, _cat="image", status="ok",
+                 media_kind="image", _exists=True)
+            for i, path in enumerate((png, broken), start=1)
+        ]
+        with mock.patch("gui.recent_tab.find_ffmpeg", return_value=None):
+            tab._apply_filter_and_render()
+        good, bad = tab.grid.item(0), tab.grid.item(1)
+        wait_for(lambda: good.data(_ROLE_IS_REAL_THUMB) and bad.data(_ROLE_PLACEHOLDER) == "unavailable")
+        self.assertEqual(tab.grid.iconSize(), new_size)
+        self.assertEqual(good.data(_ROLE_PIXMAP).size(), new_size)
+        self.assertIsNotNone(loader.get_cached(png, old_size))
+        self.assertIsNotNone(loader.get_cached(png, new_size))
+        self.assertFalse(bad.data(_ROLE_IS_REAL_THUMB))
+        self.assertEqual(bad.data(_ROLE_PIXMAP).size(), new_size)
+
+
 if __name__ == "__main__":
     unittest.main()

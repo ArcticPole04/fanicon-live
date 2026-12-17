@@ -69,7 +69,7 @@ from .widgets import ElidedLabel, StatusDelegate, make_card, open_file, reveal_i
 
 log = logging.getLogger("fanicon.gui")
 
-_THUMB_SIZE = QSize(240, 168)
+_THUMB_SIZE = QSize(320, 228)
 _PREVIEW_SIZE = QSize(480, 340)
 
 _ROLE_PIXMAP = Qt.UserRole + 1
