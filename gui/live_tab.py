@@ -49,7 +49,7 @@ from fanicon_archive.util import safe_finite_float
 
 from .icons import ui_icon
 from .styles import tokens_for
-from .widgets import StatusDelegate, make_card, make_hint, make_section_title
+from .widgets import ElidedLabel, StatusDelegate, make_card, make_hint, make_section_title
 
 log = logging.getLogger("fanicon.gui")
 
@@ -378,22 +378,18 @@ class LiveTab(QWidget):
         watch = QHBoxLayout()
         watch.addWidget(make_section_title("直播守望"))
         watch.addSpacing(8)
-        self.lbl_state = QLabel("未启动")
-        self.lbl_state.setObjectName("PageHint")
-        self.lbl_state.setWordWrap(True)
+        self.lbl_state = ElidedLabel("未启动")
+        self.lbl_state.setObjectName("MetaBadge")
         watch.addWidget(self.lbl_state, 1)
-        cg.addLayout(watch)
-
-        row = QHBoxLayout()
-        row.setSpacing(6)
         self.btn_start = QPushButton("启动守望")
         self.btn_start.setObjectName("SuccessBtn")
         self.btn_start.clicked.connect(self.on_start_watch)
-        self.btn_stop = QPushButton("停止")
+        self.btn_stop = QPushButton("停止守望 / 录制")
         self.btn_stop.setObjectName("DangerBtn")
         self.btn_stop.setEnabled(False)
         self.btn_stop.clicked.connect(self.on_stop)
         self.btn_record = QPushButton("立即录制在播")
+        self.btn_record.setToolTip("立即扫描已勾选社区并录制当前在播；如需选择，使用预检录制")
         self.btn_record.clicked.connect(self.on_record_now)
         self.btn_probe = QPushButton("预检录制")
         self.btn_probe.setObjectName("GhostBtn")
@@ -410,12 +406,12 @@ class LiveTab(QWidget):
         self.btn_refresh = QPushButton("刷新列表")
         self.btn_refresh.setObjectName("GhostBtn")
         self.btn_refresh.clicked.connect(lambda: self.refresh_table(force=True))
-        row.addWidget(self.btn_start)
-        row.addWidget(self.btn_stop)
-        row.addWidget(self.btn_record)
-        row.addWidget(self.btn_probe)
-        row.addStretch(1)
-        cg.addLayout(row)
+        watch.addWidget(self.btn_start)
+        watch.addWidget(self.btn_stop)
+        watch.addSpacing(16)
+        watch.addWidget(self.btn_probe)
+        watch.addWidget(self.btn_record)
+        cg.addLayout(watch)
 
         opts = QHBoxLayout()
         opts.setSpacing(18)
@@ -435,7 +431,7 @@ class LiveTab(QWidget):
         opts.addStretch(1)
         cg.addLayout(opts)
 
-        cg.addWidget(make_hint("启动前请先登录。按设定间隔检查勾选社区，通知与自动录制取决于上方选项。文件保存至 media/_live。"))
+        cg.addWidget(make_hint("守望检查「同步」页勾选的社区。预检可先选择场次，立即录制会直接开始。文件保存到 media/_live。"))
         lay.addWidget(ctl)
 
         head = QHBoxLayout()
@@ -444,8 +440,9 @@ class LiveTab(QWidget):
         self.lbl_summary.setObjectName("PageHint")
         head.addWidget(self.lbl_summary)
         head.addStretch(1)
-        head.addWidget(self.btn_open_live)
         head.addWidget(self.btn_merge_partial)
+        head.addSpacing(12)
+        head.addWidget(self.btn_open_live)
         head.addWidget(self.btn_refresh)
         lay.addLayout(head)
 
@@ -456,12 +453,17 @@ class LiveTab(QWidget):
         hh = self.tbl.horizontalHeader()
         hh.setSectionResizeMode(0, QHeaderView.ResizeToContents)
         hh.setSectionResizeMode(1, QHeaderView.Stretch)
-        hh.setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        # The program title gets the flexible column. Bound unusually long
+        # community names so neither the title nor coverage is pushed away.
+        hh.setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        hh.setSectionResizeMode(2, QHeaderView.Interactive)
+        hh.resizeSection(2, 146)
         hh.setSectionResizeMode(3, QHeaderView.ResizeToContents)
         hh.setSectionResizeMode(4, QHeaderView.ResizeToContents)
         hh.setSectionResizeMode(5, QHeaderView.ResizeToContents)
         hh.setSectionResizeMode(6, QHeaderView.ResizeToContents)
         self.tbl.verticalHeader().setVisible(False)
+        self.tbl.verticalHeader().setDefaultSectionSize(36)
         self.tbl.setIconSize(QSize(14, 14))
         self.tbl.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)
         self.tbl.setItemDelegateForColumn(0, StatusDelegate(self.tbl, self.owner, {
@@ -640,7 +642,9 @@ class LiveTab(QWidget):
             self.tbl.setItem(row, 1, title_item)
             fid = r.get("fanclub_id")
             fc_label = fc_names.get(int(fid), str(fid)) if fid is not None else ""
-            self.tbl.setItem(row, 2, QTableWidgetItem(fc_label))
+            community = QTableWidgetItem(fc_label)
+            community.setToolTip(fc_label)
+            self.tbl.setItem(row, 2, community)
             disp_bytes = live_metrics[rid][0] if rid in live_metrics else partial_bytes.get(rid, r.get("bytes"))
             disp_end = live_metrics[rid][1] if rid in live_metrics else r.get("finished_at")
             self.tbl.setItem(row, 3, QTableWidgetItem(_fmt_size(disp_bytes)))

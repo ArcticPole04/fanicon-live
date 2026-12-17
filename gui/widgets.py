@@ -153,6 +153,13 @@ def make_section_title(text: str) -> QLabel:
     return lab
 
 
+def step_label(number: int) -> QLabel:
+    tag = QLabel(f"{number:02d}")
+    tag.setObjectName("StepNumber")
+    tag.setAccessibleName(f"第 {number} 步")
+    return tag
+
+
 def make_stepper(spin: QSpinBox) -> QWidget:
     """SpinBox + 明确的 - / + 文字按钮（大号加粗，避免显示成小点）。
 

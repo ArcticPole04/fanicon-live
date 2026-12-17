@@ -16,6 +16,8 @@ def build_about_tab(win) -> QWidget:
 
     w = QWidget()
     w.setObjectName("TabInner")
+    scroll.setAlignment(Qt.AlignHCenter | Qt.AlignTop)
+    w.setMaximumWidth(800)
     lay = QVBoxLayout(w)
     lay.setContentsMargins(16, 18, 16, 16)
     lay.setSpacing(14)

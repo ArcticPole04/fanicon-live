@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
+    QBoxLayout,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -19,14 +20,31 @@ from PySide6.QtWidgets import (
 from .widgets import make_card, make_hint, make_section_title
 
 
+class _AccountPage(QScrollArea):
+    """Read the available width, not the widths of the cards we are moving."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.methods = QBoxLayout(QBoxLayout.TopToBottom)
+        self.methods.setSpacing(16)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        direction = QBoxLayout.LeftToRight if self.width() >= 1080 else QBoxLayout.TopToBottom
+        if direction != self.methods.direction():
+            self.methods.setDirection(direction)
+        super().resizeEvent(event)
+
+
 def build_account_tab(win) -> QWidget:
     """All login-related actions in-app — no hand-editing config required."""
-    scroll = QScrollArea()
+    scroll = _AccountPage()
+    scroll.setAlignment(Qt.AlignHCenter | Qt.AlignTop)
     scroll.setWidgetResizable(True)
     scroll.setFrameShape(QFrame.NoFrame)
     scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
     inner = QWidget()
     inner.setObjectName("SettingsScrollInner")
+    inner.setMaximumWidth(1180)
     lay = QVBoxLayout(inner)
     lay.setContentsMargins(14, 16, 14, 20)
     lay.setSpacing(16)
@@ -75,7 +93,7 @@ def build_account_tab(win) -> QWidget:
     btn_row.addWidget(win.btn_clear_session)
     btn_row.addStretch(1)
     c1.addLayout(btn_row)
-    lay.addWidget(card1)
+    scroll.methods.addWidget(card1, 1, Qt.AlignTop)
 
     # --- cookies ---
     card2 = make_card()
@@ -112,16 +130,17 @@ def build_account_tab(win) -> QWidget:
         "# Netscape HTTP Cookie File\n"
         '或 JSON：[{"name":"...","value":"...","domain":"fanicon.net"}, ...]'
     )
-    win.ed_cookie_paste.setMinimumHeight(140)
+    win.ed_cookie_paste.setMinimumHeight(120)
+    win.ed_cookie_paste.setMaximumHeight(148)
     win.ed_cookie_paste.setAcceptRichText(False)
     c2.addWidget(win.ed_cookie_paste)
 
     cookie_btns = QHBoxLayout()
-    win.btn_save_cookie_paste = QPushButton("保存粘贴内容为 Cookie 文件")
-    win.btn_save_cookie_paste.setObjectName("PrimaryBtn")
+    win.btn_save_cookie_paste = QPushButton("保存 Cookie 文件")
+    win.btn_save_cookie_paste.setObjectName("GhostBtn")
     win.btn_save_cookie_paste.clicked.connect(win.on_save_cookie_paste)
     win.btn_login_cookie = QPushButton("用 Cookie 登录")
-    win.btn_login_cookie.setObjectName("SuccessBtn")
+    win.btn_login_cookie.setObjectName("PrimaryBtn")
     win.btn_login_cookie.clicked.connect(win.on_login_with_cookie)
     win.btn_clear_cookie_paste = QPushButton("清空粘贴框")
     win.btn_clear_cookie_paste.setObjectName("GhostBtn")
@@ -131,14 +150,21 @@ def build_account_tab(win) -> QWidget:
     cookie_btns.addWidget(win.btn_clear_cookie_paste)
     cookie_btns.addStretch(1)
     c2.addLayout(cookie_btns)
-    lay.addWidget(card2)
+    scroll.methods.addWidget(card2, 1, Qt.AlignTop)
 
     # --- session status ---
     card3 = make_card()
     c3 = QVBoxLayout(card3)
     c3.setContentsMargins(18, 16, 18, 16)
     c3.setSpacing(10)
-    c3.addWidget(make_section_title("本地会话文件"))
+    state = QHBoxLayout()
+    state.addWidget(make_section_title("会话管理"))
+    state.addStretch(1)
+    win.btn_login = QPushButton(" 登录 / 刷新会话")
+    win.btn_login.setToolTip("使用当前配置登录或刷新会话")
+    win.btn_login.clicked.connect(lambda: win.on_login(force=False))
+    state.addWidget(win.btn_login)
+    c3.addLayout(state)
     win.lbl_session_detail = QLabel("")
     win.lbl_session_detail.setObjectName("PathValue")
     win.lbl_session_detail.setWordWrap(True)
@@ -163,7 +189,7 @@ def build_account_tab(win) -> QWidget:
     sess_btns.addStretch(1)
     c3.addLayout(sess_btns)
     lay.addWidget(card3)
-
+    lay.addLayout(scroll.methods)
     lay.addStretch(1)
     scroll.setWidget(inner)
     return scroll

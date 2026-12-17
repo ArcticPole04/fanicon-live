@@ -17,6 +17,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .motion import Motion
+from .styles import tokens_for
 from .widgets import ElidedLabel, open_file as _open_file_os, reveal_in_explorer as _open_dir_select
 
 
@@ -47,8 +49,30 @@ class _LightboxCanvas(QWidget):
         self._last_pos: QPoint = QPoint(0, 0)
         self.setMouseTracking(True)
         self.setMinimumSize(320, 240)
+        self._colors = tokens_for("dark")  # A stable viewing surround in both themes.
+        self._reveal = 1.0
+        self._opening = Motion(self, "panel", self._reveal_frame)
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        if self._pixmap is not None and not self._pixmap.isNull():
+            self._opening.play()
+
+    def _image_rect(self, size: QSize) -> QRect:
+        w = max(1, round(size.width() * self._zoom))
+        h = max(1, round(size.height() * self._zoom))
+        return QRect((self.width() - w) // 2 + self._offset.x(),
+                     (self.height() - h) // 2 + self._offset.y(), w, h)
+
+    def _reveal_frame(self, value: float) -> None:
+        # Only the image gets an entrance transition. No window opacity,
+        # new decode, layout animation, or delayed close/navigation.
+        self._reveal = value
+        self.update(self._image_rect(self._current_size()).intersected(self.rect()))
 
     def clear_media(self) -> None:
+        self._opening.finish()
+        self._dragging = False
         if self._movie is not None:
             try:
                 self._movie.stop()
@@ -88,6 +112,7 @@ class _LightboxCanvas(QWidget):
             return 0, 0
         self._pixmap = QPixmap.fromImage(img)
         self._recompute_fit_zoom(self._pixmap.size())
+        self._sync_cursor()
         self.update()
         return self._pixmap.width(), self._pixmap.height()
 
@@ -98,13 +123,14 @@ class _LightboxCanvas(QWidget):
             return self._pixmap.size()
         return QSize(0, 0)
 
+    def _fit_scale(self, sz: QSize) -> float:
+        # A tall concert poster may need less than 10% zoom to show in full.
+        if sz.isEmpty() or min(self.width(), self.height()) <= 24:
+            return 1.0
+        return min(1.0, (self.width() - 24) / sz.width(), (self.height() - 24) / sz.height())
+
     def _recompute_fit_zoom(self, sz: QSize) -> None:
-        if sz.width() <= 0 or sz.height() <= 0 or self.width() <= 0 or self.height() <= 0:
-            self._zoom = 1.0
-        else:
-            rw = (self.width() - 24) / max(1, sz.width())
-            rh = (self.height() - 24) / max(1, sz.height())
-            self._zoom = max(0.1, min(1.0, min(rw, rh)))
+        self._zoom = self._fit_scale(sz)
         self.zoomChanged.emit(self._zoom)
 
     def reset_fit(self) -> None:
@@ -115,8 +141,12 @@ class _LightboxCanvas(QWidget):
         self.update()
 
     def set_zoom(self, factor: float) -> None:
+        self._opening.finish()
         self._fit_mode = False
-        self._zoom = max(0.1, min(8.0, float(factor)))
+        floor = min(0.1, self._fit_scale(self._current_size()))
+        self._zoom = max(floor, min(8.0, float(factor)))
+        if self._zoom <= self._fit_scale(self._current_size()):
+            self._offset = QPoint()
         self.zoomChanged.emit(self._zoom)
         self._sync_cursor()
         self.update()
@@ -178,20 +208,17 @@ class _LightboxCanvas(QWidget):
 
     def paintEvent(self, event) -> None:  # noqa: N802
         p = QPainter(self)
-        p.fillRect(self.rect(), QColor("#0B0D11"))
+        p.fillRect(self.rect(), QColor(self._colors["canvas"]))
         pm = self._movie.currentPixmap() if self._movie is not None else self._pixmap
         if pm is None or pm.isNull():
-            p.setPen(QColor("#9AA3B2"))
+            p.setPen(QColor(self._colors["ink_muted"]))
             p.drawText(self.rect(), Qt.AlignCenter, "无法加载图片")
             p.end()
             return
 
         p.setRenderHint(QPainter.SmoothPixmapTransform, True)
-        dw = max(1, int(round(pm.width() * self._zoom)))
-        dh = max(1, int(round(pm.height() * self._zoom)))
-        x = (self.width() - dw) // 2 + self._offset.x()
-        y = (self.height() - dh) // 2 + self._offset.y()
-        p.drawPixmap(QRect(x, y, dw, dh), pm)
+        p.setOpacity(0.42 + 0.58 * self._reveal)
+        p.drawPixmap(self._image_rect(pm.size()), pm)
         p.end()
 
 
@@ -204,9 +231,9 @@ class ImageLightboxDialog(QDialog):
         self._idx = max(0, min(len(self._items) - 1, int(start_index))) if self._items else 0
         self._dims: tuple[int, int] = (0, 0)
 
-        self.setWindowTitle("图片大图预览")
+        self.setWindowTitle("灯箱看图")
         self.setModal(True)
-        scr = QApplication.primaryScreen()
+        scr = parent.screen() if parent is not None else QApplication.primaryScreen()
         if scr is not None:
             g = scr.availableGeometry()
             self.resize(min(1180, int(g.width() * 0.85)), min(820, int(g.height() * 0.85)))
@@ -249,6 +276,15 @@ class ImageLightboxDialog(QDialog):
         self.btn_reveal.clicked.connect(self._reveal_current)
         btn_close = QPushButton("关闭")
         btn_close.clicked.connect(self.close)
+        btn_close.setToolTip("关闭灯箱 (Esc)")
+        self.btn_prev.setToolTip("上一张 (←)")
+        self.btn_next.setToolTip("下一张 (→)")
+        self.btn_zoom_out.setToolTip("缩小 (−)")
+        self.btn_zoom_in.setToolTip("放大 (+)")
+        self.btn_zoom_out.setAccessibleName("缩小")
+        self.btn_zoom_in.setAccessibleName("放大")
+        self.btn_fit.setToolTip("适应窗口 (0)")
+        self.btn_orig.setToolTip("以原始大小查看；双击切换适应窗口")
 
         for b in (
             self.btn_prev,
@@ -265,6 +301,7 @@ class ImageLightboxDialog(QDialog):
         lay.addWidget(bar)
 
         self.canvas = _LightboxCanvas(self)
+        self.canvas.setAccessibleName("图片预览，滚轮缩放，拖动平移，双击切换原图与适应窗口")
         self.canvas.zoomChanged.connect(lambda _z: self._update_info())
         lay.addWidget(self.canvas, 1)
 
@@ -311,9 +348,10 @@ class ImageLightboxDialog(QDialog):
         sz = _fmt_size(int(it.get("size") or 0))
         w, h = self._dims
         dim_str = f"{w}×{h}" if w > 0 and h > 0 else "—"
-        pct = int(round(self.canvas.zoom_factor() * 100))
+        scale = self.canvas.zoom_factor() * 100
+        pct = f"{scale:.1f}" if scale < 10 else f"{scale:.0f}"
         self.lbl_info.setText(
-            f"{self._idx + 1} / {len(self._items)}  ·  {fname}  ·  {dim_str}  ·  {sz}  ·  {pct}%"
+            f"{self._idx + 1} / {len(self._items)}  ·  {pct}%  ·  {fname}  ·  {dim_str}  ·  {sz}"
         )
 
     def _open_current_os(self) -> None:

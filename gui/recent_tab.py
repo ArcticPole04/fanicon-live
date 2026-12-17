@@ -54,7 +54,7 @@ from fanicon_archive.db import Database
 from fanicon_archive.media import find_ffmpeg
 from fanicon_archive.util import resolve_under_root
 
-from .gallery_grid import CAPTION_HEIGHT, GalleryGrid
+from .gallery_grid import CAPTION_HEIGHT, DENSITIES, GalleryGrid
 from .icons import ui_icon
 from .lightbox import ImageLightboxDialog
 from .styles import tokens_for
@@ -237,8 +237,15 @@ class _CinemaGalleryDelegate(QStyledItemDelegate):
         clip = QPainterPath()
         clip.addRoundedRect(card, 9, 9)
         painter.setClipPath(clip)
+        # The semantic ring, check and focus are immediate. Only the tint
+        # beneath the caption and the selection medallion ease into place.
+        amount = self.parent().feedback_progress(index) if selected or hovered else 1.0
         surface = "seg_active_bg" if selected else "hover" if hovered else "stage"
+        if amount < 1:
+            painter.fillRect(card, QColor(colors["stage"]))
+            painter.setOpacity(amount)
         painter.fillRect(card, QColor(colors[surface]))
+        painter.setOpacity(1.0)
         painter.fillRect(art, QColor(colors["preview_bg"]))
 
         pm = index.data(_ROLE_PIXMAP)
@@ -303,7 +310,9 @@ class _CinemaGalleryDelegate(QStyledItemDelegate):
         if selected:
             painter.setPen(Qt.NoPen)
             painter.setBrush(QColor(colors["accent"]))
-            painter.drawEllipse(QRectF(card.left() + 7, card.top() + 7, 20, 20))
+            inset = (1.0 - amount) * 3.0
+            dot = QRectF(card.left() + 7, card.top() + 7, 20, 20)
+            painter.drawEllipse(dot.adjusted(-inset, -inset, inset, inset))
             painter.setPen(QPen(QColor(colors["ink_on_accent"]), 2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
             x, y = int(card.left()), int(card.top())
             painter.drawLine(x + 12, y + 17, x + 16, y + 21)
@@ -386,7 +395,10 @@ class _PreviewLabel(QLabel):
         pm = self._raw_pixmap
         source = pm.size() if pm is not None else self._motion_size
         ratio = source.height() / source.width() if not source.isEmpty() else 9 / 16
-        return max(self.minimumHeight(), min(440, round((width - 4) * ratio) + 4))
+        # Leave small source files at their native logical size rather than
+        # enlarging low-resolution artwork simply to fill the pane.
+        extent = min(440, source.height() + 4) if not source.isEmpty() else 440
+        return max(self.minimumHeight(), min(extent, round((width - 4) * ratio) + 4))
 
     def set_raw_pixmap(self, pm: QPixmap | None) -> None:
         self._motion_size = QSize()
@@ -420,8 +432,8 @@ class _PreviewLabel(QLabel):
         if pm is None or pm.isNull():
             return
         rect = self.contentsRect()
-        w = max(16, rect.width() - 4)
-        h = max(16, rect.height() - 4)
+        w = min(pm.width(), max(16, rect.width() - 4))
+        h = min(pm.height(), max(16, rect.height() - 4))
         dpr = max(1.0, float(self.devicePixelRatioF()))
         tw = max(16, int(round(w * dpr)))
         th = max(16, int(round(h * dpr)))
@@ -454,6 +466,7 @@ class RecentSyncTab(QWidget):
         self._db_path: Path | None = None
         self._rows: list[dict[str, Any]] = []
         self._filtered: list[dict[str, Any]] = []
+        self._position_by_id: dict[int, int] = {}
         self._scope: str = "last"  # "last" | "all"
         self._filter: str = "all"  # "all" | "image" | "video" | "voice" | "fail"
         self._fanclub_filter: int | None = None
@@ -479,6 +492,9 @@ class RecentSyncTab(QWidget):
 
         self._search_action = None
         self._preview_width = _PREVIEW_DEFAULT
+        self._wide_details = True
+        self._narrow_details = False
+        self._narrow = False
         self._busy = False
         self._last_selected_id: int | None = None
         self._build()
@@ -574,13 +590,15 @@ class RecentSyncTab(QWidget):
 
         # Row 1: Community + search + segmented scope/view/refresh toggles
         row1 = QHBoxLayout()
-        row1.setSpacing(8)
+        row1.setSpacing(6)
 
         self.cmb_fanclub = QComboBox()
-        self.cmb_fanclub.setMinimumWidth(114)
+        self.cmb_fanclub.setMinimumWidth(98)
         self.cmb_fanclub.setMaximumWidth(160)
         self.cmb_fanclub.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.cmb_fanclub.setAccessibleName("筛选社区")
+        self.cmb_fanclub.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.cmb_fanclub.currentTextChanged.connect(self.cmb_fanclub.setToolTip)
         self.cmb_fanclub.addItem("全部社区", None)
         self.cmb_fanclub.currentIndexChanged.connect(self._on_fanclub_changed)
         row1.addWidget(self.cmb_fanclub)
@@ -589,7 +607,7 @@ class RecentSyncTab(QWidget):
         self.ed_keyword.setPlaceholderText("搜索文件、社区或错误…")
         self.ed_keyword.setToolTip("搜索文件名、社区、来源或错误信息（Ctrl+F）")
         self.ed_keyword.setClearButtonEnabled(True)
-        self.ed_keyword.setMinimumWidth(120)
+        self.ed_keyword.setMinimumWidth(96)
         self.ed_keyword.setMaximumWidth(480)
         self.ed_keyword.setAccessibleName("搜索本地媒体")
         self.ed_keyword.textEdited.connect(self._on_keyword_edited)
@@ -636,6 +654,17 @@ class RecentSyncTab(QWidget):
         sv_l.addWidget(self.btn_view_list)
         row1.addWidget(seg_view)
 
+        self.cmb_density = QComboBox()
+        self.cmb_density.setAccessibleName("缩略图显示密度")
+        self.cmb_density.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.cmb_density.setFixedWidth(106)
+        self.cmb_density.setToolTip("选择缩略图大小，独立于侧栏宽度；列表模式下保留设置")
+        for key, label in (("compact", "紧凑"), ("standard", "标准"), ("large", "大图")):
+            self.cmb_density.addItem(f"密度 · {label}", key)
+        self.cmb_density.setCurrentIndex(self.cmb_density.findData("standard"))
+        self.cmb_density.currentIndexChanged.connect(self._density_changed)
+        row1.addWidget(self.cmb_density)
+
         self.btn_refresh = QPushButton()
         self.btn_refresh.setToolTip("刷新媒体列表")
         self.btn_refresh.setAccessibleName("刷新媒体列表")
@@ -643,7 +672,7 @@ class RecentSyncTab(QWidget):
         self.btn_refresh.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         self.btn_refresh.clicked.connect(lambda: self.refresh(force=True))
         row1.addWidget(self.btn_refresh)
-        self.btn_details = QPushButton("预览")
+        self.btn_details = QPushButton("详情")
         self.btn_details.setObjectName("PillBtn")
         self.btn_details.setAccessibleName("显示媒体详情")
         self.btn_details.setToolTip("显示或隐藏媒体详情")
@@ -791,7 +820,7 @@ class RecentSyncTab(QWidget):
         pl.setContentsMargins(12, 9, 12, 4)
         pl.setSpacing(6)
 
-        self.lbl_preview = _PreviewLabel("点击左侧媒体项目查看预览")
+        self.lbl_preview = _PreviewLabel("选择媒体后，在此查看预览")
         self.lbl_preview.setObjectName("PreviewStage")
         self.lbl_preview.setAccessibleName("媒体预览")
         self.lbl_preview.setToolTip("双击预览区可打开大图看图窗（图片项）")
@@ -804,6 +833,10 @@ class RecentSyncTab(QWidget):
         self.lbl_meta_title.setMinimumWidth(0)
         self.lbl_meta_title.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.lbl_meta_title.setTextInteractionFlags(Qt.TextSelectableByMouse | Qt.TextSelectableByKeyboard)
+        self.lbl_meta_title.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.lbl_meta_title.customContextMenuRequested.connect(
+            lambda pt: self._show_context_menu(self.lbl_meta_title.mapToGlobal(pt))
+        )
         pl.addWidget(self.lbl_meta_title, 0)
 
         # Quick identity and status above the supporting archive fields.
@@ -868,6 +901,10 @@ class RecentSyncTab(QWidget):
         facts = QVBoxLayout(inspector)
         facts.setContentsMargins(0, 0, 4, 0)
         facts.setSpacing(6)
+        # The artist community and provenance matter before the technical path.
+        heading = QLabel("收藏信息")
+        heading.setObjectName("MetaTitle")
+        facts.addWidget(heading)
         # Structured key-value metadata, kept on the same background.
         self._meta_card = QFrame()
         self._meta_card.setObjectName("MetaCard")
@@ -877,9 +914,9 @@ class RecentSyncTab(QWidget):
         mg.setVerticalSpacing(5)
         for row_i, (fkey, label_zh, val_obj) in enumerate(
             (
-                ("source", "来源", "MetaVal"),
                 ("fanclub", "社区", "MetaVal"),
-                ("time", "时间", "MetaValMono"),
+                ("source", "来源", "MetaVal"),
+                ("time", "更新时间", "MetaValMono"),
             )
         ):
             k_lbl = QLabel(label_zh)
@@ -893,6 +930,9 @@ class RecentSyncTab(QWidget):
             self._meta_fields[fkey] = v_lbl
         mg.setColumnStretch(1, 1)
         facts.addWidget(self._meta_card)
+        self._notes_heading = QLabel("本地路径")
+        self._notes_heading.setObjectName("MetaKey")
+        facts.addWidget(self._notes_heading)
         self.lbl_meta_detail = _ArchiveNotes()
         facts.addWidget(self.lbl_meta_detail)
         facts.addStretch(1)
@@ -905,6 +945,11 @@ class RecentSyncTab(QWidget):
         preview_scroll.setWidget(inspector)
         pl.addWidget(preview_scroll, 1)
         self._inspector = panel
+        self._detail_items = (
+            self.lbl_meta_title, self._meta_fields["size"], self._meta_fields["status"],
+            self.btn_open_file, self.btn_lightbox, self.btn_reveal_dir, self.btn_copy_url, preview_scroll,
+        )
+        self._has_details = True
         self.splitter.addWidget(panel)
         # Size the inspector for reading; an expanding window should generally
         # buy more cards, not a stretching strip of empty metadata.
@@ -921,23 +966,57 @@ class RecentSyncTab(QWidget):
         width = data.get("preview_width")
         if type(width) is int:
             self._preview_width = min(_PREVIEW_MAX, max(_PREVIEW_MIN, width))
-        self.btn_details.setChecked(data.get("preview_hidden") is not True)
+        self._wide_details = data.get("preview_hidden") is not True
+        self.set_density(data.get("density", "standard"))
         self._fit_inspector()
 
     def layout_state(self) -> dict:
-        return {"preview_hidden": not self.btn_details.isChecked(), "preview_width": self._preview_width}
+        # Automatic narrow mode must not overwrite the user's wide preference.
+        return {"preview_hidden": not self._wide_details, "preview_width": self._preview_width,
+                "density": self.cmb_density.currentData()}
+
+    def set_density(self, density: str) -> None:
+        if not isinstance(density, str) or density not in DENSITIES:
+            density = "standard"
+        self.cmb_density.setCurrentIndex(self.cmb_density.findData(density))
+
+    @Slot(int)
+    def _density_changed(self, _index: int) -> None:
+        self.grid.set_density(self.cmb_density.currentData())
 
     def _remember_inspector_width(self, _position: int, _index: int) -> None:
-        if self.btn_details.isChecked():
+        if self.btn_details.isChecked() and not self._narrow:
             self._preview_width = max(_PREVIEW_MIN, self.splitter.sizes()[1])
 
     def _fit_inspector(self) -> None:
         # Only user drags update the preference. Shrinking a window must not
         # overwrite a useful larger setting or hide the browser on restore.
-        if self._inspector.isHidden() or not self.isVisible():
+        if not self.isVisible():
             return
-        room = self.splitter.width() - self.splitter.handleWidth()
-        cap = max(_PREVIEW_MIN, min(_PREVIEW_MAX, int(room * 0.44)))
+        # Use the whole page (not the grid width that changes when opening the
+        # inspector). Rail expansion at 1160 DIP must not flip the mode again.
+        self._narrow = self.width() < 1000 and self.window().width() < 1120
+        hint = "搜索…" if self.width() < 900 else "搜索文件、社区或错误…"
+        if hint != self.ed_keyword.placeholderText():
+            self.ed_keyword.setPlaceholderText(hint)
+        visible = self._narrow_details if self._narrow else self._wide_details
+        if visible != self.btn_details.isChecked():
+            self.btn_details.blockSignals(True)
+            self.btn_details.setChecked(visible)
+            self.btn_details.blockSignals(False)
+            self.refresh_theme_icons()
+        if not visible and self._inspector.focusWidget() is not None and self._inspector.isVisible():
+            if self._inspector.focusWidget().hasFocus():
+                self.btn_details.setFocus(Qt.OtherFocusReason)
+        if visible == self._inspector.isHidden():
+            self._inspector.setVisible(visible)
+        self.btn_details.setToolTip("隐藏媒体详情" if visible else
+                                    "临时展开媒体详情" if self._narrow else "显示媒体详情")
+        if not visible:
+            return
+        room = self.width() - self.splitter.handleWidth()
+        maximum = 288 if self._narrow else _PREVIEW_MAX
+        cap = max(_PREVIEW_MIN, min(maximum, int(room * 0.44)))
         self._inspector.setMaximumWidth(cap)
         target = min(cap, self._preview_width)
         if self.splitter.sizes()[1] != target:
@@ -948,10 +1027,12 @@ class RecentSyncTab(QWidget):
         self._fit_inspector()
 
     def _toggle_details(self, visible: bool) -> None:
-        self._inspector.setVisible(visible)
+        if self._narrow:
+            self._narrow_details = visible
+        else:
+            self._wide_details = visible
         self._fit_inspector()
         self.refresh_theme_icons()
-        self.btn_details.setToolTip("隐藏媒体详情" if visible else "显示媒体详情")
 
     # ------------------------------------------------------------------ DB
     def _ensure_db(self) -> Database | None:
@@ -993,6 +1074,7 @@ class RecentSyncTab(QWidget):
 
     def _set_view_mode(self, mode: str) -> None:
         had_focus = self.stack.currentWidget().hasFocus()
+        anchor = self._visible_anchor()
         self._view_mode = "list" if mode == "list" else "grid"
         self.btn_view_grid.setChecked(self._view_mode == "grid")
         self.btn_view_list.setChecked(self._view_mode == "list")
@@ -1001,9 +1083,12 @@ class RecentSyncTab(QWidget):
             self.stack.setCurrentIndex(0 if self._view_mode == "grid" else 1)
             self._sync_selection_highlight(self._selected_idx)
             view = self.stack.currentWidget()
-            view.scrollTo(view.currentIndex())
             if had_focus:
                 view.setFocus()
+            # Current row and reading position can belong to different files.
+            # Setting the selection and focus first avoids Qt auto-scrolling
+            # the hidden row into view *after* we restore the reading position.
+            self._restore_position(anchor)
 
     def _clear_filters(self) -> None:
         self._keyword_timer.stop()
@@ -1117,9 +1202,11 @@ class RecentSyncTab(QWidget):
         self.cmb_fanclub.addItem("全部社区", None)
         for fid, name in sorted(seen.items(), key=lambda kv: kv[1].lower()):
             self.cmb_fanclub.addItem(name, fid)
+            self.cmb_fanclub.setItemData(self.cmb_fanclub.count() - 1, name, Qt.ToolTipRole)
         idx = self.cmb_fanclub.findData(cur) if cur is not None else 0
         self.cmb_fanclub.setCurrentIndex(idx if idx >= 0 else 0)
         self._fanclub_filter = self.cmb_fanclub.currentData()
+        self.cmb_fanclub.setToolTip(self.cmb_fanclub.currentText())
         self.cmb_fanclub.blockSignals(False)
 
     @Slot(int)
@@ -1252,7 +1339,7 @@ class RecentSyncTab(QWidget):
             return None
         index = view.currentIndex()
         if not view.visualRect(index).intersects(view.viewport().rect()):
-            index = view.indexAt(QPoint(1, 1))
+            index = view.indexAt(QPoint(0, 0))
         if not index.isValid() or index.row() >= len(self._filtered):
             return None
         media_id = self._filtered[index.row()].get("id")
@@ -1270,6 +1357,7 @@ class RecentSyncTab(QWidget):
     def _render_items(self, anchor: tuple[int, int] | None = None) -> None:
         self._thumb_loader.bump_generation()
         self._grid_items.clear()
+        self._position_by_id.clear()
         self._clear_preview()
 
         self.grid.blockSignals(True)
@@ -1321,7 +1409,7 @@ class RecentSyncTab(QWidget):
 
             self.tbl.setRowCount(len(self._filtered))
             # Preallocate rows once; avoid a table relayout per insert.
-            by_id = {}
+            by_id = self._position_by_id
             for idx, item in enumerate(self._filtered):
                 if item.get("id") is not None:
                     by_id[item["id"]] = idx
@@ -1412,13 +1500,25 @@ class RecentSyncTab(QWidget):
             idx = by_id.get(self._last_selected_id, 0)
             self._sync_selection_highlight(idx)
             self._select_index(idx)
-            view = self.stack.currentWidget()
-            if anchor and anchor[0] in by_id:
-                index = view.model().index(by_id[anchor[0]], 0)
-                bar = view.verticalScrollBar()
-                bar.setValue(bar.value() + view.visualRect(index).top() - anchor[1])
-            else:
-                view.scrollTo(view.currentIndex())
+            self._restore_position(anchor)
+
+    def _restore_position(self, anchor: tuple[int, int] | None) -> None:
+        by_id = self._position_by_id
+        view = self.stack.currentWidget()
+        if not anchor or anchor[0] not in by_id:
+            # Filtered-out anchor: use the surviving selection, else first item.
+            view.scrollTo(view.currentIndex())
+            return
+        index = view.model().index(by_id[anchor[0]], 0)
+        if view is self.grid:
+            self.grid.restore_anchor(index, anchor[1])
+        else:
+            # A partly visible grid row can have a larger negative offset than
+            # an entire table row. Keep at least the row itself in view.
+            rect = view.visualRect(index)
+            y = min(max(0, view.viewport().height() - rect.height()), anchor[1])
+            bar = view.verticalScrollBar()
+            bar.setValue(bar.value() + rect.top() - (y if y > -rect.height() else 0))
 
     def _sync_selection_highlight(self, idx: int) -> None:
         if idx < 0 or idx >= len(self._filtered):
@@ -1473,6 +1573,12 @@ class RecentSyncTab(QWidget):
                 pass
             self._movie = None
 
+    def _set_detail_items_visible(self, visible: bool) -> None:
+        if self._has_details != visible:
+            self._has_details = visible
+            for widget in self._detail_items:
+                widget.setVisible(visible)
+
     def _clear_preview(self) -> None:
         self._stop_movie()
         self._selected = None
@@ -1481,7 +1587,9 @@ class RecentSyncTab(QWidget):
         self._preview_raw = None
         self._preview_placeholder = None
         self.lbl_preview.set_raw_pixmap(None)
-        self.lbl_preview.setText("点击左侧媒体项目查看预览")
+        self.lbl_preview.setText("选择媒体后，在此查看预览")
+        if not self._filtered:
+            self._set_detail_items_visible(False)
         self.lbl_meta_title.setText("")
         self.lbl_meta_detail.setPlainText("")
         self.lbl_meta_detail.setToolTip("")
@@ -1522,6 +1630,7 @@ class RecentSyncTab(QWidget):
             self._clear_preview()
             return
         item = self._filtered[idx]
+        self._set_detail_items_visible(True)
         if item is not self._selected:
             self._preview_scroll.verticalScrollBar().setValue(0)
         self._selected = item
@@ -1582,6 +1691,9 @@ class RecentSyncTab(QWidget):
             self.lbl_meta_detail.setToolTip("")
         if item.get("error"):
             detail_lines.append(f"详情：{item.get('error')}")
+        self._notes_heading.setText("路径与错误" if abs_p and item.get("error") else
+                                    "错误详情" if item.get("error") else "本地路径")
+        self._notes_heading.setVisible(bool(detail_lines))
         self.lbl_meta_detail.setPlainText("\n".join(detail_lines))
 
         busy = self._retry_busy()
@@ -1623,7 +1735,6 @@ class RecentSyncTab(QWidget):
             movie.deleteLater()
 
         if is_image_path(abs_p) or is_video_path(abs_p):
-            self._show_placeholder("loading")
             cfg = getattr(self.owner, "cfg", None) or {}
             ffmpeg = find_ffmpeg(cfg)
             pkey = f"preview:{idx}"
@@ -1631,6 +1742,8 @@ class RecentSyncTab(QWidget):
             cached = self._thumb_loader.request(pkey, abs_p, _PREVIEW_SIZE, ffmpeg=ffmpeg)
             if cached is not None:
                 self._set_preview_pixmap(cached)
+            else:
+                self._show_placeholder("loading")
         else:
             ph_kind = "voice" if is_audio_path(abs_p) or kind_key == "voice" else "other"
             self._show_placeholder(ph_kind)
@@ -1764,7 +1877,11 @@ class RecentSyncTab(QWidget):
         act_copy_url = QAction("复制原始链接", menu)
         act_copy_url.setEnabled(bool(self._selected.get("url")))
         act_copy_url.triggered.connect(self._on_copy_url)
-        for a in (act_open, act_reveal, act_copy_path, act_copy_url):
+        act_copy_name = QAction("复制文件名", menu)
+        name = str(self._selected.get("_filename") or "")
+        act_copy_name.setEnabled(bool(name))
+        act_copy_name.triggered.connect(lambda: QGuiApplication.clipboard().setText(name))
+        for a in (act_open, act_reveal, act_copy_name, act_copy_path, act_copy_url):
             menu.addAction(a)
         try:
             menu.exec(global_pos)

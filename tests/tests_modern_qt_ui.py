@@ -80,6 +80,11 @@ class TestWorkspace(WorkspaceCase):
         w = self.win
         w._focus_tab("最近同步")
         t = w.recent_tab
+        self.settle()
+        self.assertFalse(t._inspector.isVisible())
+        t.btn_details.click()
+        self.settle()
+        self.assertTrue(t._inspector.isVisible())
         t._rows = [
             dict(id=i, _filename=f"{i}.png", _cat="fail", status="fail",
                  error="missing file " * 80, media_kind="image", _exists=False)

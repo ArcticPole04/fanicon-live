@@ -8,7 +8,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QEvent, QSize, Qt, QTimer, Slot
+from PySide6.QtCore import QEvent, QSignalBlocker, QSize, Qt, QTimer, Slot
 from PySide6.QtGui import QGuiApplication, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QPlainTextEdit,
     QProgressBar,
@@ -39,11 +40,12 @@ from fanicon_archive.client import ApiError, is_auth_error
 from fanicon_archive.config import load_config, save_config
 
 from .archive_tab import ArchiveTab
+from .brand import NavigationButton, VinylArt, album_mark
+from .motion import finish_motion
 from .config_bridge import apply_cfg_to_window, collect_cfg_from_window, collect_job_sync_flags
 from .icons import (
     apply_win_titlebar_theme,
     ensure_theme_icons,
-    make_brand_badge_pixmap,
     ui_icon,
 )
 from .live_tab import LiveTab
@@ -113,6 +115,7 @@ class MainWindow(QMainWindow):
         self.cfg_path = ensure_config_file(self.root)
         self.prefs = load_prefs(self.root)
         self.theme = str(self.prefs.get("theme") or "dark")
+        self.setProperty("reduceMotion", self.prefs.get("reduce_motion") is True)
         self.cfg: dict[str, Any] = {}
         self._worker: BaseWorker | None = None
         self._status_worker: BaseWorker | None = None
@@ -160,18 +163,31 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------------ theme
     def _sync_theme_buttons(self) -> None:
-        if hasattr(self, "btn_theme_dark"):
-            self.btn_theme_dark.setChecked(self.theme == "dark")
-            self.btn_theme_light.setChecked(self.theme == "light")
-            if hasattr(self, "lbl_theme"):
-                self.lbl_theme.setText("主题")
+        for theme, action in self._theme_actions.items():
+            action.setChecked(theme == self.theme)
+        if hasattr(self, "btn_set_dark"):
+            self.btn_set_dark.setChecked(self.theme == "dark")
+            self.btn_set_light.setChecked(self.theme == "light")
+
+    def _set_reduce_motion(self, reduced: bool) -> None:
+        self.setProperty("reduceMotion", reduced)
+        if reduced:
+            finish_motion(self)
+        for control in (self.chk_reduce_motion, self.act_reduce_motion):
+            with QSignalBlocker(control):
+                control.setChecked(reduced)
+        self.prefs["reduce_motion"] = reduced
+        save_prefs(self.root, {"reduce_motion": reduced})
 
     def _refresh_theme_icons(self) -> None:
-        dark = self.theme != "light"
         tok = tokens_for(self.theme)
         ic_sz = QSize(15, 15)
         if hasattr(self, "_lbl_brand_logo"):
-            self._lbl_brand_logo.setPixmap(make_brand_badge_pixmap(dark=dark, size=34))
+            self._lbl_brand_logo.setPixmap(album_mark(self.theme, 38))
+            self._album_logo.setPixmap(album_mark(self.theme, 64))
+            self._vinyl.update()
+        self.btn_account.setIcon(ui_icon("login", tok["ink_muted"], 16))
+        self.btn_appearance.setIcon(ui_icon("config", tok["ink_muted"], 16))
         if hasattr(self, "btn_login"):
             self.btn_login.setIcon(ui_icon("login", tok["ink_muted"], 15))
             self.btn_login.setIconSize(ic_sz)
@@ -210,6 +226,7 @@ class MainWindow(QMainWindow):
 
     def _apply_theme(self, theme: str, *, persist: bool = True) -> None:
         theme = "light" if str(theme).lower() == "light" else "dark"
+        finish_motion(self)
         self.theme = theme
         icons = ensure_theme_icons(self._icon_cache, theme=theme)
         ss = stylesheet_for(theme, icons)
@@ -263,72 +280,77 @@ class MainWindow(QMainWindow):
         ml.setContentsMargins(0, 0, 0, 0)
         ml.setSpacing(0)
 
-        # Shared commands stay reachable without changing pages or rebuilding controls.
+        # Keep the active task and daily command in the same place on every
+        # page. Full rescans and community selection belong to the Sync page.
         actions = QFrame()
         actions.setObjectName("CommandBar")
         command = QHBoxLayout(actions)
-        command.setContentsMargins(12, 6, 12, 6)
-        command.setSpacing(6)
-        self.btn_sync = QPushButton(" 增量同步")
-        self.btn_sync.setObjectName("PrimaryBtn")
-        self.btn_sync.clicked.connect(lambda: self.on_sync(full=False))
-        self.btn_sync_full = QPushButton(" 全量同步")
-        self.btn_sync_full.setToolTip("全量同步：按当前配置重新扫描所选范围")
-        self.btn_sync_full.clicked.connect(lambda: self.on_sync(full=True))
+        command.setContentsMargins(14, 6, 12, 6)
+        command.setSpacing(8)
+        heading = QVBoxLayout()
+        heading.setSpacing(1)
+        self._page_title = QLabel()
+        self._page_title.setObjectName("PageTitle")
+        self._page_hint = ElidedLabel()
+        self._page_hint.setObjectName("PageHint")
+        heading.addWidget(self._page_title)
+        heading.addWidget(self._page_hint)
+        command.addLayout(heading, 1)
+
+        self.lbl_busy = QLabel("● 就绪")
+        self.lbl_busy.setObjectName("StatusPill")
+        self.lbl_busy.setToolTip("当前后台任务状态，与账户登录状态无关")
         self.btn_stop = QPushButton(" 请求停止")
         self.btn_stop.setObjectName("DangerBtn")
         self.btn_stop.setEnabled(False)
         self.btn_stop.setToolTip("向当前任务请求停止，待后台收尾后恢复就绪")
         self.btn_stop.clicked.connect(self.on_stop)
-        self.btn_refresh_fc = QPushButton(" 拉取社区")
-        self.btn_refresh_fc.setToolTip("拉取社区列表")
-        self.btn_refresh_fc.clicked.connect(self.on_refresh_communities)
-        self.btn_login = QPushButton(" 登录 / 刷新会话")
-        self.btn_login.clicked.connect(lambda: self.on_login(force=False))
-        for btn in (self.btn_sync, self.btn_sync_full, self.btn_stop, self.btn_refresh_fc, self.btn_login):
-            if btn is self.btn_refresh_fc:
-                command.addStretch(1)
-                command.addWidget(self.lbl_session_pill)
-            if not btn.objectName():
-                btn.setObjectName("CommandBtn")
-            command.addWidget(btn)
-        command.addSpacing(4)
+        self.btn_sync = QPushButton(" 增量同步")
+        self.btn_sync.setObjectName("PrimaryBtn")
+        self.btn_sync.setToolTip("按「同步」页勾选的社区与内容拉取更新；全量重扫请到同步页")
+        self.btn_sync.clicked.connect(lambda: self.on_sync(full=False))
+        command.addWidget(self.lbl_busy, 0, Qt.AlignVCenter)
+        command.addWidget(self.btn_stop)
+        command.addWidget(self.btn_sync)
+        command.addSpacing(8)
+        command.addWidget(self.lbl_session_pill, 0, Qt.AlignVCenter)
 
-        self.lbl_theme = QLabel("主题")
-        self.lbl_theme.setVisible(False)
-        theme_seg = QFrame()
-        theme_seg.setObjectName("SegGroup")
-        theme_row = QHBoxLayout(theme_seg)
-        theme_row.setContentsMargins(2, 2, 2, 2)
-        theme_row.setSpacing(2)
-        self.btn_theme_dark = QPushButton("深色")
-        self.btn_theme_dark.setObjectName("PillBtn")
-        self.btn_theme_dark.setCheckable(True)
-        self.btn_theme_dark.clicked.connect(lambda: self._apply_theme("dark"))
-        self.btn_theme_light = QPushButton("浅色")
-        self.btn_theme_light.setObjectName("PillBtn")
-        self.btn_theme_light.setCheckable(True)
-        self.btn_theme_light.clicked.connect(lambda: self._apply_theme("light"))
-        theme_row.addWidget(self.btn_theme_dark)
-        theme_row.addWidget(self.btn_theme_light)
-        command.addWidget(theme_seg, 0, Qt.AlignVCenter)
+        self.btn_account = QPushButton(" 账户  ▾")
+        self.btn_account.setObjectName("CommandBtn")
+        self.btn_account.setToolTip("登录、刷新会话或查看归档概览")
+        self.btn_account.setAccessibleName("账户菜单")
+        account = QMenu(self.btn_account)
+        account.addAction("账号登录与会话管理", lambda: self._focus_tab("账号登录"))
+        self.act_login = account.addAction("登录 / 刷新会话")
+        self.act_login.triggered.connect(lambda: self.btn_login.click())
+        account.addSeparator()
+        account.addAction("账户与归档概览", self._show_overview)
+        self.btn_account.setMenu(account)
+        command.addWidget(self.btn_account)
+
+        self.btn_appearance = QPushButton(" 外观  ▾")
+        self.btn_appearance.setObjectName("CommandBtn")
+        self.btn_appearance.setToolTip("切换主题、减少动效或调整媒体密度")
+        self.btn_appearance.setAccessibleName("外观菜单")
+        appearance = QMenu(self.btn_appearance)
+        self._theme_actions = {}
+        for mode, title in (("dark", "深色主题"), ("light", "浅色主题")):
+            action = appearance.addAction(title)
+            action.setCheckable(True)
+            action.triggered.connect(lambda _checked, key=mode: self._apply_theme(key))
+            self._theme_actions[mode] = action
+        appearance.addSeparator()
+        self.act_reduce_motion = appearance.addAction("减少动效")
+        self.act_reduce_motion.setCheckable(True)
+        self.act_reduce_motion.setChecked(self.property("reduceMotion"))
+        self.act_reduce_motion.triggered.connect(self._set_reduce_motion)
+        appearance.addAction("外观与媒体密度…", self._show_appearance)
+        self.btn_appearance.setMenu(appearance)
+        command.addWidget(self.btn_appearance)
         ml.addWidget(actions)
-
         head_l = QVBoxLayout()
-        head_l.setContentsMargins(14, 4, 14, 0)
-        head_l.setSpacing(3)
-        head = QHBoxLayout()
-        head.setSpacing(12)
-        self._page_title = QLabel()
-        self._page_title.setObjectName("PageTitle")
-        self._page_hint = ElidedLabel()
-        self._page_hint.setObjectName("PageHint")
-        self.lbl_busy = QLabel("● 就绪")
-        self.lbl_busy.setObjectName("StatusPill")
-        head.addWidget(self._page_title)
-        head.addWidget(self._page_hint, 1)
-        head.addWidget(self.lbl_busy, 0, Qt.AlignVCenter)
-        head_l.addLayout(head)
+        head_l.setContentsMargins(14, 0, 14, 0)
+        head_l.setSpacing(0)
 
         prog_row = QVBoxLayout()
         prog_row.setSpacing(4)
@@ -372,7 +394,10 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self._build_settings_tab(), "设置")
         self.tabs.addTab(self._build_about_tab(), "关于")
         self._build_navigation()
+        self._sync_theme_buttons()
         self.recent_tab.restore_layout(state)
+        with QSignalBlocker(self.cmb_media_density):
+            self.cmb_media_density.setCurrentIndex(self.recent_tab.cmb_density.currentIndex())
         self.workspace_splitter = QSplitter(Qt.Vertical)
         self.workspace_splitter.setAccessibleName("工作区与运行日志高度")
         self.workspace_splitter.setChildrenCollapsible(False)
@@ -430,8 +455,7 @@ class MainWindow(QMainWindow):
     def _arrange_keyboard_order(self) -> None:
         buttons = [
             self.btn_nav_toggle, *self._nav.buttons(), *self._rail_links,
-            self.btn_sync, self.btn_sync_full, self.btn_stop, self.btn_refresh_fc,
-            self.btn_login, self.btn_theme_dark, self.btn_theme_light,
+            self.btn_stop, self.btn_sync, self.btn_account, self.btn_appearance,
         ]
         for first, second in zip(buttons, buttons[1:]):
             QWidget.setTabOrder(first, second)
@@ -556,12 +580,12 @@ class MainWindow(QMainWindow):
         self._nav = QButtonGroup(self)
         for i in range(self.tabs.count()):
             if i in (0, 4):
-                label = QLabel("工作区" if i == 0 else "管理")
+                label = QLabel("我的收藏" if i == 0 else "管理")
                 label.setObjectName("NavLabel")
                 self._rail_labels.append(label)
                 self._nav_layout.addWidget(label)
             title = self.tabs.tabText(i)
-            btn = QPushButton("  " + title)
+            btn = NavigationButton("  " + title, self)
             btn.setObjectName("NavItem")
             btn.setAccessibleName(title)
             btn.setCheckable(True)
@@ -622,11 +646,17 @@ class MainWindow(QMainWindow):
         brand.setContentsMargins(2, 0, 0, 0)
         brand.setSpacing(8)
         self._lbl_brand_logo = QLabel()
-        self._lbl_brand_logo.setFixedSize(34, 34)
+        self._lbl_brand_logo.setFixedSize(38, 38)
         brand.addWidget(self._lbl_brand_logo)
         title = QLabel("Fanicon Live")
         title.setObjectName("BrandTitle")
-        brand.addWidget(title, 1)
+        brand_text = QVBoxLayout()
+        brand_text.setSpacing(0)
+        brand_text.addWidget(title)
+        subtitle = QLabel("星光收藏馆")
+        subtitle.setObjectName("BrandSub")
+        brand_text.addWidget(subtitle)
+        brand.addLayout(brand_text, 1)
         brand_row.addWidget(self._brand, 1)
         self.btn_nav_toggle = QPushButton()
         self.btn_nav_toggle.setObjectName("RailToggle")
@@ -638,17 +668,36 @@ class MainWindow(QMainWindow):
         self._nav_layout = QVBoxLayout()
         self._nav_layout.setSpacing(2)
         side_l.addLayout(self._nav_layout)
-        side_l.addStretch(1)
+        self._vinyl = VinylArt(self)
+        side_l.addWidget(self._vinyl, 1)
 
         # One non-modal view, backed by the existing status workers and labels.
         # The rail and command bar do not own a copy of the account state.
         self._overview = QDialog(self)
         self._overview.setObjectName("ArchiveOverview")
         self._overview.setWindowTitle("账户与归档概览")
-        self._overview.setMinimumWidth(380)
+        self._overview.setMinimumWidth(448)
         overview = QVBoxLayout(self._overview)
         overview.setContentsMargins(16, 16, 16, 16)
         overview.setSpacing(12)
+        header = QFrame()
+        header.setObjectName("CollectionHeader")
+        header_row = QHBoxLayout(header)
+        header_row.setContentsMargins(18, 16, 18, 16)
+        header_row.setSpacing(16)
+        self._album_logo = QLabel()
+        self._album_logo.setFixedSize(64, 64)
+        header_row.addWidget(self._album_logo)
+        copy = QVBoxLayout()
+        copy.setSpacing(3)
+        overline = QLabel("FANICON LIVE   /   私人收藏")
+        overline.setObjectName("BrandSub")
+        copy.addWidget(overline)
+        name = QLabel("星光收藏馆")
+        name.setObjectName("CollectionTitle")
+        copy.addWidget(name)
+        header_row.addLayout(copy, 1)
+        overview.addWidget(header)
         badge = QFrame()
         badge.setObjectName("UserBadge")
         bl = QVBoxLayout(badge)
@@ -673,7 +722,6 @@ class MainWindow(QMainWindow):
         self.lbl_session.setWordWrap(True)
         bl.addWidget(self.lbl_user_meta)
         bl.addWidget(self.lbl_session)
-        overview.addWidget(badge)
 
         # Global actions live in the command bar; membership and state stay here.
         # Archive statistics card with recessed mini stat tiles
@@ -686,7 +734,7 @@ class MainWindow(QMainWindow):
 
         sh = QHBoxLayout()
         sh.setSpacing(6)
-        st_hdr = QLabel("归档统计")
+        st_hdr = QLabel("本地收藏")
         st_hdr.setObjectName("StatHeader")
         self._lbl_stats_icon = QLabel()
         self._lbl_stats_icon.setFixedSize(14, 14)
@@ -698,16 +746,16 @@ class MainWindow(QMainWindow):
         sg = QGridLayout()
         sg.setContentsMargins(0, 0, 0, 0)
         sg.setHorizontalSpacing(10)
-        sg.setVerticalSpacing(3)
+        sg.setVerticalSpacing(6)
         self.stat_labels: dict[str, QLabel] = {}
         for i, (key, title) in enumerate(
             [
                 ("fanclubs", "社区"),
                 ("cards", "帖子"),
                 ("messages", "消息"),
-                ("media_ok", "已下"),
+                ("media_ok", "已下载"),
                 ("live_mp4", "直播"),
-                ("media_pending", "待下"),
+                ("media_pending", "待下载"),
                 ("media_fail", "失败"),
                 ("media_skip", "跳过"),
             ]
@@ -742,10 +790,11 @@ class MainWindow(QMainWindow):
         self.lbl_next_auto_sync.setVisible(False)
         sv.addWidget(self.lbl_next_auto_sync)
         overview.addWidget(stats_box)
+        overview.addWidget(badge)
         close_overview = QPushButton("关闭")
         close_overview.clicked.connect(self._overview.close)
         overview.addWidget(close_overview, 0, Qt.AlignRight)
-        self.btn_overview = QPushButton("账户与归档概览")
+        self.btn_overview = QPushButton("收藏概览")
         self.btn_overview.setObjectName("SidebarLinkBtn")
         self.btn_overview.setAccessibleName("账户与归档概览")
         self.btn_overview.setToolTip("账户与归档概览 · 统计与自动同步")
@@ -776,6 +825,11 @@ class MainWindow(QMainWindow):
         self.btn_fix_live.clicked.connect(self.on_fix_live)
         scroll.setWidget(side)
         return scroll
+
+    def _show_appearance(self) -> None:
+        self._focus_tab("设置")
+        self.cmb_media_density.setFocus(Qt.ShortcutFocusReason)
+        self.settings_scroll.verticalScrollBar().setValue(0)
 
     def _show_overview(self) -> None:
         self._overview.showNormal()
@@ -1078,11 +1132,13 @@ class MainWindow(QMainWindow):
         self.progress.setVisible(busy)
         self.lbl_progress.setVisible(busy)
         if busy:
-            self.progress.setRange(0, 100)
+            # Until the worker supplies a percentage, the total is unknown.
+            self.progress.setRange(0, 0)
             self.progress.setValue(0)
             self.progress.setFormat("%p%")
             self.lbl_progress.setText(label or "处理中…")
         else:
+            self.progress.setRange(0, 100)
             self.progress.setValue(0)
             self.lbl_progress.setText("")
         self.lbl_busy.setText("● 进行中" if busy else "● 就绪")
@@ -1103,6 +1159,7 @@ class MainWindow(QMainWindow):
             self.btn_clear_session,
         ):
             b.setEnabled(not busy)
+        self.act_login.setEnabled(not busy)
         self.btn_stop.setEnabled(busy)
         tok = tokens_for(self.theme)
         self.btn_stop.setIcon(ui_icon("stop", tok["danger" if busy else "ink_dim"], 15))
@@ -1539,7 +1596,7 @@ class MainWindow(QMainWindow):
         fids = self._selected_fanclub_ids()
         if self.tbl.rowCount() == 0:
             QMessageBox.information(
-                self, "社区", "还没有社区列表，请先「拉取社区列表」。"
+                self, "社区", "还没有社区列表，请先到「同步」页拉取社区列表。"
             )
             return
         if not fids:

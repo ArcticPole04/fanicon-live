@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QSignalBlocker, Qt
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -23,15 +23,21 @@ from .widgets import make_card, make_hint, make_section_title, make_stepper
 
 
 def build_settings_tab(win) -> QWidget:
-    scroll = QScrollArea()
+    page = QWidget()
+    container = QVBoxLayout(page)
+    container.setContentsMargins(12, 8, 12, 0)
+    container.setSpacing(6)
+    scroll = win.settings_scroll = QScrollArea()
+    scroll.setAlignment(Qt.AlignHCenter | Qt.AlignTop)
     scroll.setWidgetResizable(True)
     scroll.setFrameShape(QFrame.NoFrame)
     scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
 
     inner = QWidget()
     inner.setObjectName("SettingsScrollInner")
+    inner.setMaximumWidth(800)
     lay = QVBoxLayout(inner)
-    lay.setContentsMargins(14, 16, 14, 20)
+    lay.setContentsMargins(0, 0, 0, 20)
     lay.setSpacing(16)
 
     # appearance
@@ -40,18 +46,55 @@ def build_settings_tab(win) -> QWidget:
     ct.setContentsMargins(18, 16, 18, 16)
     ct.setSpacing(12)
     ct.addWidget(make_section_title("外观"))
-    ct.addWidget(make_hint("主题保存在工具目录 gui_prefs.json，与账号配置分开。"))
+    ct.addWidget(make_hint("外观即时生效，与账户配置分开保存；网格密度与左侧导航宽度相互独立。"))
     thr = QHBoxLayout()
-    win.btn_set_dark = QPushButton("使用深色主题")
+    thr.setSpacing(8)
+    theme = QLabel("界面主题")
+    theme.setFixedWidth(92)
+    thr.addWidget(theme)
+    win.btn_set_dark = QPushButton("深色")
+    win.btn_set_dark.setCheckable(True)
     win.btn_set_dark.setObjectName("GhostBtn")
     win.btn_set_dark.clicked.connect(lambda: win._apply_theme("dark"))
-    win.btn_set_light = QPushButton("使用浅色主题")
+    win.btn_set_light = QPushButton("浅色")
+    win.btn_set_light.setCheckable(True)
     win.btn_set_light.setObjectName("GhostBtn")
     win.btn_set_light.clicked.connect(lambda: win._apply_theme("light"))
     thr.addWidget(win.btn_set_dark)
     thr.addWidget(win.btn_set_light)
     thr.addStretch(1)
     ct.addLayout(thr)
+    density = QHBoxLayout()
+    density.setSpacing(8)
+    label = QLabel("媒体网格密度")
+    label.setFixedWidth(92)
+    density.addWidget(label)
+    win.cmb_media_density = QComboBox()
+    win.cmb_media_density.setAccessibleName(label.text())
+    label.setBuddy(win.cmb_media_density)
+    win.cmb_media_density.setMinimumWidth(110)
+    source = win.recent_tab.cmb_density
+    for i in range(source.count()):
+        win.cmb_media_density.addItem(source.itemText(i), source.itemData(i))
+
+    def reflect_density(index: int) -> None:
+        with QSignalBlocker(win.cmb_media_density):
+            win.cmb_media_density.setCurrentIndex(index)
+
+    reflect_density(source.currentIndex())
+    source.currentIndexChanged.connect(reflect_density)
+    win.cmb_media_density.currentIndexChanged.connect(
+        lambda i: win.recent_tab.set_density(win.cmb_media_density.itemData(i))
+    )
+    density.addWidget(win.cmb_media_density)
+    density.addSpacing(16)
+    win.chk_reduce_motion = QCheckBox("减少动效")
+    win.chk_reduce_motion.setChecked(win.property("reduceMotion"))
+    win.chk_reduce_motion.setToolTip("立即完成装饰过渡，保留键盘焦点和所有操作反馈")
+    win.chk_reduce_motion.toggled.connect(win._set_reduce_motion)
+    density.addWidget(win.chk_reduce_motion)
+    density.addStretch(1)
+    ct.addLayout(density)
     lay.addWidget(card_t)
 
     # system tray
@@ -479,6 +522,21 @@ def build_settings_tab(win) -> QWidget:
 
     # actions
     act = QHBoxLayout()
+    # A fixed locator avoids scrolling the entire form to find Save or a section.
+    locator = QComboBox()
+    locator.setAccessibleName("跳转至设置分组")
+    locator.setPlaceholderText("跳转至分组…")
+    sections = [lay.itemAt(i).widget() for i in range(lay.count())]
+    for section in sections:
+        locator.addItem(section.findChild(QLabel, "SectionTitle").text())
+    locator.setCurrentIndex(-1)
+
+    def jump(index: int) -> None:
+        scroll.verticalScrollBar().setValue(sections[index].y())
+        locator.setCurrentIndex(-1)
+
+    locator.activated.connect(jump)
+    act.addWidget(locator)
     act.addStretch(1)
     win.btn_reload_cfg = QPushButton("从文件重新加载")
     win.btn_reload_cfg.setObjectName("GhostBtn")
@@ -488,8 +546,16 @@ def build_settings_tab(win) -> QWidget:
     win.btn_save_cfg.clicked.connect(win.on_save_settings)
     act.addWidget(win.btn_reload_cfg)
     act.addWidget(win.btn_save_cfg)
-    lay.addLayout(act)
-
+    bar = QWidget()
+    bar.setMaximumWidth(800)
+    bar.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+    act.setContentsMargins(0, 2, 0, 6)
+    bar.setLayout(act)
+    header = QHBoxLayout()
+    header.setContentsMargins(0, 0, 0, 0)
+    header.addWidget(bar)
+    container.addLayout(header)
     lay.addStretch(1)
     scroll.setWidget(inner)
-    return scroll
+    container.addWidget(scroll, 1)
+    return page

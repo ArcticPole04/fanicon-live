@@ -16,10 +16,25 @@ METRICS = {
 
 TOKENS: dict[str, dict[str, str]] = {
     "dark": {
-        "canvas": "#0E1119",
+        "canvas": "#11131B",
+        "rail_start": "#302440",
+        "rail_mid": "#1B2033",
+        "rail_end": "#173039",
+        "brand_first": "#9575ED",
+        "brand_mid": "#DAA6E8",
+        "brand_last": "#66BFD0",
+        "sleeve": "#221934",
+        "main_start": "#7B4EC9",
+        "main_end": "#555ECA",
+        "hot_start": "#8457CE",
+        "hot_end": "#5A63CC",
+        "down_start": "#6352B5",
+        "down_end": "#5556A4",
+        "primary_edge": "#937CE6",
+        "log_ink": "#D6DBE5",
         "rail": "#151927",
         "stage": "#181D29",
-        "card": "#1C2230",
+        "card": "#191D2A",
         "tile": "#12151D",
         "hover": "#272E40",
         "pressed": "#343B52",
@@ -81,7 +96,22 @@ TOKENS: dict[str, dict[str, str]] = {
         "progress": "#9C97FF",
     },
     "light": {
-        "canvas": "#FAFBFF",
+        "canvas": "#F7F7FB",
+        "rail_start": "#F1EAFB",
+        "rail_mid": "#EDF1FA",
+        "rail_end": "#E8F3F4",
+        "brand_first": "#5643AC",
+        "brand_mid": "#95509E",
+        "brand_last": "#317887",
+        "sleeve": "#F9F7FF",
+        "main_start": "#7448D1",
+        "main_end": "#5357B7",
+        "hot_start": "#785ACC",
+        "hot_end": "#5A63CC",
+        "down_start": "#6352B5",
+        "down_end": "#5556A4",
+        "primary_edge": "#6156BC",
+        "log_ink": "#D6DBE5",
         "rail": "#EEF1F8",
         "stage": "#EFF3FA",
         "card": "#FFFFFF",
@@ -96,7 +126,7 @@ TOKENS: dict[str, dict[str, str]] = {
         "log_head_bg": "#191B24",
         "border": "#D9DCE8",
         "input_border": "#707D99",
-        "primary_focus": "#080A12",
+        "primary_focus": "#04040A",
         "border_hover": "#505C7D",
         "border_subtle": "#E4E6F0",
         "disabled_border": "#E4E5EE",
@@ -185,7 +215,8 @@ QFrame#MainPane {
     border: none;
 }
 #SidebarScroll, #Sidebar {
-    background-color: {rail};
+    background: qlineargradient(x1:0,y1:0,x2:0.2,y2:1,
+        stop:0 {rail_start}, stop:0.54 {rail_mid}, stop:1 {rail_end});
     border: none;
 }
 QPushButton#RailToggle {
@@ -211,7 +242,7 @@ QPushButton#RailToggle:pressed {
 }
 QPushButton#NavItem[compact="true"], QPushButton#SidebarLinkBtn[compact="true"] {
     text-align: center;
-    padding: 7px 1px;
+    padding: 6px 0px 6px 4px;
     font-size: {type_small};
 }
 #NavLabel {
@@ -222,9 +253,9 @@ QPushButton#NavItem[compact="true"], QPushButton#SidebarLinkBtn[compact="true"] 
 }
 QPushButton#NavItem {
     text-align: left;
-    padding: 7px 10px;
-    min-height: 20px;
-    border: 1px solid transparent;
+    padding: 6px 11px;
+    min-height: 21px;
+    border: 2px solid transparent;
     border-radius: {radius_control};
     color: {ink_muted};
     background: transparent;
@@ -237,15 +268,45 @@ QPushButton#NavItem:checked {
     color: {ink};
     font-weight: 600;
     background: {seg_active_bg};
-    border-left: 3px solid {seg_active_border};
+
 }
 QPushButton#NavItem:pressed {
     background: {accent_soft_hover};
+}
+#CollectionHeader {
+    border: none;
+    background: qlineargradient(x1:0,y1:0,x2:1,y2:0.45,
+        stop:0 {rail_start}, stop:0.63 {rail_mid}, stop:1 {rail_end});
+    border-radius: {radius_panel};
+}
+#CollectionTitle {
+    font-size: {type_heading};
+    font-weight: 700;
+    color: {ink};
+}
+#BrandSub {
+    font-weight: 500;
+}
+#ArchiveOverview #StatValue {
+    font-size: {type_section};
+}
+#StepNumber {
+    background: {seg_active_bg};
+    color: {seg_active_fg};
+    font-size: {type_small};
+    font-weight: 600;
+    border-radius: 6px;
+    padding: 2px 6px;
 }
 #CommandBar {
     background: {canvas};
     border-bottom: 1px solid {border_subtle};
 
+}
+#CommandBar QPushButton#CommandBtn::menu-indicator {
+    width: 0px;
+    height: 0px;
+    image: none;
 }
 #CommandBar QPushButton#CommandBtn {
     color: {ink_muted};
@@ -518,21 +579,22 @@ QPushButton:disabled, QPushButton#GhostBtn:disabled, QPushButton#PillBtn:disable
 }
 
 QPushButton#PrimaryBtn {
-    background-color: {accent};
-    border: 1px solid {accent};
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0.75, stop:0 {main_start}, stop:1 {main_end});
+    border: 2px solid {primary_edge};
+    padding: 3px 8px;
     color: {ink_on_accent};
     font-weight: 600;
 }
 QPushButton#PrimaryBtn:hover {
-    background-color: {accent_hover};
-    border-color: {accent_hover};
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0.75, stop:0 {hot_start}, stop:1 {hot_end});
+    border-color: {primary_edge};
 }
 QPushButton#PrimaryBtn:pressed {
-    background-color: {accent_pressed};
-    border-color: {accent_pressed};
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0.75, stop:0 {down_start}, stop:1 {down_end});
+    border-color: {primary_edge};
 }
 QPushButton#PrimaryBtn:disabled {
-    background-color: {accent_disabled_bg};
+    background: {accent_disabled_bg};
     border-color: {accent_disabled_bg};
     color: {accent_disabled_fg};
 }
@@ -893,7 +955,7 @@ QDialog#ImageLightbox {
 #LightboxInfo {
     font-family: "Cascadia Mono", "Segoe UI", "Microsoft YaHei UI", sans-serif;
     font-size: {type_small};
-    color: #D6DBE5;
+    color: {log_ink};
 }
 QListWidget#ProbeTargets {
     background: {card};
@@ -1091,7 +1153,7 @@ QPushButton#LogToggle:pressed {
 }
 #LogView {
     background-color: {log_bg};
-    color: #D6DBE5;
+    color: {log_ink};
     border: none;
     border-radius: 0px;
     font-family: "Cascadia Mono", "Consolas", "Microsoft YaHei UI", monospace;
@@ -1110,8 +1172,12 @@ QPushButton#LogToggle:focus, #SegGroup QPushButton#PillBtn:focus,
     border-color: {focus_ring};
     border-style: dashed;
 }
-QPushButton#PrimaryBtn:focus {
-    border: 1px dashed {primary_focus};
+QPushButton#PrimaryBtn:focus, QPushButton#PrimaryBtn:focus:pressed,
+QPushButton#PrimaryBtn:focus:hover {
+    border: 2px solid {primary_focus};
+}
+QPushButton#NavItem:focus, QPushButton#NavItem:focus:checked {
+    border: 2px solid {focus_ring};
 }
 QTableWidget::item:focus, QListWidget#ProbeTargets::item:focus {
     border-bottom: 2px solid {focus_ring};
