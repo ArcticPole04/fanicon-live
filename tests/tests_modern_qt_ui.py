@@ -17,6 +17,7 @@ from PySide6.QtWidgets import QApplication, QFrame
 import gui.main_window as mw
 from gui.fluent_styles import tokens_for
 from gui.live_tab import _LiveProbeConfirmDialog
+from gui.motion import finish_motion
 
 
 class WorkspaceCase(unittest.TestCase):
@@ -109,12 +110,15 @@ class TestWorkspace(WorkspaceCase):
             self.assertEqual(t.tbl.currentRow(), 12)
             t.btn_view_grid.click()
             t.btn_details.click()
+            finish_motion(w)
             self.settle()
             self.assertFalse(t._inspector.isVisible())
             width = t.grid.viewport().width()
             t.btn_details.click()
+            finish_motion(w)
             self.settle()
-            self.assertLess(t.grid.viewport().width(), width)
+            self.assertTrue(t._drawer.isVisible())
+            self.assertEqual(t.grid.viewport().width(), width)
             for theme in ("light", "dark"):
                 w._apply_theme(theme, persist=False)
                 self.settle()

@@ -22,7 +22,6 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSizePolicy,
-    QSplitter,
     QStackedWidget,
     QTableWidget,
     QTableWidgetItem,
@@ -35,6 +34,7 @@ from fanicon_archive.search import SearchHit, SearchQuery
 
 from .doctor_panel import DoctorPanel
 from .widgets import (
+    PanelSplitter,
     make_card,
     make_hint,
     make_section_title,
@@ -253,8 +253,9 @@ class ArchiveTab(QWidget):
         self.lbl_search_meta.setWordWrap(True)
         cs.addWidget(self.lbl_search_meta)
 
-        splitter = QSplitter(Qt.Horizontal)
-        splitter.setHandleWidth(6)
+        splitter = PanelSplitter(Qt.Horizontal, "检索结果与正文详情")
+        splitter.setChildrenCollapsible(True)
+        splitter.resetRequested.connect(lambda: splitter.setSizes([600, 400]))
         splitter.setMinimumHeight(180)
 
         self.tbl_results = QTableWidget(0, 5)

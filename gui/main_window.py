@@ -28,7 +28,6 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSizePolicy,
-    QSplitter,
     QStatusBar,
     QTableWidgetItem,
     QTabWidget,
@@ -69,7 +68,7 @@ from .workers import retain_orphan_worker
 from .tabs_settings import build_settings_tab
 from .tabs_sync import build_sync_tab
 from .tray import TrayController, make_app_icon
-from .widgets import ElidedLabel, open_path as _open_path
+from .widgets import ElidedLabel, PanelButton, PanelSplitter, open_path as _open_path
 from .workers import (
     BaseWorker,
     CommunitiesWorker,
@@ -266,10 +265,10 @@ class MainWindow(QMainWindow):
         self._log_height = self._layout_extent(state.get("log_height"), 160, 88, 480)
         self._log_collapsed = state.get("log_collapsed") is not False
         self._unread_errors = self._unread_warnings = 0
-        self._rail_splitter = QSplitter(Qt.Horizontal)
-        self._rail_splitter.setChildrenCollapsible(False)
-        self._rail_splitter.setHandleWidth(5)
-        self._rail_splitter.setAccessibleName("导航栏宽度")
+        self._rail_splitter = PanelSplitter(Qt.Horizontal, "导航栏宽度")
+        self._rail_splitter.resetRequested.connect(self._reset_nav_width)
+        self._nav_ramp = None
+        self._last_client_width = self.width()
         self._sidebar = self._build_sidebar()
         self._rail_splitter.addWidget(self._sidebar)
         outer.addWidget(self._rail_splitter)
@@ -398,10 +397,8 @@ class MainWindow(QMainWindow):
         self.recent_tab.restore_layout(state)
         with QSignalBlocker(self.cmb_media_density):
             self.cmb_media_density.setCurrentIndex(self.recent_tab.cmb_density.currentIndex())
-        self.workspace_splitter = QSplitter(Qt.Vertical)
-        self.workspace_splitter.setAccessibleName("工作区与运行日志高度")
-        self.workspace_splitter.setChildrenCollapsible(False)
-        self.workspace_splitter.setHandleWidth(5)
+        self.workspace_splitter = PanelSplitter(Qt.Vertical, "工作区与运行日志高度")
+        self.workspace_splitter.resetRequested.connect(self._reset_log_height)
         self.workspace_splitter.addWidget(self.tabs)
         # A restored window may still have its constructor size at showEvent.
         # Coalesce child resizes (including progress visibility changes) and
@@ -435,7 +432,7 @@ class MainWindow(QMainWindow):
 
         status = QStatusBar()
         self.setStatusBar(status)
-        self.btn_toggle_log = QPushButton()
+        self.btn_toggle_log = PanelButton()
         self.btn_toggle_log.setObjectName("LogToggle")
         self.btn_toggle_log.clicked.connect(self._toggle_log_panel)
         self.btn_clear_log = QPushButton("清空日志")
@@ -484,6 +481,20 @@ class MainWindow(QMainWindow):
     def _remember_nav_width(self, _pos: int, _index: int) -> None:
         if not self._nav_compact:
             self._nav_width = self._sidebar.width()
+            self._nav_ramp = None
+
+    def _set_rail_width(self, width: int) -> None:
+        room = self._rail_splitter.width() - self._rail_splitter.handleWidth()
+        self._rail_splitter.setSizes([width, max(1, room - width)])
+
+    def _reset_nav_width(self) -> None:
+        self._nav_width = 204
+        self._nav_ramp = None
+        self._set_rail_width(self._nav_width)
+
+    def _reset_log_height(self) -> None:
+        self._log_height = 160
+        self._resize_log_panel()
 
     def _toggle_log_panel(self) -> None:
         self._log_collapsed = not self._log_collapsed
@@ -531,25 +542,51 @@ class MainWindow(QMainWindow):
         limit = max(88, min(480, int(height * 0.35)))
         self._log_wrap.setMaximumHeight(limit)
         wanted = min(limit, self._log_height)
-        self.workspace_splitter.setSizes([max(1, height - wanted), wanted])
+        if self._log_wrap.height() != wanted:
+            self.workspace_splitter.setSizes([max(1, height - wanted), wanted])
 
     def _toggle_navigation(self) -> None:
         self._nav_preference = not self._nav_compact
         self._apply_navigation_size(manual=True)
 
     def _apply_navigation_size(self, *, manual: bool = False) -> None:
-        narrow = self.width() < 1160
+        # Automatic expansion spends only spare width, never a gallery column.
+        # Keep a separate, smaller exit budget so +/-1 DIP cannot toggle a rail.
+        previous = self._last_client_width
+        self._last_client_width = self.width()
+        space = self.width() - self._rail_splitter.handleWidth()
+        page = self.recent_tab
+        budget = page.navigation_budget()
+        narrow = space - self._nav_width < budget
         if manual or not narrow:
             self._narrow_expanded = narrow and not self._nav_preference
         compact = self._nav_preference or (narrow and not self._narrow_expanded)
+        width = self._nav_width
+        if self._nav_compact and not compact and not manual:
+            # Test even the smallest usable full rail: a saved 260 DIP rail
+            # exceeds one compact cell. Restore its remainder as space grows.
+            old_page = min(previous, self.width()) - self._rail_splitter.handleWidth() - 64
+            cols = page.columns_for_page(old_page)
+            if space - width < budget + 32 or page.columns_for_page(space - 192) < cols:
+                return
+            if page.columns_for_page(space - width) < cols:
+                width = 192
+                self._nav_ramp = self.width() - width
         if self._nav_compact == compact:
+            if not compact and self._nav_ramp is not None and self.width() > previous:
+                width = min(self._nav_width, self.width() - self._nav_ramp)
+                if width > self._sidebar.width():
+                    self._set_rail_width(width)
+                if width == self._nav_width:
+                    self._nav_ramp = None
             return
+        if manual or compact:
+            self._nav_ramp = None
         self._nav_compact = compact
         rail = self._sidebar
         rail.setMinimumWidth(64 if compact else 192)
         rail.setMaximumWidth(64 if compact else 260)
-        width = 64 if compact else self._nav_width
-        self._rail_splitter.setSizes([width, max(1, self.width() - width - 5)])
+        self._set_rail_width(64 if compact else width)
         self._rail_splitter.handle(1).setEnabled(not compact)
         self._brand.setVisible(not compact)
         for label in self._rail_labels:
@@ -658,7 +695,7 @@ class MainWindow(QMainWindow):
         brand_text.addWidget(subtitle)
         brand.addLayout(brand_text, 1)
         brand_row.addWidget(self._brand, 1)
-        self.btn_nav_toggle = QPushButton()
+        self.btn_nav_toggle = PanelButton()
         self.btn_nav_toggle.setObjectName("RailToggle")
         self.btn_nav_toggle.clicked.connect(self._toggle_navigation)
         brand_row.addWidget(self.btn_nav_toggle)

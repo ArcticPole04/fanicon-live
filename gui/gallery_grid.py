@@ -12,7 +12,7 @@ DENSITIES = {"compact": 160, "standard": 190, "large": 260}
 _GUTTER = 8  # The gallery delegate paints 4 DIP inside each edge.
 
 
-def _cell_size(viewport_width: int, target: int = DENSITIES["standard"]) -> QSize:
+def column_count(viewport_width: int, target: int) -> int:
     # IconMode can wrap a cell that touches the exact right boundary. Leave a
     # single logical pixel, then divide the rest; never multiply by screen DPR.
     usable = max(1, viewport_width - 1)
@@ -22,7 +22,11 @@ def _cell_size(viewport_width: int, target: int = DENSITIES["standard"]) -> QSiz
     # Keep the compact caption legible even near a column transition.
     if target == DENSITIES["compact"]:
         columns = min(columns, max(1, usable // 138))
-    width = usable // columns
+    return columns
+
+
+def _cell_size(viewport_width: int, target: int = DENSITIES["standard"]) -> QSize:
+    width = max(1, viewport_width - 1) // column_count(viewport_width, target)
     return QSize(width, round((width - _GUTTER) * 9 / 16) + CAPTION_HEIGHT + _GUTTER)
 
 
@@ -40,7 +44,10 @@ class GalleryGrid(QListWidget):
         self._resize_timer.timeout.connect(self._fit_cells)
         self.setViewMode(QListWidget.IconMode)
         self.setMovement(QListWidget.Static)
-        self.setResizeMode(QListWidget.Adjust)
+        # Adjust wraps the OLD size before the coalesced fit, briefly losing
+        # a column on every shrink. Own the one grid layout per visible size.
+        self.setResizeMode(QListWidget.Fixed)
+        self._columns = 0
         self.setWrapping(True)
         self.setUniformItemSizes(True)
         self.setSpacing(0)
@@ -99,6 +106,14 @@ class GalleryGrid(QListWidget):
             self._queue_reflow(QRect(QPoint(0, 0), event.oldSize()))
         super().resizeEvent(event)
 
+    def paintEvent(self, event) -> None:  # noqa: N802
+        # Windows may paint synchronously inside WM_SIZING, before Qt timers.
+        # Fit to the most recent viewport before that paint, not one frame later.
+        if self._resize_timer.isActive():
+            self._resize_timer.stop()
+            self._fit_cells()
+        super().paintEvent(event)
+
     def _queue_reflow(self, old_view: QRect) -> None:
         if self._resize_timer.isActive():
             return
@@ -133,9 +148,14 @@ class GalleryGrid(QListWidget):
         # A stylesheet with asymmetric padding can make Qt's icon layout
         # narrower than the viewport visible to the user.
         available = min(self.viewport().width(), self.maximumViewportSize().width())
-        size = _cell_size(available, DENSITIES[self._density])
+        target = DENSITIES[self._density]
+        size = _cell_size(available, target)
+        columns = column_count(available, target)
         if size != self.gridSize():
             self.setGridSize(size)
+        elif self._columns != columns:
+            self.doItemsLayout()
+        self._columns = columns
         # Even if cell size is unchanged, e.g. 570 -> 760 DIP, the number
         # of columns and therefore the selected item's row may have changed.
         current = self.currentIndex()

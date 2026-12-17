@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QFont, QFontMetrics, QPainter, QPalette, QColor
 from PySide6.QtWidgets import (
     QAbstractSpinBox,
@@ -16,6 +16,8 @@ from PySide6.QtWidgets import (
     QLabel,
     QPushButton,
     QSpinBox,
+    QSplitter,
+    QSplitterHandle,
     QStyledItemDelegate,
     QSizePolicy,
     QWidget,
@@ -23,7 +25,115 @@ from PySide6.QtWidgets import (
 
 
 from .icons import ui_icon
+from .motion import Motion
 from .styles import tokens_for
+
+
+class _PanelHandle(QSplitterHandle):
+    """Native tracking and hit testing; paint a slim, theme-safe grip."""
+
+    def __init__(self, splitter: QSplitter) -> None:
+        super().__init__(splitter.orientation(), splitter)
+        self._drag = False
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.setContextMenuPolicy(Qt.ActionsContextMenu)
+        self.setToolTip("拖动调整 · 方向键微调 · 双击或 Home 恢复默认 · 右键更多")
+        self.setAccessibleName(splitter.accessibleName() + "调节柄")
+        horizontal = self.orientation() == Qt.Horizontal
+        for label, delta in (("向左" if horizontal else "向上", -16),
+                             ("向右" if horizontal else "向下", 16), ("恢复默认尺寸", 0)):
+            self.addAction(label, lambda checked=False, step=delta: self._adjust(step))
+
+    def _adjust(self, delta: int) -> None:
+        if not delta:
+            self.splitter().resetRequested.emit()
+        else:
+            self.moveSplitter(self.splitter().sizes()[0] + delta)
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802
+        minus, plus = ((Qt.Key_Left, Qt.Key_Right) if self.orientation() == Qt.Horizontal
+                       else (Qt.Key_Up, Qt.Key_Down))
+        if event.key() in (minus, plus, Qt.Key_Home):
+            self._adjust({minus: -16, plus: 16}.get(event.key(), 0))
+            event.accept()
+        else:
+            super().keyPressEvent(event)
+
+    def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.LeftButton:
+            self._adjust(0)
+        else:
+            super().mouseDoubleClickEvent(event)
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        self._drag = event.button() == Qt.LeftButton
+        self.update()
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        self._drag = False
+        self.update()
+        super().mouseReleaseEvent(event)
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        colors = tokens_for(getattr(self.window(), "theme", "dark"))
+        active = self.isEnabled() and (self.underMouse() or self.hasFocus() or self._drag)
+        with QPainter(self) as painter:
+            painter.fillRect(self.rect(), QColor(colors["stage"]))
+            if not self.isEnabled():
+                return
+            across = self.orientation() == Qt.Horizontal
+            span = self.height() if across else self.width()
+            if not across:
+                painter.rotate(90)
+                painter.translate(0, -self.height())
+            x = (self.width() if across else self.height()) // 2
+            line = "accent" if self._drag else "accent_border" if active else "border"
+            painter.fillRect(x - 1, 0, 2 if active else 1, span, QColor(colors[line]))
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor(colors["accent" if active else "scroll_thumb"]))
+            painter.drawRoundedRect(x - 2, span // 2 - 18, 4, 36, 2, 2)
+
+
+class PanelSplitter(QSplitter):
+    resetRequested = Signal()
+
+    def __init__(self, orientation, label: str) -> None:
+        super().__init__(orientation)
+        self.setAccessibleName(label)
+        self.setChildrenCollapsible(False)
+        self.setHandleWidth(8)
+        self.setOpaqueResize(True)
+
+    def createHandle(self):  # noqa: N802
+        return _PanelHandle(self)
+
+
+class PanelButton(QPushButton):
+    """A local accent on panel commands; geometry changes only once."""
+
+    def __init__(self, text: str = "") -> None:
+        super().__init__(text)
+        self._progress = 1.0
+        self._motion = Motion(self, "panel", self._step)
+        self.clicked.connect(self._motion.play)
+
+    def _step(self, progress: float) -> None:
+        self._progress = progress
+        self.update()
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        super().paintEvent(event)
+        if self._progress < 1.0:
+            colors = tokens_for(getattr(self.window(), "theme", "dark"))
+            accent = QColor(colors["accent_border"])
+            accent.setAlphaF(1 - self._progress)
+            with QPainter(self) as painter:
+                painter.setRenderHint(QPainter.Antialiasing)
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(accent)
+                width = round((self.width() - 8) * (0.4 + 0.6 * self._progress))
+                painter.drawRoundedRect((self.width() - width) // 2, self.height() - 5, width, 3, 1, 1)
 
 
 class ElidedLabel(QLabel):

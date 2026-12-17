@@ -15,6 +15,7 @@ from PySide6.QtWidgets import QApplication, QMenu, QVBoxLayout, QWidget
 
 from gui import recent_tab as recent
 from gui.styles import stylesheet_for
+from gui.motion import finish_motion
 
 
 def _row(mid, status="ok", kind="image"):
@@ -239,8 +240,10 @@ class TestRecentRefinement(unittest.TestCase):
         t.btn_details.click()
         self.settle()
         self.assertTrue(t._inspector.isVisible())
-        self.assertLess(t._inspector.width(), width)
+        finish_motion(self.win)
+        self.assertEqual(t._drawer.geometry(), t.splitter.geometry())
         self.assertGreaterEqual(t._inspector.width(), 260)
+        self.assertEqual(t.layout_state()["preview_width"], width)
         self.win.resize(1100, 630)
         self.settle()
         self.assertEqual(t._inspector.width(), width)

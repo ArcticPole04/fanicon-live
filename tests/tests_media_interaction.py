@@ -7,7 +7,7 @@ from unittest.mock import patch
 from PySide6.QtCore import QAbstractAnimation, QPoint, Qt
 from PySide6.QtGui import QImage, QMovie, QPixmap, QRegion
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QStyle, QStyleOptionComboBox
+from PySide6.QtWidgets import QApplication, QStyle, QStyleOptionComboBox
 
 from gui.lightbox import ImageLightboxDialog
 from gui.motion import Motion, finish_motion
@@ -89,7 +89,8 @@ class TestMediaInteraction(WorkspaceCase):
         t.btn_details.click()
         self.settle()
         self.assertTrue(t._inspector.isVisible())
-        self.assertLess(t.grid.viewport().width(), width)
+        self.assertTrue(t._drawer.isVisible())
+        self.assertEqual(t.grid.viewport().width(), width)
         t.btn_details.click()
         w.resize(1536, 960)
         self.settle()
@@ -122,6 +123,7 @@ class TestMediaInteraction(WorkspaceCase):
         portrait = QPixmap(180, 580)
         portrait.fill(Qt.blue)
         t._set_preview_pixmap(portrait)
+        finish_motion(w)
         self.settle()
         self.assertTrue(w.log_view.isVisible() and t._inspector.isVisible())
         self.assertEqual(t.lbl_meta_title.toolTip(), name)
@@ -166,6 +168,138 @@ class TestMediaInteraction(WorkspaceCase):
         self.assertIsNone(t._movie)
         self.assertIsNone(t.lbl_preview.movie())
         path.rename(path.with_name("released.gif"))
+
+    def test_drawer_is_a_temporary_view_not_a_second_selection(self):
+        w, t = self.win, self.tab
+        QApplication.setActiveWindow(w)  # WA_DontShowOnScreen fixture has no active Qt window
+        t.btn_details.click()  # hidden wide preference
+        t.grid.setCurrentRow(0)
+        bar = t.grid.verticalScrollBar()
+        bar.setValue(bar.maximum() // 2 + 36)
+        self.settle()
+        anchor = t.grid.itemAt(QPoint(1, 1))
+        w.resize(1000, 680)
+        self.settle()
+        t.btn_details.setFocus()
+        size = t.grid.viewport().size()
+        selected = t.grid.currentItem()
+        requests = t._thumb_loader.request.call_count
+        inspector = t._inspector
+        self.assertFalse(inspector.isVisible())
+        with patch("gui.motion.system_motion_enabled", return_value=True):
+            QTest.keyClick(t.btn_details, Qt.Key_Space)
+            t._drawer_motion.setCurrentTime(60)
+            self.assertTrue(0 < t._slide < 1)
+            t.btn_drawer_close.click()
+            t.btn_details.click()
+            finish_motion(w)
+        self.settle()
+        self.assertTrue(t._full and t.btn_drawer_close.isVisible())
+        self.assertEqual(size, t.grid.viewport().size())
+        self.assertIs(t._drawer_scroll.widget(), inspector)
+        self.assertEqual(t._drawer.geometry(), t.splitter.geometry())
+        self.assertTrue(t.btn_drawer_close.hasFocus())
+        w._set_busy(True, "离线演示")
+        w.btn_stop.setFocus()
+        QTest.keyClick(w.btn_stop, Qt.Key_Escape)
+        finish_motion(w)
+        w._set_busy(False)
+        self.assertFalse(t._drawer_open)
+        t.btn_details.click()
+        finish_motion(w)
+        w.resize(1080, 740)
+        self.settle()
+        self.assertLess(t._drawer.width(), t.splitter.width())
+        self.assertTrue(t.stack.isEnabled())
+        w.resize(1536, 960)
+        self.settle()
+        self.assertTrue(t._inspector.isVisible())
+        self.assertTrue(t.layout_state()["preview_hidden"])
+        QTest.keyClick(t.btn_drawer_close, Qt.Key_Escape)
+        finish_motion(w)
+        self.settle()
+        self.assertTrue(t.btn_details.hasFocus())
+        self.assertFalse(t._inspector.isVisible())
+        self.assertIs(t.grid.currentItem(), selected)
+        self.assertTrue(t.grid.visualItemRect(anchor).intersects(t.grid.viewport().rect()))
+        self.assertEqual(t._thumb_loader.request.call_count, requests)
+        self.assertEqual(t._selected["id"], 1)
+
+    def test_explicit_dock_migrates_and_reduced_motion_closes_immediately(self):
+        w, t = self.win, self.tab
+        t.btn_details.click()
+        t.btn_details.click()
+        t.btn_open_file.setFocus()
+        w.resize(1000, 680)
+        self.settle()
+        self.assertTrue(t._drawer_open and t._inspector.isVisible())
+        w._set_reduce_motion(True)
+        t.btn_drawer_close.click()
+        self.assertFalse(t._drawer.isVisible())
+        self.assertEqual(t._slide, 0)
+        t.btn_details.click()
+        self.assertEqual(t._slide, 1)
+        self.assertTrue(t.btn_drawer_close.isVisible())
+        w.resize(1536, 960)
+        self.settle()
+        self.assertFalse(t._drawer.isVisible())
+        self.assertTrue(t._inspector.isVisible())
+        self.assertEqual(t._inspector.width(), t.layout_state()["preview_width"])
+
+    def test_splitters_keyboard_menu_and_double_click_restore_only_own_panel(self):
+        w, t = self.win, self.tab
+        w.btn_toggle_log.click()
+        self.settle()
+        for split, panel, default, key in (
+            (w._rail_splitter, w._sidebar, 204, Qt.Key_Right),
+            (t.splitter, t._inspector, 312, Qt.Key_Left),
+            (w.workspace_splitter, w._log_wrap, 160, Qt.Key_Down),
+        ):
+            handle = split.handle(1)
+            dimension = panel.width if split.orientation() == Qt.Horizontal else panel.height
+            self.assertTrue(split.opaqueResize())
+            self.assertEqual(dimension(), default)
+            handle.setFocus()
+            QTest.keyClick(handle, key)
+            self.settle()
+            self.assertNotEqual(dimension(), default)
+            QTest.keyClick(handle, Qt.Key_Home)
+            self.settle()
+            self.assertEqual(dimension(), default)
+            handle.actions()[0 if split is t.splitter else 1].trigger()
+            self.settle()
+            self.assertNotEqual(dimension(), default)
+            QTest.mouseDClick(handle, Qt.LeftButton)
+            self.settle()
+            self.assertEqual(dimension(), default)
+
+    def test_automatic_rail_spends_spare_width_not_a_column(self):
+        w, t = self.win, self.tab
+        for density in ("compact", "standard", "large"):
+            t.set_density(density)
+            w.resize(1000, 680)
+            self.settle()
+            for width in (1159, 1160, 1159, 1160):
+                w.resize(width, 680)
+                self.settle()
+                self.assertTrue(w._nav_compact)
+            # Find the budget crossover arithmetically, exercise the real
+            # layout on both sides (the exhaustive sweep belongs in the QA run).
+            gap = w._rail_splitter.handleWidth()
+            start = t.navigation_budget() + w._nav_width + gap + 32
+            edge = next(i for i in range(start, start + 230)
+                        if t.columns_for_page(i - gap - 192) >= t.columns_for_page(i - 1 - gap - 64))
+            w.resize(edge - 1, 680)
+            self.settle()
+            self.assertTrue(w._nav_compact)
+            before = t.grid.viewport().width() // t.grid.gridSize().width()
+            w.resize(edge, 680)
+            self.settle()
+            self.assertFalse(w._nav_compact)
+            self.assertGreaterEqual(t.grid.viewport().width() // t.grid.gridSize().width(), before)
+            w.resize(edge - 1, 680)
+            self.settle()
+            self.assertFalse(w._nav_compact)
 
     def test_one_card_clock_immediate_selection_and_motion_disabled(self):
         t = self.tab

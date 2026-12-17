@@ -8,7 +8,7 @@ import math
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QPoint, QRectF, QSize, Qt, QTimer, Signal, Slot
+from PySide6.QtCore import QEvent, QPoint, QRectF, QSize, Qt, QTimer, Signal, Slot
 from PySide6.QtGui import (
     QAction,
     QColor,
@@ -39,7 +39,6 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSizePolicy,
-    QSplitter,
     QStackedWidget,
     QStyle,
     QStyledItemDelegate,
@@ -54,7 +53,8 @@ from fanicon_archive.db import Database
 from fanicon_archive.media import find_ffmpeg
 from fanicon_archive.util import resolve_under_root
 
-from .gallery_grid import CAPTION_HEIGHT, DENSITIES, GalleryGrid
+from .gallery_grid import CAPTION_HEIGHT, DENSITIES, GalleryGrid, column_count
+from .motion import Motion
 from .icons import ui_icon
 from .lightbox import ImageLightboxDialog
 from .styles import tokens_for
@@ -65,7 +65,7 @@ from .thumbnails import (
     is_video_path,
     make_placeholder_image,
 )
-from .widgets import ElidedLabel, StatusDelegate, make_card, open_file, reveal_in_explorer
+from .widgets import ElidedLabel, PanelButton, PanelSplitter, StatusDelegate, make_card, open_file, reveal_in_explorer
 
 log = logging.getLogger("fanicon.gui")
 
@@ -167,6 +167,8 @@ _CHIP_INK = {
 _PREVIEW_MIN = 260
 _PREVIEW_DEFAULT = 312
 _PREVIEW_MAX = 560
+_DOCK_MIN = 976  # page width, independent of whether the inspector is visible
+_DRAWER_FULL = 936
 
 
 def _badge_for_item(item: dict[str, Any]) -> tuple[str, str]:
@@ -511,6 +513,11 @@ class RecentSyncTab(QWidget):
         self._wide_details = True
         self._narrow_details = False
         self._narrow = False
+        self._explicit_details = False
+        self._temporary = False
+        self._return_focus = None
+        self._drawer_open = self._full = False
+        self._slide = self._slide_from = 0.0
         self._busy = False
         self._last_selected_id: int | None = None
         self._build()
@@ -688,7 +695,7 @@ class RecentSyncTab(QWidget):
         self.btn_refresh.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         self.btn_refresh.clicked.connect(lambda: self.refresh(force=True))
         row1.addWidget(self.btn_refresh)
-        self.btn_details = QPushButton("详情")
+        self.btn_details = PanelButton("详情")
         self.btn_details.setObjectName("PillBtn")
         self.btn_details.setAccessibleName("显示媒体详情")
         self.btn_details.setToolTip("显示或隐藏媒体详情")
@@ -744,8 +751,8 @@ class RecentSyncTab(QWidget):
         lay.addWidget(toolbar)
 
         # Main splitter: left (seamless gallery canvas) + right (full-bleed inspector)
-        self.splitter = QSplitter(Qt.Horizontal)
-        self.splitter.setChildrenCollapsible(False)
+        self.splitter = PanelSplitter(Qt.Horizontal, "媒体详情宽度")
+        self.splitter.resetRequested.connect(self._reset_inspector)
 
         left_wrap = QWidget()
         ll = QVBoxLayout(left_wrap)
@@ -830,9 +837,8 @@ class RecentSyncTab(QWidget):
         panel = QFrame()
         panel.setObjectName("InspectorPane")
         panel.setMinimumWidth(_PREVIEW_MIN)
-        panel.setMaximumWidth(_PREVIEW_MAX)
         panel.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        pl = QVBoxLayout(panel)
+        pl = self._panel_layout = QVBoxLayout(panel)
         pl.setContentsMargins(12, 9, 12, 4)
         pl.setSpacing(6)
 
@@ -842,6 +848,12 @@ class RecentSyncTab(QWidget):
         self.lbl_preview.setToolTip("双击预览区可打开大图看图窗（图片项）")
         self.lbl_preview.doubleClicked.connect(self._on_preview_double_clicked)
         pl.addWidget(self.lbl_preview)
+        self._preview_policy = self.lbl_preview.sizePolicy()
+        # The full-width drawer has room for artwork and controls side by
+        # side. The same metadata layout stays below the image when docked.
+        pl = QVBoxLayout()
+        pl.setSpacing(6)
+        self._panel_layout.addLayout(pl, 1)
 
         self.lbl_meta_title = ElidedLabel()
         self.lbl_meta_title.setObjectName("MetaTitle")
@@ -966,7 +978,15 @@ class RecentSyncTab(QWidget):
             self.btn_open_file, self.btn_lightbox, self.btn_reveal_dir, self.btn_copy_url, preview_scroll,
         )
         self._has_details = True
-        self.splitter.addWidget(panel)
+        # One inspector and one set of actions. Keep the dock itself in the
+        # splitter; moving its content must not destroy/recreate the handle.
+        self._dock = QWidget()
+        self._dock.setMinimumWidth(_PREVIEW_MIN)
+        self._dock.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        dock = QVBoxLayout(self._dock)
+        dock.setContentsMargins(0, 0, 0, 0)
+        dock.addWidget(panel)
+        self.splitter.addWidget(self._dock)
         # Size the inspector for reading; an expanding window should generally
         # buy more cards, not a stretching strip of empty metadata.
         self.splitter.setStretchFactor(0, 1)
@@ -974,6 +994,28 @@ class RecentSyncTab(QWidget):
         self.splitter.setSizes([740, _PREVIEW_DEFAULT])
         self.splitter.splitterMoved.connect(self._remember_inspector_width)
         lay.addWidget(self.splitter, 1)
+
+        drawer = self._drawer = QFrame(self)
+        drawer.setObjectName("InspectorDrawer")
+        drawer.hide()
+        dl = QVBoxLayout(drawer)
+        dl.setContentsMargins(1, 4, 1, 0)
+        dl.setSpacing(2)
+        self.btn_drawer_close = QPushButton("关闭详情  Esc")
+        self.btn_drawer_close.setObjectName("GhostBtn")
+        self.btn_drawer_close.clicked.connect(self.btn_details.click)
+        dl.addWidget(self.btn_drawer_close, 0, Qt.AlignLeft)
+        self._drawer_scroll = QScrollArea()
+        self._drawer_scroll.setWidgetResizable(True)
+        self._drawer_scroll.setFrameShape(QFrame.NoFrame)
+        self._drawer_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        dl.addWidget(self._drawer_scroll)
+        self._escape = QShortcut(QKeySequence(Qt.Key_Escape), self)
+        self._escape.setContext(Qt.WindowShortcut)
+        self._escape.setEnabled(False)
+        self._escape.activated.connect(self.btn_details.click)
+        self._drawer_motion = Motion(drawer, "panel", self._slide_drawer)
+        self.splitter.installEventFilter(self)
 
     def restore_layout(self, data: dict) -> None:
         """Use the owner's preferences; never persist geometry from an inactive tab."""
@@ -1004,37 +1046,122 @@ class RecentSyncTab(QWidget):
         if self.btn_details.isChecked() and not self._narrow:
             self._preview_width = max(_PREVIEW_MIN, self.splitter.sizes()[1])
 
-    def _fit_inspector(self) -> None:
-        # Only user drags update the preference. Shrinking a window must not
-        # overwrite a useful larger setting or hide the browser on restore.
+    def _reset_inspector(self) -> None:
+        self._preview_width = _PREVIEW_DEFAULT
+        self._fit_inspector()
+
+    def navigation_budget(self) -> int:
+        reserve = self._preview_width + self.splitter.handleWidth() if self._wide_details else 0
+        return max(_DOCK_MIN + 4, reserve + DENSITIES[self.grid._density] * 5 // 2 + 20)
+
+    def columns_for_page(self, width: int) -> int:
+        # Only the rail changes in this comparison. Use the real gutter and
+        # scrollbar allowance when visible, not the size of the selected item.
+        gutter = self.splitter.widget(0).width() - self.grid.viewport().width()
+        available = width - (gutter if self.grid.isVisible() else 20)
+        if self._wide_details:
+            room = width - self.splitter.handleWidth()
+            available -= self.splitter.handleWidth() + min(self._preview_width, int(room * 0.44))
+        return column_count(available, DENSITIES[self.grid._density])
+
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802
+        if obj is self.splitter and event.type() in (QEvent.Resize, QEvent.Move) and self._slide:
+            self._place_drawer()
+        return super().eventFilter(obj, event)
+
+    def _place_drawer(self) -> None:
+        rect = self.splitter.geometry()
+        width = rect.width() if self._full else min(372, rect.width())
+        self._drawer.setGeometry(rect.right() + 1 - round(width * self._slide), rect.top(), width, rect.height())
+
+    def _slide_drawer(self, progress: float) -> None:
+        self._slide = self._slide_from * (1 - progress) + float(self._drawer_open) * progress
+        self._place_drawer()
+        if not self._drawer_open and progress == 1.0:
+            self._drawer.hide()
+
+    def _show_drawer(self, opened: bool, animate: bool) -> None:
+        full = self._narrow and self.width() <= _DRAWER_FULL + (16 if self._full else 0)
+        if full != self._full or opened != self._drawer_open:
+            # A tall portrait's heightForWidth must not push all actions
+            # below the fold. Give it a share of the actual drawer instead.
+            self._panel_layout.setDirection(QVBoxLayout.LeftToRight if full else QVBoxLayout.TopToBottom)
+            self._panel_layout.setStretch(0, 1 if opened else 0)
+            if opened:
+                self.lbl_preview.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
+            else:
+                self.lbl_preview.setSizePolicy(self._preview_policy)
+            self._full = full
+            self.btn_drawer_close.setText("‹  返回媒体列表  Esc" if full else "关闭详情  Esc")
+            # Covered controls must not receive keyboard navigation.
+            self.stack.setDisabled(full and opened)
+        if opened == self._drawer_open:
+            if opened:
+                self._place_drawer()
+            return
+        self._drawer_open = opened
+        self._escape.setEnabled(opened)
+        if opened:
+            self._drawer.show()
+            self._drawer.raise_()
+            self.btn_drawer_close.setFocus(Qt.OtherFocusReason)
+        else:
+            origin = self._return_focus
+            if not origin or not origin.isVisible() or not origin.isEnabled():
+                origin = self.btn_details
+            origin.setFocus(Qt.OtherFocusReason)
+        self._drawer_motion.stop()
+        self._slide_from = self._slide
+        if animate:
+            self._drawer_motion.play()
+        else:
+            self._slide_drawer(1.0)
+
+    def _fit_inspector(self, *, animate: bool = False) -> None:
         if not self.isVisible():
             return
-        # Use the whole page (not the grid width that changes when opening the
-        # inspector). Rail expansion at 1160 DIP must not flip the mode again.
-        self._narrow = self.width() < 1000 and self.window().width() < 1120
-        hint = "搜索…" if self.width() < 900 else "搜索文件、社区或错误…"
-        if hint != self.ed_keyword.placeholderText():
-            self.ed_keyword.setPlaceholderText(hint)
-        visible = self._narrow_details if self._narrow else self._wide_details
+        # A selected thumbnail alone isn't an instruction to cover the grid.
+        # Carry explicit reading (opened, focused or scrolled) into the drawer.
+        narrow = self.width() < _DOCK_MIN + (40 if self._narrow else 0)
+        if narrow != self._narrow:
+            if narrow:
+                reading = (self._explicit_details or self._inspector.isAncestorOf(self.focusWidget())
+                           or self._preview_scroll.verticalScrollBar().value() > 0)
+                self._narrow_details = self._temporary or (self._wide_details and reading)
+                self._temporary = False
+                self._return_focus = self.btn_details
+            else:
+                # A temporary viewing session can outlive the narrow window.
+                # Closing it still leaves a hidden wide dock hidden.
+                self._temporary = self._narrow_details and not self._wide_details
+            self._narrow = narrow
+        overlay = self._narrow or self._temporary
+        if overlay != (self._drawer_scroll.widget() is not None):
+            self._drawer_motion.finish()
+            if overlay:
+                self._dock.hide()
+                self._drawer_scroll.setWidget(self._inspector)
+            else:
+                self._dock.layout().addWidget(self._drawer_scroll.takeWidget())
+                self._inspector.show()
+
+        visible = self._narrow_details if self._narrow else self._wide_details or self._temporary
         if visible != self.btn_details.isChecked():
             self.btn_details.blockSignals(True)
             self.btn_details.setChecked(visible)
             self.btn_details.blockSignals(False)
             self.refresh_theme_icons()
-        if not visible and self._inspector.isVisible():
-            focus = self._inspector.focusWidget()
-            if focus is not None and focus.hasFocus():
-                self.btn_details.setFocus(Qt.OtherFocusReason)
-        if visible == self._inspector.isHidden():
-            self._inspector.setVisible(visible)
-        self.btn_details.setToolTip("隐藏媒体详情" if visible else
-                                    "临时展开媒体详情" if self._narrow else "显示媒体详情")
-        if not visible:
+        self.btn_details.setToolTip("隐藏媒体详情" if visible else "临时展开媒体详情" if overlay else "显示媒体详情")
+        hint = "搜索…" if self.width() < 900 else "搜索文件、社区或错误…"
+        if hint != self.ed_keyword.placeholderText():
+            self.ed_keyword.setPlaceholderText(hint)
+        self._dock.setVisible(visible and not overlay)
+        self._show_drawer(visible and overlay, animate and overlay)
+        if overlay or not visible:
             return
         room = self.width() - self.splitter.handleWidth()
-        maximum = 288 if self._narrow else _PREVIEW_MAX
-        cap = max(_PREVIEW_MIN, min(maximum, int(room * 0.44)))
-        self._inspector.setMaximumWidth(cap)
+        cap = max(_PREVIEW_MIN, min(_PREVIEW_MAX, int(room * 0.44)))
+        self._dock.setMaximumWidth(cap)
         target = min(cap, self._preview_width)
         if self.splitter.sizes()[1] != target:
             self.splitter.setSizes([max(1, room - target), target])
@@ -1046,9 +1173,13 @@ class RecentSyncTab(QWidget):
     def _toggle_details(self, visible: bool) -> None:
         if self._narrow:
             self._narrow_details = visible
+            if visible:
+                self._return_focus = self.focusWidget()
+        elif self._temporary:
+            self._temporary = False
         else:
-            self._wide_details = visible
-        self._fit_inspector()
+            self._wide_details = self._explicit_details = visible
+        self._fit_inspector(animate=True)
         self.refresh_theme_icons()
 
     # ------------------------------------------------------------------ DB
@@ -1653,6 +1784,7 @@ class RecentSyncTab(QWidget):
         self._set_detail_items_visible(True)
         if item is not self._selected:
             self._preview_scroll.verticalScrollBar().setValue(0)
+            self._drawer_scroll.verticalScrollBar().setValue(0)
         self._selected = item
         self._last_selected_id = item.get("id")
         self._selected_idx = idx

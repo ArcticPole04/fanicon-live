@@ -463,7 +463,7 @@ QPushButton#NavItem:pressed {
     background-color: transparent;
     border: none;
 }
-#InspectorPane {
+#InspectorPane, #InspectorDrawer {
     background-color: {stage};
     border: none;
 }
@@ -998,27 +998,6 @@ QProgressBar {
 QProgressBar::chunk {
     background-color: {progress};
     border-radius: 5px;
-}
-
-QSplitter::handle {
-    background: {border_subtle};
-}
-QSplitter::handle:horizontal {
-    margin: 0px;
-    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
-        stop:0.47 {border_subtle}, stop:0.471 {scroll_thumb},
-        stop:0.529 {scroll_thumb}, stop:0.53 {border_subtle});
-}
-QSplitter::handle:vertical {
-    background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
-        stop:0.48 {border_subtle}, stop:0.481 {scroll_thumb},
-        stop:0.519 {scroll_thumb}, stop:0.52 {border_subtle});
-}
-QSplitter::handle:disabled {
-    background: {border_subtle};
-}
-QSplitter::handle:enabled:hover {
-    background: {focus_ring};
 }
 
 QScrollBar:vertical {
